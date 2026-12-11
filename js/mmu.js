@@ -105,7 +105,7 @@ export class MMU {
 
     attachPPU(ppu) { this.ppu = ppu; }
     attachIO(io) { this.ioHandler = io; }
-    attachAPU(apu) { this.apu = apu; }
+    attachAPU(apu) { this.apu = apu; apu.mmu = this; }
 
     // ------------------------------------------------------------------
     // ROM loading

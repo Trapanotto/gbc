@@ -136,7 +136,20 @@
     </div>
 
     <!-- Core Modules -->
-    <script type="module" src="js/main.js"></script>
+    <!-- Opened as a local file (file://) browsers refuse ES modules, so the single-file
+         bundle is used instead. Served over http the modules are loaded directly. -->
+    <script>
+        (function () {
+            var s = document.createElement('script');
+            if (/^https?:$/.test(location.protocol)) {
+                s.type = 'module';
+                s.src = 'js/main.js';
+            } else {
+                s.src = 'gbc.bundle.js';
+            }
+            document.body.appendChild(s);
+        })();
+    </script>
 </body>
 
 </html>

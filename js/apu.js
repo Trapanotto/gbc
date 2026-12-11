@@ -9,10 +9,28 @@ const DUTY_TABLE = [
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
 
+// DMG wave-channel quirks, in APU cycles as seen by readByte/writeByte (the APU is
+// stepped after each instruction, so an access sees the state at the start of its
+// instruction; trigger writes are shifted the same way, so relative timing holds).
+// Both are pinned down by blargg dmg_sound 09/10/12 (neighbouring values fail).
+// Exact only when the trigger and the access use instructions whose memory
+// access falls in the same M-cycle (the tests use LDH for both).
+const WAVE_DMG_ACCESS_WINDOW = 2; // wave RAM reachable only right after a sample read (age < 2)
+const WAVE_CORRUPT_MIN = 1;       // retrigger corrupts wave RAM if MIN < timer <= MAX,
+const WAVE_CORRUPT_MAX = 3;       // i.e. the next sample read is 2-3 cycles away
+
 export class APU {
     constructor() {
         this.ctx = null;
         this.enabled = false;
+
+        // Hardware model for model-specific APU quirks (power-off length counters,
+        // wave RAM access while playing, DMG wave retrigger corruption).
+        // Set apu.cgbMode explicitly, or set apu.mmu (anything with a boolean
+        // cgbMode) and reset()/load() pick it up. Unknown -> CGB behaviour (no
+        // DMG-only quirks).
+        this.cgbMode = true;
+        this.mmu = null;
 
         // Audio Registers
         this.nr10 = 0; this.nr11 = 0; this.nr12 = 0; this.nr13 = 0; this.nr14 = 0;
@@ -259,8 +277,14 @@ export class APU {
         if (this.masterGain) this.masterGain.gain.value = val;
     }
 
+    syncModel() {
+        const m = this.mmu;
+        if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
+    }
+
     // Zeroes all NRxx registers, channel state and output routing.
-    // Wave RAM is deliberately left untouched.
+    // Wave RAM is deliberately left untouched. Length counters are left alone
+    // (power-off on DMG keeps them; callers reset them where needed).
     clearRegisters() {
         this.nr10 = 0; this.nr11 = 0; this.nr12 = 0; this.nr13 = 0; this.nr14 = 0;
         this.nr21 = 0; this.nr22 = 0; this.nr23 = 0; this.nr24 = 0;
@@ -279,9 +303,17 @@ export class APU {
         this.ch4.reset();
     }
 
-    reset() {
-        this.clearRegisters();
+    resetLengths(pulse, wave) {
+        this.ch1.len = pulse; this.ch2.len = pulse; this.ch3.len = wave; this.ch4.len = pulse;
+    }
 
+    reset() {
+        this.syncModel();
+        this.clearRegisters();
+        this.resetLengths(0, 0);
+
+        // The frame sequencer is clocked by DIV; the DIV counter starts at 0 in
+        // io.reset(), so starting this timer at 0 keeps them in phase.
         this.fsTimer = 0;
         this.fsStep = 0;
         this.enabled = true;
@@ -296,10 +328,11 @@ export class APU {
     }
 
     step(cycles) {
+        // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
+        // 8192 cycles. Free-running (like DIV) even while powered off, so its
+        // phase is preserved across power cycles.
+        this.fsTimer += cycles;
         if (this.enabled) {
-            // Frame Sequencer (512 Hz)
-            // GB Clock = 4194304 Hz. 512 Hz = every 8192 cycles.
-            this.fsTimer += cycles;
             while (this.fsTimer >= 8192) {
                 this.fsTimer -= 8192;
                 this.stepFrameSequencer();
@@ -311,7 +344,8 @@ export class APU {
             this.accum3 += this.ch3.step(cycles);
             this.accum4 += this.ch4.step(cycles);
         } else {
-            // Powered off: no sequencer or channel stepping, output silence
+            // Powered off: no sequencer clocks or channel stepping, output silence
+            if (this.fsTimer >= 8192) this.fsTimer %= 8192;
             this.accum1 = 0; this.accum2 = 0; this.accum3 = 0; this.accum4 = 0;
         }
         this.accumCount += cycles;
@@ -337,9 +371,10 @@ export class APU {
         // Step 6: Length, Sweep
         // Step 7: Vol Env
 
+        // fsStep is the step about to run (used by the NRx4 extra-clocking rules).
         const step = this.fsStep;
 
-        if (step % 2 === 0) { // 0, 2, 4, 6 -> Length
+        if ((step & 1) === 0) { // 0, 2, 4, 6 -> Length
             this.ch1.tickLength();
             this.ch2.tickLength();
             this.ch3.tickLength();
@@ -505,14 +540,24 @@ export class APU {
         this.updateRate(count);
     }
 
-    readByte(addr) {
-        if (addr >= 0xFF30 && addr <= 0xFF3F) return this.ch3.waveRam[addr - 0xFF30];
+    // Wave RAM index a CPU access at addr really reaches, or -1 (inaccessible).
+    waveIndex(addr) {
+        const ch3 = this.ch3;
+        if (!ch3.enabled) return addr - 0xFF30;
+        return ch3.accessIndex(this.cgbMode);
+    }
 
+    readByte(addr) {
+        if (addr >= 0xFF30 && addr <= 0xFF3F) {
+            const i = this.waveIndex(addr);
+            return i < 0 ? 0xFF : this.ch3.waveRam[i];
+        }
+
+        // Write-only bits read as 1
         switch (addr) {
             case 0xFF10: return this.nr10 | 0x80;
             case 0xFF11: return this.nr11 | 0x3F;
-            case 0xFF12: return this.nr12; // RW
-            case 0xFF13: return 0xFF;
+            case 0xFF12: return this.nr12;
             case 0xFF14: return this.nr14 | 0xBF;
 
             case 0xFF16: return this.nr21 | 0x3F;
@@ -523,72 +568,98 @@ export class APU {
             case 0xFF1C: return this.nr32 | 0x9F;
             case 0xFF1E: return this.nr34 | 0xBF;
 
-            case 0xFF20: return 0xFF;
             case 0xFF21: return this.nr42;
             case 0xFF22: return this.nr43;
             case 0xFF23: return this.nr44 | 0xBF;
 
             case 0xFF24: return this.nr50;
             case 0xFF25: return this.nr51;
-            case 0xFF26:
+            case 0xFF26: {
                 let val = (this.enabled ? 0x80 : 0);
                 if (this.ch1.enabled) val |= 1;
                 if (this.ch2.enabled) val |= 2;
                 if (this.ch3.enabled) val |= 4;
                 if (this.ch4.enabled) val |= 8;
                 return val | 0x70;
+            }
         }
+        // NR13, NR23, NR31, NR33, NR41 (write-only), FF15, FF1F, FF27-FF2F (unused)
         return 0xFF;
     }
 
+    // NRx4 length-enable / trigger bookkeeping shared by all channels.
+    // Returns true when the channel should be triggered.
+    // Extra length clocking: if the next frame sequencer step doesn't clock
+    // length, enabling length (0 -> 1) clocks it once now, and a trigger that
+    // reloads an expired counter with length enabled loads max - 1.
+    writeLenTrigger(ch, val, maxLen) {
+        const extra = (this.fsStep & 1) !== 0;
+        const wasEnabled = ch.lenEnabled;
+        ch.lenEnabled = (val & 0x40) !== 0;
+        if (extra && !wasEnabled && ch.lenEnabled && ch.len > 0) {
+            ch.len--;
+            if (ch.len === 0 && !(val & 0x80)) ch.enabled = false;
+        }
+        if (!(val & 0x80)) return false;
+        if (ch.len === 0) {
+            ch.len = maxLen;
+            if (extra && ch.lenEnabled) ch.len--;
+        }
+        return true;
+    }
+
     writeByte(addr, val) {
-        // Wave RAM stays writable while the APU is powered off
+        // Wave RAM stays accessible while the APU is powered off
         if (addr >= 0xFF30 && addr <= 0xFF3F) {
-            this.ch3.waveRam[addr - 0xFF30] = val;
+            const i = this.waveIndex(addr);
+            if (i >= 0) this.ch3.waveRam[i] = val;
             return;
         }
-        if (!this.enabled && addr !== 0xFF26) return; // Ignored if power off
+        if (!this.enabled && addr !== 0xFF26) {
+            // Powered off: writes ignored, except the length counters on DMG
+            if (this.cgbMode) return;
+            if (addr === 0xFF11 || addr === 0xFF16) val &= 0x3F; // duty stays 0
+            else if (addr !== 0xFF1B && addr !== 0xFF20) return;
+        }
 
         switch (addr) {
             case 0xFF10: this.nr10 = val; this.ch1.updateSweep(val); break;
             case 0xFF11: this.nr11 = val; this.ch1.len = 64 - (val & 0x3F); this.ch1.duty = (val >> 6) & 3; break;
             case 0xFF12: this.nr12 = val; this.ch1.updateEnvelope(val); break;
-            case 0xFF13: this.nr13 = val; this.ch1.freq = (this.ch1.freq & 0xFF00) | val; break;
+            case 0xFF13: this.nr13 = val; this.ch1.freq = (this.ch1.freq & 0x700) | val; break;
             case 0xFF14:
                 this.nr14 = val;
-                this.ch1.freq = (this.ch1.freq & 0x00FF) | ((val & 7) << 8);
-                this.ch1.lenEnabled = (val & 0x40) !== 0;
-                if (val & 0x80) this.ch1.trigger();
+                this.ch1.freq = (this.ch1.freq & 0x0FF) | ((val & 7) << 8);
+                if (this.writeLenTrigger(this.ch1, val, 64)) this.ch1.trigger(this.fsStep);
                 break;
 
             case 0xFF16: this.nr21 = val; this.ch2.len = 64 - (val & 0x3F); this.ch2.duty = (val >> 6) & 3; break;
             case 0xFF17: this.nr22 = val; this.ch2.updateEnvelope(val); break;
-            case 0xFF18: this.nr23 = val; this.ch2.freq = (this.ch2.freq & 0xFF00) | val; break;
+            case 0xFF18: this.nr23 = val; this.ch2.freq = (this.ch2.freq & 0x700) | val; break;
             case 0xFF19:
                 this.nr24 = val;
-                this.ch2.freq = (this.ch2.freq & 0x00FF) | ((val & 7) << 8);
-                this.ch2.lenEnabled = (val & 0x40) !== 0;
-                if (val & 0x80) this.ch2.trigger();
+                this.ch2.freq = (this.ch2.freq & 0x0FF) | ((val & 7) << 8);
+                if (this.writeLenTrigger(this.ch2, val, 64)) this.ch2.trigger(this.fsStep);
                 break;
 
             case 0xFF1A: this.nr30 = val; this.ch3.dacEnabled = (val & 0x80) !== 0; if (!this.ch3.dacEnabled) this.ch3.enabled = false; break;
             case 0xFF1B: this.nr31 = val; this.ch3.len = 256 - val; break;
             case 0xFF1C: this.nr32 = val; this.ch3.volCode = (val >> 5) & 3; break;
-            case 0xFF1D: this.nr33 = val; this.ch3.freq = (this.ch3.freq & 0xFF00) | val; break;
-            case 0xFF1E:
+            case 0xFF1D: this.nr33 = val; this.ch3.freq = (this.ch3.freq & 0x700) | val; break;
+            case 0xFF1E: {
                 this.nr34 = val;
-                this.ch3.freq = (this.ch3.freq & 0x00FF) | ((val & 7) << 8);
-                this.ch3.lenEnabled = (val & 0x40) !== 0;
-                if (val & 0x80) this.ch3.trigger();
+                this.ch3.freq = (this.ch3.freq & 0x0FF) | ((val & 7) << 8);
+                const wasPlaying = this.ch3.enabled;
+                if (this.writeLenTrigger(this.ch3, val, 256)) this.ch3.trigger(wasPlaying && !this.cgbMode);
                 break;
+            }
 
             case 0xFF20: this.nr41 = val; this.ch4.len = 64 - (val & 0x3F); break;
             case 0xFF21: this.nr42 = val; this.ch4.updateEnvelope(val); break;
             case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val); break;
             case 0xFF23:
                 this.nr44 = val;
-                this.ch4.lenEnabled = (val & 0x40) !== 0;
-                if (val & 0x80) this.ch4.trigger();
+                if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep);
                 break;
 
             case 0xFF24: this.nr50 = val; break;
@@ -601,12 +672,17 @@ export class APU {
                 this.updateMasks();
                 break;
             case 0xFF26:
-                if (!(val & 0x80)) { // Power off
-                    this.enabled = false;
-                    this.clearRegisters();
+                if (!(val & 0x80)) {
+                    if (this.enabled) { // Power off
+                        this.enabled = false;
+                        this.clearRegisters();
+                        // DMG keeps the length counters; CGB resets them
+                        if (this.cgbMode) this.resetLengths(64, 256);
+                    }
                 } else if (!this.enabled) { // Power on
                     this.enabled = true;
-                    this.fsStep = 0;
+                    this.clearRegisters(); // duty positions and wave sample buffer start at 0
+                    this.fsStep = 0;       // next DIV-APU event is step 0
                 }
                 this.nr52 = val & 0x80;
                 break;
@@ -642,6 +718,7 @@ export class APU {
 
     load(data) {
         if (!data) return;
+        this.syncModel();
         this.enabled = data.enabled;
         this.nr10 = data.nr10; this.nr11 = data.nr11; this.nr12 = data.nr12; this.nr13 = data.nr13; this.nr14 = data.nr14;
         this.nr21 = data.nr21; this.nr22 = data.nr22; this.nr23 = data.nr23; this.nr24 = data.nr24;
@@ -669,6 +746,12 @@ export class APU {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Channels. Length counters count DOWN (len = max - NRx1 length field); 0 means
+// expired. The APU handles NRx4 length/trigger bookkeeping (it needs the frame
+// sequencer phase) and then calls trigger().
+// ---------------------------------------------------------------------------
+
 class PulseChannel {
     constructor(id) {
         this.id = id;
@@ -686,6 +769,7 @@ class PulseChannel {
         this.envDir = 0;
         this.envPeriod = 0;
         this.envTimer = 0;
+        this.envRunning = false; // stops once the volume hits 0 or 15
 
         this.sweepPeriod = 0;
         this.sweepDir = 0;
@@ -693,14 +777,23 @@ class PulseChannel {
         this.sweepTimer = 0;
         this.shadowFreq = 0;
         this.sweepEnabled = false;
+        this.sweepNegUsed = false; // a negate-mode calculation happened since the last trigger
 
         this.muted = false;
         this.dacEnabled = false;
     }
 
+    // Power-off / power-on state. The length counter is handled by the caller
+    // (kept on DMG, reset to max on CGB).
     reset() {
         this.enabled = false;
-        this.freq = 0; this.len = 0; this.vol = 0;
+        this.freq = 0; this.duty = 0; this.lenEnabled = false;
+        this.timer = 0; this.dutyPos = 0;
+        this.vol = 0; this.envTimer = 0; this.envRunning = false;
+        this.updateEnvelope(0);
+        this.updateSweep(0);
+        this.sweepTimer = 0; this.shadowFreq = 0;
+        this.sweepEnabled = false; this.sweepNegUsed = false;
     }
 
     updateEnvelope(val) {
@@ -712,48 +805,60 @@ class PulseChannel {
     }
 
     updateSweep(val) {
+        // Leaving negate mode after a negate calculation disables the channel
+        if (this.sweepEnabled && this.sweepNegUsed && !(val & 8)) this.enabled = false;
         this.sweepPeriod = (val >> 4) & 7;
         this.sweepDir = (val & 8) ? -1 : 1;
         this.sweepShift = val & 7;
     }
 
-    trigger() {
+    // fsStep: the frame sequencer step that will run next.
+    trigger(fsStep) {
         this.enabled = true;
-        if (!this.dacEnabled) this.enabled = false;
-        if (this.len === 0) this.len = 64;
         this.vol = this.envVol;
-        this.envTimer = this.envPeriod;
-        this.timer = (2048 - this.freq) * 4;
+        this.envTimer = this.envPeriod || 8;
+        if (fsStep === 7) this.envTimer++; // next step clocks the envelope
+        this.envRunning = true;
+        // The low two bits of the frequency timer are not modified
+        this.timer = (this.timer & 3) + (2048 - this.freq) * 4;
 
         if (this.id === 1) {
             this.shadowFreq = this.freq;
+            this.sweepNegUsed = false;
             this.sweepTimer = this.sweepPeriod || 8;
             this.sweepEnabled = (this.sweepPeriod > 0 || this.sweepShift > 0);
-            if (this.sweepShift > 0) this.calcSweep();
+            if (this.sweepShift > 0) this.calcSweep(false); // overflow check only
         }
+        if (!this.dacEnabled) this.enabled = false;
     }
 
-    calcSweep() {
+    // New frequency from the shadow register; disables the channel on overflow.
+    // With update, writes it back (shadow + channel frequency) when shift > 0.
+    calcSweep(update) {
         let delta = this.shadowFreq >> this.sweepShift;
-        if (this.sweepDir === -1) delta = -delta;
+        if (this.sweepDir === -1) {
+            delta = -delta;
+            this.sweepNegUsed = true;
+        }
         const newFreq = this.shadowFreq + delta;
         if (newFreq > 2047) {
             this.enabled = false;
-            return 2048; // Overflow
+        } else if (update && this.sweepShift > 0) {
+            this.shadowFreq = newFreq;
+            this.freq = newFreq;
         }
-        return newFreq;
     }
 
     step(cycles) {
         if (!this.enabled) return 0;
 
         // Quick exit if output is silence (optimization)
-        if (this.muted || !this.dacEnabled || this.vol === 0) {
+        if (this.muted || this.vol === 0) {
             // Fast forward timer
             this.timer -= cycles;
             while (this.timer <= 0) {
                 this.timer += (2048 - this.freq) * 4;
-                this.dutyPos = (this.dutyPos + 1) % 8;
+                this.dutyPos = (this.dutyPos + 1) & 7;
             }
             return 0; // Integrated silence is 0
         }
@@ -776,7 +881,7 @@ class PulseChannel {
 
                 // Update State
                 this.timer = (2048 - this.freq) * 4;
-                this.dutyPos = (this.dutyPos + 1) % 8;
+                this.dutyPos = (this.dutyPos + 1) & 7;
             }
         }
         return total;
@@ -789,31 +894,23 @@ class PulseChannel {
         }
     }
 
+    // Period 0 counts as 8 for the timer but never changes the volume.
     tickEnvelope() {
-        if (this.envPeriod === 0) return;
-        if (this.envTimer > 0) {
-            this.envTimer--;
-            if (this.envTimer === 0) {
-                this.envTimer = this.envPeriod || 8;
-                let newVol = this.vol + this.envDir;
-                if (newVol >= 0 && newVol <= 15) this.vol = newVol;
-            }
-        }
+        if (--this.envTimer > 0) return;
+        this.envTimer = this.envPeriod || 8;
+        if (!this.envRunning || this.envPeriod === 0) return;
+        const newVol = this.vol + this.envDir;
+        if (newVol >= 0 && newVol <= 15) this.vol = newVol;
+        else this.envRunning = false;
     }
 
+    // Period 0 counts as 8 for the timer; calculations need period > 0.
     tickSweep() {
-        if (!this.sweepEnabled || this.sweepPeriod === 0) return;
-        if (this.sweepTimer > 0) {
-            this.sweepTimer--;
-            if (this.sweepTimer === 0) {
-                this.sweepTimer = this.sweepPeriod || 8;
-                const newFreq = this.calcSweep();
-                if (newFreq <= 2047 && this.sweepShift > 0) {
-                    this.shadowFreq = newFreq;
-                    this.freq = newFreq;
-                    this.calcSweep(); // Check overflow again immediately
-                }
-            }
+        if (--this.sweepTimer > 0) return;
+        this.sweepTimer = this.sweepPeriod || 8;
+        if (this.sweepEnabled && this.sweepPeriod > 0) {
+            this.calcSweep(true);
+            this.calcSweep(false);
         }
     }
 
@@ -838,12 +935,14 @@ class PulseChannel {
             envDir: this.envDir,
             envPeriod: this.envPeriod,
             envTimer: this.envTimer,
+            envRunning: this.envRunning,
             sweepPeriod: this.sweepPeriod,
             sweepDir: this.sweepDir,
             sweepShift: this.sweepShift,
             sweepTimer: this.sweepTimer,
             shadowFreq: this.shadowFreq,
             sweepEnabled: this.sweepEnabled,
+            sweepNegUsed: this.sweepNegUsed,
             dacEnabled: this.dacEnabled
         };
     }
@@ -861,12 +960,14 @@ class PulseChannel {
         this.envDir = data.envDir;
         this.envPeriod = data.envPeriod;
         this.envTimer = data.envTimer;
+        this.envRunning = data.envRunning ?? true;
         this.sweepPeriod = data.sweepPeriod;
         this.sweepDir = data.sweepDir;
         this.sweepShift = data.sweepShift;
         this.sweepTimer = data.sweepTimer;
         this.shadowFreq = data.shadowFreq;
         this.sweepEnabled = data.sweepEnabled;
+        this.sweepNegUsed = !!data.sweepNegUsed;
         this.dacEnabled = data.dacEnabled;
     }
 }
@@ -880,58 +981,92 @@ class WaveChannel {
         this.freq = 0;
         this.volCode = 0;
         this.waveRam = new Uint8Array(16);
-        this.timer = 0;
-        this.pos = 0;
+        this.timer = 0;     // cycles until the next sample read
+        this.pos = 0;       // index (0-31) of the last sample read
+        this.sampleBuf = 0; // wave RAM byte holding the last sample read
+        this.readAge = -1;  // cycles since the last sample read, -1 = none since trigger (DMG wave access)
         this.muted = false;
     }
 
-    reset() { this.enabled = false; this.pos = 0; }
+    reset() {
+        this.enabled = false;
+        this.lenEnabled = false;
+        this.dacEnabled = false;
+        this.freq = 0; this.volCode = 0;
+        this.timer = 0; this.pos = 0; this.sampleBuf = 0; this.readAge = -1;
+    }
 
-    trigger() {
-        this.enabled = true;
-        if (!this.dacEnabled) this.enabled = false;
-        this.len = this.len === 0 ? 256 : this.len;
-        this.timer = (2048 - this.freq) * 2;
+    // corruptDmg: DMG retrigger while playing; if the channel is about to read a
+    // byte, the first bytes of wave RAM get overwritten.
+    trigger(corruptDmg) {
+        if (corruptDmg && this.dacEnabled && this.timer > WAVE_CORRUPT_MIN && this.timer <= WAVE_CORRUPT_MAX) {
+            const pos = ((this.pos + 1) & 31) >> 1; // byte about to be read
+            const ram = this.waveRam;
+            if (pos < 4) {
+                ram[0] = ram[pos];
+            } else {
+                const base = pos & ~3;
+                ram[0] = ram[base]; ram[1] = ram[base + 1]; ram[2] = ram[base + 2]; ram[3] = ram[base + 3];
+            }
+        }
+        this.enabled = this.dacEnabled;
+        // Position resets but the sample buffer is not refilled: the buffered
+        // sample plays first, the next read is index 1. Reload has a 6-cycle delay.
         this.pos = 0;
+        this.timer = (2048 - this.freq) * 2 + 6;
+        this.readAge = -1;
+    }
+
+    // Wave RAM index the CPU reaches while the channel plays, or -1 (DMG: only
+    // right when the channel reads wave RAM; CGB: always the byte being played).
+    accessIndex(cgb) {
+        if (cgb) return this.pos >> 1;
+        return (this.readAge >= 0 && this.readAge < WAVE_DMG_ACCESS_WINDOW) ? (this.pos >> 1) : -1;
     }
 
     step(cycles) {
         if (!this.enabled) return 0;
 
-        if (this.muted || !this.dacEnabled || this.volCode === 0) {
-            this.timer -= cycles;
-            while (this.timer <= 0) {
-                this.timer += (2048 - this.freq) * 2;
-                this.pos = (this.pos + 1) % 32;
+        if (this.muted || this.volCode === 0) {
+            let timer = this.timer - cycles;
+            if (timer <= 0) {
+                const per = (2048 - this.freq) * 2;
+                const n = Math.floor(-timer / per) + 1; // samples read during this step
+                timer += n * per;
+                this.pos = (this.pos + n) & 31;
+                this.sampleBuf = this.waveRam[this.pos >> 1];
+                this.readAge = per - timer;
+            } else if (this.readAge >= 0) {
+                this.readAge += cycles;
             }
+            this.timer = timer;
             return 0;
         }
 
         let total = 0;
         let remaining = cycles;
+        const shift = this.volCode - 1;
 
         while (remaining > 0) {
-            // Calculate Current Output
-            const byteIndex = this.pos >> 1;
-            const nibble = this.waveRam[byteIndex];
-            let sample = ((this.pos & 1) === 0) ? (nibble >> 4) : (nibble & 0xF);
-
-            if (this.volCode > 0) sample >>= (this.volCode - 1);
-
-            const currentOut = sample;
+            // Upper nibble first (even index), then lower nibble
+            const b = this.sampleBuf;
+            const currentOut = (((this.pos & 1) === 0) ? (b >> 4) : (b & 0xF)) >> shift;
 
             if (remaining < this.timer) {
                 total += currentOut * remaining;
                 this.timer -= remaining;
+                if (this.readAge >= 0) this.readAge += remaining;
                 remaining = 0;
             } else {
                 const run = this.timer;
                 total += currentOut * run;
                 remaining -= run;
 
-                // Update State
+                // Read the next sample
                 this.timer = (2048 - this.freq) * 2;
-                this.pos = (this.pos + 1) % 32;
+                this.pos = (this.pos + 1) & 31;
+                this.sampleBuf = this.waveRam[this.pos >> 1];
+                this.readAge = 0;
             }
         }
         return total;
@@ -946,17 +1081,10 @@ class WaveChannel {
 
     getOutput() {
         if (!this.enabled || !this.dacEnabled || this.muted) return 0;
-
-        const byteIndex = this.pos >> 1;
-        const nibble = this.waveRam[byteIndex];
-        // Upper nibble is first (pos even), lower nibble is second (pos odd)
-        let sample = ((this.pos & 1) === 0) ? (nibble >> 4) : (nibble & 0xF);
-
-        // Vol shift: 0=Mute, 1=100%, 2=50% (>>1), 3=25% (>>2)
         if (this.volCode === 0) return 0;
-        sample >>= (this.volCode - 1);
-
-        return sample;
+        const b = this.sampleBuf;
+        // Vol shift: 0=Mute, 1=100%, 2=50% (>>1), 3=25% (>>2)
+        return (((this.pos & 1) === 0) ? (b >> 4) : (b & 0xF)) >> (this.volCode - 1);
     }
 
     save() {
@@ -969,7 +1097,9 @@ class WaveChannel {
             volCode: this.volCode,
             waveRam: Array.from(this.waveRam),
             timer: this.timer,
-            pos: this.pos
+            pos: this.pos,
+            sampleBuf: this.sampleBuf,
+            readAge: this.readAge
         };
     }
 
@@ -983,6 +1113,8 @@ class WaveChannel {
         if (data.waveRam) this.waveRam = new Uint8Array(data.waveRam);
         this.timer = data.timer;
         this.pos = data.pos;
+        this.sampleBuf = data.sampleBuf ?? this.waveRam[(this.pos & 31) >> 1];
+        this.readAge = data.readAge ?? -1;
     }
 }
 
@@ -996,6 +1128,7 @@ class NoiseChannel {
         this.envDir = 0;
         this.envPeriod = 0;
         this.envTimer = 0;
+        this.envRunning = false;
         this.muted = false;
         this.dacEnabled = false;
 
@@ -1007,7 +1140,15 @@ class NoiseChannel {
         this.lfsr = 0x7FFF;
     }
 
-    reset() { this.enabled = false; this.lfsr = 0x7FFF; }
+    reset() {
+        this.enabled = false;
+        this.lenEnabled = false;
+        this.vol = 0; this.envTimer = 0; this.envRunning = false;
+        this.updateEnvelope(0);
+        this.updateFreq(0);
+        this.timer = 0;
+        this.lfsr = 0x7FFF;
+    }
 
     updateEnvelope(val) {
         this.envVol = (val >> 4) & 0xF;
@@ -1038,12 +1179,12 @@ class NoiseChannel {
         }
     }
 
-    trigger() {
-        this.enabled = true;
-        if (!this.dacEnabled) this.enabled = false;
-        this.len = this.len === 0 ? 64 : this.len;
+    trigger(fsStep) {
+        this.enabled = this.dacEnabled;
         this.vol = this.envVol;
-        this.envTimer = this.envPeriod;
+        this.envTimer = this.envPeriod || 8;
+        if (fsStep === 7) this.envTimer++; // next step clocks the envelope
+        this.envRunning = true;
         this.lfsr = 0x7FFF;
         this.timer = this.getPeriod();
     }
@@ -1051,7 +1192,7 @@ class NoiseChannel {
     step(cycles) {
         if (!this.enabled) return 0;
 
-        if (this.muted || !this.dacEnabled || this.vol === 0) {
+        if (this.muted || this.vol === 0) {
             this.timer -= cycles;
             while (this.timer <= 0) {
                 this.timer += this.getPeriod();
@@ -1090,16 +1231,14 @@ class NoiseChannel {
         }
     }
 
+    // Period 0 counts as 8 for the timer but never changes the volume.
     tickEnvelope() {
-        if (this.envPeriod === 0) return;
-        if (this.envTimer > 0) {
-            this.envTimer--;
-            if (this.envTimer === 0) {
-                this.envTimer = this.envPeriod || 8;
-                let newVol = this.vol + this.envDir;
-                if (newVol >= 0 && newVol <= 15) this.vol = newVol;
-            }
-        }
+        if (--this.envTimer > 0) return;
+        this.envTimer = this.envPeriod || 8;
+        if (!this.envRunning || this.envPeriod === 0) return;
+        const newVol = this.vol + this.envDir;
+        if (newVol >= 0 && newVol <= 15) this.vol = newVol;
+        else this.envRunning = false;
     }
 
     getOutput() {
@@ -1117,6 +1256,7 @@ class NoiseChannel {
             envDir: this.envDir,
             envPeriod: this.envPeriod,
             envTimer: this.envTimer,
+            envRunning: this.envRunning,
             clockShift: this.clockShift,
             lfsrWidth: this.lfsrWidth,
             divisorCode: this.divisorCode,
@@ -1135,6 +1275,7 @@ class NoiseChannel {
         this.envDir = data.envDir;
         this.envPeriod = data.envPeriod;
         this.envTimer = data.envTimer;
+        this.envRunning = data.envRunning ?? true;
         this.clockShift = data.clockShift;
         this.lfsrWidth = data.lfsrWidth;
         this.divisorCode = data.divisorCode;

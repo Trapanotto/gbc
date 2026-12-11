@@ -152,6 +152,14 @@ class Gameboy {
 
         // Persist battery RAM when the page is going away or being hidden
         window.addEventListener('pagehide', () => this.flushBatteryRam());
+
+        // Drag & drop a ROM file anywhere on the page (works without a web server)
+        document.addEventListener('dragover', (e) => e.preventDefault());
+        document.addEventListener('drop', (e) => {
+            e.preventDefault();
+            const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+            if (file) this.loadROM(file);
+        });
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden') this.flushBatteryRam();
         });
@@ -209,7 +217,9 @@ class Gameboy {
             console.log("Loaded ROM from URL:", url);
         } catch (e) {
             console.error("Failed to load ROM from URL:", e);
-            document.getElementById('status-text').textContent = "Load Failed: " + url;
+            document.getElementById('status-text').textContent = location.protocol === 'file:'
+                ? "No web server: use Load ROM or drop a ROM file here"
+                : "Load Failed: " + url;
         }
     }
 
@@ -614,8 +624,13 @@ class Gameboy {
     }
 }
 
-// Wait for DOM to be ready before initializing
-document.addEventListener('DOMContentLoaded', () => {
+// Initialise once the DOM is ready (the script may be injected after DOMContentLoaded)
+function initEmulator() {
     const gb = new Gameboy();
     window.gb = gb; // For debugging
-});
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initEmulator);
+} else {
+    initEmulator();
+}
