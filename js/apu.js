@@ -279,7 +279,8 @@ export class APU {
 
     syncModel() {
         const m = this.mmu;
-        if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
+        if (m && typeof m.cgbHardware === 'boolean') this.cgbMode = m.cgbHardware;
+        else if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
     }
 
     // Zeroes all NRxx registers, channel state and output routing.

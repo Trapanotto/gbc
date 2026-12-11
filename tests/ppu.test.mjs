@@ -337,7 +337,9 @@ test('every line is 456 dots; sprites, SCX and window lengthen mode 3 only', () 
     assert.equal(m3[10], 172);
     assert.ok(m3[20] > 172 + 60, `sprite line mode 3 = ${m3[20]}`);
     assert.ok(m3[20] <= 289);
-    assert.equal(m3[50], 172 + 11);
+    // OAM X = 0: 11-dot penalty; mode 0 becomes visible in the M-cycle in which an
+    // OBJ-extended mode 3 ends, modelled as ending 3 dots earlier (see computeMode3Len)
+    assert.equal(m3[50], 172 + 11 - 3);
     assert.equal(m3[70], 172 + 6); // window line
     ppu.writeByte(0xFF43, 3);
     stepUntil(ppu, () => ppu.ly === 10 && ppu.mode === 0);
@@ -737,4 +739,65 @@ test('SGB: FREEZE is released after a timeout', () => {
     ppu.setSgbMask(1);
     for (let i = 0; i < 400; i++) frame(ppu);
     assert.equal(ppu.sgbMask, 0);
+});
+
+test('mode 3: only the first object at OAM X = 0 pays the 11-dot penalty, others 6', () => {
+    const { ppu, mmu } = makePpu();
+    for (let i = 0; i < 3; i++) setSprite(mmu, i, -8, 20, 0, 0);
+    ppu.writeByte(0xFF40, 0x93);
+    stepUntil(ppu, () => ppu.ly === 20 && ppu.mode === 0);
+    assert.equal(ppu.mode3Len, 172 + 11 + 6 + 6 - 3);
+});
+
+test('LCD off keeps the LY=LYC flag and STAT line; LCD on compares again', () => {
+    const { ppu, mmu } = makePpu();
+    ppu.writeByte(0xFF41, 0x40);           // LYC interrupt
+    ppu.writeByte(0xFF45, 5);
+    stepUntil(ppu, () => ppu.ly === 5);
+    assert.equal(ppu.readByte(0xFF41) & 4, 4);
+    ppu.writeByte(0xFF40, 0x13);           // off: flag frozen, mode 0
+    assert.equal(ppu.readByte(0xFF41) & 7, 4);
+    ppu.writeByte(0xFF45, 0);              // no compare while off
+    assert.equal(ppu.readByte(0xFF41) & 7, 4);
+    mmu.io[0x0F] = 0;
+    ppu.writeByte(0xFF40, 0x93);           // on: LY 0 == LYC 0, line already high: no IRQ
+    assert.equal(ppu.readByte(0xFF41) & 4, 4);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    // flag clear before turning off -> set on turn-on: rising edge
+    ppu.writeByte(0xFF45, 7);
+    ppu.writeByte(0xFF40, 0x13);
+    assert.equal(ppu.readByte(0xFF41) & 4, 0);
+    ppu.writeByte(0xFF45, 0);
+    ppu.writeByte(0xFF40, 0x93);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+});
+
+test('DMG OAM bug: corrupts the row being scanned in mode 2 only, never on CGB', () => {
+    const fill = (mmu) => { for (let i = 0; i < 160; i++) mmu.oam[i] = (i * 7 + 3) & 0xFF; };
+    const { ppu, mmu } = makePpu();
+    ppu.writeByte(0xFF40, 0x93);
+    stepUntil(ppu, () => ppu.ly === 2 && ppu.mode === 2);
+    fill(mmu);
+    const ref = mmu.oam.slice();
+    ppu.step(8);                           // 3rd M-cycle of mode 2: row 3
+    ppu.oamBug(0);                         // write corruption
+    const a = ref[24] | (ref[25] << 8), b = ref[16] | (ref[17] << 8), c = ref[20] | (ref[21] << 8);
+    const w = ((a ^ c) & (b ^ c)) ^ c;
+    assert.deepEqual([mmu.oam[24], mmu.oam[25]], [w & 0xFF, w >> 8]);
+    assert.deepEqual(Array.from(mmu.oam.slice(26, 32)), Array.from(ref.slice(18, 24)));
+    assert.deepEqual(Array.from(mmu.oam.slice(0, 24)), Array.from(ref.slice(0, 24)));
+    assert.deepEqual(Array.from(mmu.oam.slice(32)), Array.from(ref.slice(32)));
+    // outside mode 2: nothing
+    fill(mmu);
+    stepUntil(ppu, () => ppu.mode === 3);
+    ppu.oamBug(1);
+    assert.deepEqual(Array.from(mmu.oam), Array.from(ref));
+    // CGB: nothing
+    const cgb = makePpu(true);
+    cgb.ppu.writeByte(0xFF40, 0x93);
+    stepUntil(cgb.ppu, () => cgb.ppu.ly === 2 && cgb.ppu.mode === 2);
+    fill(cgb.mmu);
+    cgb.ppu.step(8);
+    cgb.ppu.oamBug(0);
+    assert.deepEqual(Array.from(cgb.mmu.oam), Array.from(ref));
 });

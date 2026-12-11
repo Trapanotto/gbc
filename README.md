@@ -39,7 +39,7 @@ Die Genauigkeitstests mit den Blargg- und Mooneye-Test-ROMs laufen nur, wenn die
 node tools/fetch-test-roms.mjs
 ```
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 139 von 151); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 150 von 151); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 `docs.html` ist eine lokale Kopie der Pan Docs als Hardware-Referenz.

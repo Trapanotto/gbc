@@ -272,7 +272,7 @@ class Gameboy {
     // ---- Controls ----------------------------------------------------------
 
     reset() {
-        this.cpu.reset(this.mmu.cgbMode);
+        this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode);
         this.ppu.reset();
         this.apu.reset();
         this.io.reset();

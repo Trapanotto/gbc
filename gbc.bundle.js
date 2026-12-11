@@ -176,6 +176,11 @@ const S_LOCKED = 8;    // executed an illegal opcode: the CPU hangs until reset(
 const LOOKAHEAD = 4;
 const APU_BATCH = 128; // see advance()
 
+// Kinds of OAM access for PPU.oamBug() (DMG OAM corruption bug)
+const OAMBUG_WRITE = 0;
+const OAMBUG_READ = 1;
+const OAMBUG_READ_INC = 2;
+
 class CPU {
     constructor(mmu) {
         this.mmu = mmu;
@@ -225,8 +230,16 @@ class CPU {
     get locked() { return (this.special & S_LOCKED) !== 0; }
     set locked(v) { this.special = v ? (this.special | S_LOCKED) : (this.special & ~S_LOCKED); }
 
-    reset(isCGB = false) {
-        if (isCGB) {
+    // isCGB: CGB hardware. cgbFeatures: the cartridge unlocked CGB mode; otherwise the CGB boot
+    // ROM leaves the console in DMG compatibility mode (different DE/HL).
+    reset(isCGB = false, cgbFeatures = isCGB) {
+        if (isCGB && !cgbFeatures) {
+            this.a = 0x11;
+            this.f = 0x80;
+            this.b = 0x00; this.c = 0x00;
+            this.d = 0x00; this.e = 0x08;
+            this.h = 0x00; this.l = 0x7C;
+        } else if (isCGB) {
             this.a = 0x11;
             this.f = 0x80;
             this.b = 0x00; this.c = 0x00;
@@ -334,6 +347,7 @@ class CPU {
         if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
             this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+            else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
         }
         return this.mmu.readByte(addr);
     }
@@ -343,8 +357,33 @@ class CPU {
         if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
             this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+            else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_WRITE);
         }
         this.mmu.writeByte(addr, val);
+    }
+
+    // ---- DMG OAM corruption bug (see PPU.oamBug) ----
+    // The 16-bit increment/decrement unit drives its input onto the address bus: an
+    // INC/DEC of a value in FE00-FEFF acts like an OAM write during the OAM scan.
+    // `idu(v)` is one internal M-cycle that increments/decrements `v`.
+    idu(v) {
+        this.pend += 4;
+        if ((v & 0xFF00) === 0xFE00 && this.ppu !== null) {
+            this.sync();
+            this.ppu.oamBug(OAMBUG_WRITE);
+        }
+    }
+
+    // Read in the same M-cycle as an IDU increment/decrement of the same address
+    // (LD A,(HL+/-), first byte of POP/RET): a read and a glitched write at once.
+    rdInc(addr) {
+        if ((addr & 0xFF00) === 0xFE00 && this.ppu !== null) {
+            this.pend += 4;
+            this.sync();
+            this.ppu.oamBug(OAMBUG_READ_INC);
+            return this.mmu.readByte(addr);
+        }
+        return this.rd(addr);
     }
 
     // ---- Main loop ----
@@ -428,7 +467,8 @@ class CPU {
     dispatch() {
         const mmu = this.mmu;
         this.ime = false;
-        this.pend += 8;
+        this.pend += 4;
+        this.idu(this.sp);
         const pc = this.pc;
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, pc >> 8);
@@ -466,7 +506,7 @@ class CPU {
 
     // Internal M-cycle (SP decrement), then high byte, then low byte.
     push16(val) {
-        this.pend += 4;
+        this.idu(this.sp);
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, (val >> 8) & 0xFF);
         sp = (sp - 1) & 0xFFFF;
@@ -476,7 +516,7 @@ class CPU {
 
     pop16() {
         const sp = this.sp;
-        const lo = this.rd(sp);
+        const lo = this.rdInc(sp); // the second SP increment does not glitch
         const hi = this.rd((sp + 1) & 0xFFFF);
         this.sp = (sp + 2) & 0xFFFF;
         return (hi << 8) | lo;
@@ -645,7 +685,7 @@ class CPU {
             case 0x00: return; // NOP
             case 0x01: { const v = this.fetch16(); this.b = v >> 8; this.c = v & 0xFF; return; }
             case 0x02: this.wr((this.b << 8) | this.c, this.a); return;
-            case 0x03: { const v = (((this.b << 8) | this.c) + 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.pend += 4; return; }
+            case 0x03: { const o = (this.b << 8) | this.c; const v = (o + 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.idu(o); return; }
             case 0x04: this.b = this.inc8(this.b); return;
             case 0x05: this.b = this.dec8(this.b); return;
             case 0x06: this.b = this.fetch8(); return;
@@ -663,7 +703,7 @@ class CPU {
             }
             case 0x09: this.addHL((this.b << 8) | this.c); this.pend += 4; return;
             case 0x0A: this.a = this.rd((this.b << 8) | this.c); return;
-            case 0x0B: { const v = (((this.b << 8) | this.c) - 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.pend += 4; return; }
+            case 0x0B: { const o = (this.b << 8) | this.c; const v = (o - 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.idu(o); return; }
             case 0x0C: this.c = this.inc8(this.c); return;
             case 0x0D: this.c = this.dec8(this.c); return;
             case 0x0E: this.c = this.fetch8(); return;
@@ -677,7 +717,7 @@ class CPU {
             case 0x10: this.stop(); return;
             case 0x11: { const v = this.fetch16(); this.d = v >> 8; this.e = v & 0xFF; return; }
             case 0x12: this.wr((this.d << 8) | this.e, this.a); return;
-            case 0x13: { const v = (((this.d << 8) | this.e) + 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.pend += 4; return; }
+            case 0x13: { const o = (this.d << 8) | this.e; const v = (o + 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.idu(o); return; }
             case 0x14: this.d = this.inc8(this.d); return;
             case 0x15: this.d = this.dec8(this.d); return;
             case 0x16: this.d = this.fetch8(); return;
@@ -690,7 +730,7 @@ class CPU {
             case 0x18: this.jr(true); return;
             case 0x19: this.addHL((this.d << 8) | this.e); this.pend += 4; return;
             case 0x1A: this.a = this.rd((this.d << 8) | this.e); return;
-            case 0x1B: { const v = (((this.d << 8) | this.e) - 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.pend += 4; return; }
+            case 0x1B: { const o = (this.d << 8) | this.e; const v = (o - 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.idu(o); return; }
             case 0x1C: this.e = this.inc8(this.e); return;
             case 0x1D: this.e = this.dec8(this.e); return;
             case 0x1E: this.e = this.fetch8(); return;
@@ -709,7 +749,7 @@ class CPU {
                 const n = (hl + 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x23: { const v = (((this.h << 8) | this.l) + 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0x23: { const o = (this.h << 8) | this.l; const v = (o + 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.idu(o); return; }
             case 0x24: this.h = this.inc8(this.h); return;
             case 0x25: this.h = this.dec8(this.h); return;
             case 0x26: this.h = this.fetch8(); return;
@@ -718,11 +758,11 @@ class CPU {
             case 0x29: this.addHL((this.h << 8) | this.l); this.pend += 4; return;
             case 0x2A: { // LD A, (HL+)
                 const hl = (this.h << 8) | this.l;
-                this.a = this.rd(hl);
+                this.a = this.rdInc(hl);
                 const n = (hl + 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x2B: { const v = (((this.h << 8) | this.l) - 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0x2B: { const o = (this.h << 8) | this.l; const v = (o - 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.idu(o); return; }
             case 0x2C: this.l = this.inc8(this.l); return;
             case 0x2D: this.l = this.dec8(this.l); return;
             case 0x2E: this.l = this.fetch8(); return;
@@ -736,7 +776,7 @@ class CPU {
                 const n = (hl - 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x33: this.sp = (this.sp + 1) & 0xFFFF; this.pend += 4; return;
+            case 0x33: { const o = this.sp; this.sp = (o + 1) & 0xFFFF; this.idu(o); return; }
             case 0x34: { const hl = (this.h << 8) | this.l; const v = this.rd(hl); this.wr(hl, this.inc8(v)); return; }
             case 0x35: { const hl = (this.h << 8) | this.l; const v = this.rd(hl); this.wr(hl, this.dec8(v)); return; }
             case 0x36: { const v = this.fetch8(); this.wr((this.h << 8) | this.l, v); return; }
@@ -745,11 +785,11 @@ class CPU {
             case 0x39: this.addHL(this.sp); this.pend += 4; return;
             case 0x3A: { // LD A, (HL-)
                 const hl = (this.h << 8) | this.l;
-                this.a = this.rd(hl);
+                this.a = this.rdInc(hl);
                 const n = (hl - 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x3B: this.sp = (this.sp - 1) & 0xFFFF; this.pend += 4; return;
+            case 0x3B: { const o = this.sp; this.sp = (o - 1) & 0xFFFF; this.idu(o); return; }
             case 0x3C: this.a = this.inc8(this.a); return;
             case 0x3D: this.a = this.dec8(this.a); return;
             case 0x3E: this.a = this.fetch8(); return;
@@ -1213,7 +1253,8 @@ class MMU {
         this.ioHandler = null;
         this.apu = null;
 
-        this.cgbMode = false;
+        this.cgbMode = false;     // cartridge uses CGB features (header flag 0x80/0xC0)
+        this.cgbHardware = false; // running on CGB hardware (superset of cgbMode; DMG carts run in compatibility mode)
         this.vbk = 0;
         this.svbk = 0;
 
@@ -1248,6 +1289,7 @@ class MMU {
     loadRom(romData) {
         this.rom = romData;
         this.cgbMode = this.rom[0x143] === 0x80 || this.rom[0x143] === 0xC0;
+        this.cgbHardware = this.cgbMode;
 
         const type = this.rom[0x147] | 0;
         if (type >= 0x01 && type <= 0x03) this.mbcType = 1;
@@ -1404,7 +1446,7 @@ class MMU {
         }
         if (addr < 0xFF00) {
             // Unusable area: 0 on DMG, repeating high-nibble pattern on CGB
-            return this.cgbMode ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
+            return this.cgbHardware ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
         }
         if (addr < 0xFF80) return this.readIO(addr);
         if (addr < 0xFFFF) return this.hram[addr - 0xFF80];
@@ -1423,7 +1465,11 @@ class MMU {
         if (addr === 0xFF0F) return this.io[0x0F] | 0xE0;
         if (addr === 0xFF46) return this.io[0x46]; // last value written to OAM DMA
         if ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) {
-            if (addr >= 0xFF68 && !this.cgbMode) return 0xFF; // CGB palettes
+            if (addr >= 0xFF68 && !this.cgbHardware) return 0xFF; // CGB palettes
+            // Palette data is not readable while the console is in DMG compatibility mode.
+            if ((addr === 0xFF69 || addr === 0xFF6B) && !this.cgbMode) return 0xFF;
+            // BCPS/OCPS: bit 6 is unused and reads 1.
+            if ((addr === 0xFF68 || addr === 0xFF6A) && this.ppu) return this.ppu.readByte(addr) | 0x40;
             if (this.ppu) return this.ppu.readByte(addr);
             return this.io[addr & 0x7F];
         }
@@ -1432,7 +1478,7 @@ class MMU {
             return this.io[addr & 0x7F];
         }
         if (addr === 0xFF4D) { // KEY1 exists on CGB only
-            if (!this.cgbMode) return 0xFF;
+            if (!this.cgbMode) return 0xFF; // KEY1 is locked out in DMG compatibility mode
             if (this.ioHandler) return this.ioHandler.readByte(addr);
             return this.io[0x4D];
         }
@@ -1441,18 +1487,19 @@ class MMU {
             return this.io[addr & 0x7F];
         }
         switch (addr) {
-            case 0xFF4F: return this.cgbMode ? (this.vbk | 0xFE) : 0xFF;
+            case 0xFF4F: return this.cgbHardware ? (this.vbk | 0xFE) : 0xFF;
             case 0xFF70: return this.cgbMode ? (this.svbk | 0xF8) : 0xFF;
-            case 0xFF55: return this.cgbMode ? this.hdma5 : 0xFF;
-            case 0xFF6C: return this.cgbMode ? (this.opri | 0xFE) : 0xFF;
+            case 0xFF55: return this.cgbHardware ? this.hdma5 : 0xFF;
+            case 0xFF6C: return this.cgbHardware ? (this.opri | 0xFE) : 0xFF;
             case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: return 0xFF; // write-only
             case 0xFF4C: case 0xFF4E: case 0xFF50: case 0xFF71:
                 return 0xFF;
             // CGB-only registers (all read FF on DMG)
             case 0xFF56: return this.cgbMode ? ((this.io[0x56] & 0xC1) | 0x3E) : 0xFF; // RP: no IR light
-            case 0xFF72: case 0xFF73: case 0xFF74: return this.cgbMode ? this.io[addr & 0x7F] : 0xFF;
-            case 0xFF75: return this.cgbMode ? (this.io[0x75] | 0x8F) : 0xFF;
-            case 0xFF76: case 0xFF77: return this.cgbMode ? 0x00 : 0xFF; // PCM amplitudes: silent
+            case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
+            case 0xFF74: return this.cgbMode ? this.io[0x74] : 0xFF; // only accessible in CGB mode
+            case 0xFF75: return this.cgbHardware ? (this.io[0x75] | 0x8F) : 0xFF;
+            case 0xFF76: case 0xFF77: return this.cgbHardware ? 0x00 : 0xFF; // PCM amplitudes: silent
         }
         if ((addr >= 0xFF08 && addr <= 0xFF0E) ||
             (addr >= 0xFF57 && addr <= 0xFF67) ||
@@ -1507,15 +1554,22 @@ class MMU {
     writeIO(addr, val) {
         if (addr === 0xFF46) { this.startOamDma(val); return; }
 
-        if (this.cgbMode) {
+        if (this.cgbHardware) {
             switch (addr) {
                 case 0xFF4F: this.vbk = val & 1; this.vramBank = this.vbk; this.vramOffset = this.vramBank * 8192 - 0x8000; return;
                 case 0xFF70: {
+                    if (!this.cgbMode) return; // WRAM banking is locked in DMG compatibility mode
                     this.svbk = val & 7;
                     this.wramBank = this.svbk === 0 ? 1 : this.svbk;
                     this.wramOffset = this.wramBank * 4096 - 0xD000;
                     return;
                 }
+                case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: case 0xFF55:
+                    if (!this.cgbMode) return; // VRAM DMA is locked in DMG compatibility mode
+                    break;
+                case 0xFF6C: if (!this.cgbMode) return; break; // OPRI is locked in compatibility mode
+            }
+            switch (addr) {
                 case 0xFF51: this.hdma1 = val; return;
                 case 0xFF52: this.hdma2 = val; return;
                 case 0xFF53: this.hdma3 = val; return;
@@ -1817,6 +1871,7 @@ class MMU {
             ie: this.ie,
             opri: this.opri,
             cgbMode: this.cgbMode,
+            cgbHardware: this.cgbHardware,
             vbk: this.vbk,
             svbk: this.svbk,
             hdma1: this.hdma1,
@@ -1881,6 +1936,7 @@ class MMU {
         this.ie = d(data.ie, 0);
         this.opri = d(data.opri, 0);
         this.cgbMode = !!data.cgbMode;
+        this.cgbHardware = data.cgbHardware !== undefined ? !!data.cgbHardware : this.cgbMode;
         this.vbk = d(data.vbk, 0);
         this.svbk = d(data.svbk, 0);
 
@@ -1952,12 +2008,17 @@ const FRAME_DOTS = 70224;
 const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
+const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
 // LY reads the next line number this many dots before the end of HBlank.
 const LY_EARLY_DOTS = 4;
 // Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
 // the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
 // OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
 const PIXEL_DOT_OFFSET = 12;
+// OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
+// The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
+// cycles 0..3 -> row 1 (row 0 is never corrupted); blargg oam_bug 4/5 pin this down.
+const OAM_BUG_ROW_OFFSET = 1;
 
 class PPU {
     constructor(mmu) {
@@ -1998,6 +2059,7 @@ class PPU {
         this.cycles = 0;
         this.frameComplete = false;
         this.statLine = false; // STAT interrupt line (for rising-edge detection)
+        this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
 
         // DMG shades -> RGB (single place to change the look)
         this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
@@ -2057,8 +2119,12 @@ class PPU {
         this.windowEnableLatch = false;
         this.frameComplete = false;
 
-        this.bgpi = 0;
-        this.obpi = 0;
+        // CGB boot ROM in DMG-compatibility mode has already loaded 8 BG and 16 OBJ palette bytes
+        // (auto-increment on), leaving the index registers at 0x88 / 0x90.
+        const compat = !!this.mmu.cgbHardware && !this.mmu.cgbMode;
+        this.bgpi = compat ? 0x88 : 0;
+        this.obpi = compat ? 0x90 : 0;
+        this.mmu.opri = compat ? 1 : 0; // compat mode: DMG-style object priority
 
         // CGB palettes start as a grayscale fallback (compat mode)
         const grey = [0x7FFF, 0x56B5, 0x294A, 0x0000];
@@ -2090,6 +2156,7 @@ class PPU {
         this.spCount = 0;
         this.stat = 0x80 | 2;       // writable bits clear, mode 2
         this.statLine = false;
+        this.earlyOamIrq = false;
         this.updateLycFlag();
         this.updateStatLine(false);
 
@@ -2205,6 +2272,45 @@ class PPU {
         return this.mode === 3 && (this.lcdc & 0x80) !== 0;
     }
 
+    // ---- DMG OAM corruption bug (Pan Docs "OAM Corruption Bug") ----------
+    // Called by the CPU (at the end of the M-cycle) for an access to FE00-FEFF or a 16-bit
+    // INC/DEC of a value in that range. During the OAM scan the PPU reads one 8-byte row of
+    // OAM per M-cycle; a CPU access in the same M-cycle corrupts that row. OAM has a 16-bit
+    // data bus, but the patterns are bitwise, so each word is handled as two bytes.
+    // kind: 0 = write, 1 = read, 2 = read during increment/decrement.
+    oamBug(kind) {
+        if (this.mode !== 2 || !(this.lcdc & 0x80) || this.mmu.cgbMode || this.mmu.cgbHardware) return;
+        const row = (this.cycles >> 2) + OAM_BUG_ROW_OFFSET;
+        if (row < 1 || row > 19) return; // row 0 (objects 0 and 1) is never corrupted
+        const oam = this.mmu.oam;
+        const r = row << 3, p = r - 8;
+        if (kind === 0) {
+            for (let i = 0; i < 2; i++) { // first word: ((a ^ c) & (b ^ c)) ^ c
+                const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
+                oam[r + i] = ((a ^ c) & (b ^ c)) ^ c;
+            }
+            for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
+            return;
+        }
+        if (kind === 2 && row >= 4 && row < 19) {
+            // The preceding row's first word is glitched, then that row is copied both to
+            // the accessed row and to the row two before it.
+            const pp = r - 16;
+            for (let i = 0; i < 2; i++) { // (b & (a | c | d)) | (a & c & d)
+                const a = oam[pp + i], b = oam[p + i], c = oam[r + i], d = oam[p + 4 + i];
+                oam[p + i] = (b & (a | c | d)) | (a & c & d);
+            }
+            for (let i = 0; i < 8; i++) oam[r + i] = oam[pp + i] = oam[p + i];
+        }
+        // Read corruption: first word b | (a & c) (also lands in the preceding row),
+        // last three words copied from the preceding row.
+        for (let i = 0; i < 2; i++) {
+            const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
+            oam[r + i] = oam[p + i] = b | (a & c);
+        }
+        for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
+    }
+
     // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
     // part of the current line up to "now" is drawn with the old value.
     //
@@ -2220,14 +2326,17 @@ class PPU {
                 this.lcdc = val;
                 const isOn = (val & 0x80) !== 0;
                 if (wasOn && !isOn) {
-                    // LCD off: LY=0, mode 0, no STAT line. this.cycles now paces blank frames.
+                    // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
+                    // flag keeps its last value (no comparisons while off; mooneye
+                    // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
                     this.ly = 0;
                     this.cycles = 0;
                     this.mode = 0;
-                    this.stat &= ~0x07;
+                    this.stat &= ~0x03;
                     this.windowLine = 0;
                     this.windowEnableLatch = false;
-                    this.statLine = false;
+                    this.updateStatLine(false);
+                    this.earlyOamIrq = false;
                     this.lyWrapped = false;
                     this.lcdOnLine = false;
                 } else if (!wasOn && isOn) {
@@ -2293,15 +2402,19 @@ class PPU {
     // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
     updateStatLine(raise = true) {
         let line = false;
-        if (this.lcdc & 0x80) {
-            const s = this.stat;
-            switch (this.mode) {
-                case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
-                case 1: line = (s & 0x10) !== 0; break;
-                case 2: line = (s & 0x20) !== 0; break;
-            }
-            if (!line && (s & 0x40) && (s & 0x04)) line = true;
+        if (!(this.lcdc & 0x80)) {
+            // LCD off: only the frozen LY=LYC flag can hold the line; no IRQ while off, but
+            // a line still high when the LCD is turned back on gives no new rising edge.
+            this.statLine = (this.stat & 0x44) === 0x44;
+            return;
         }
+        const s = this.stat;
+        switch (this.mode) {
+            case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
+            case 1: line = (s & 0x10) !== 0; break;
+            case 2: line = (s & 0x20) !== 0; break;
+        }
+        if (!line && (s & 0x40) && (s & 0x04)) line = true;
         if (line && !this.statLine && raise) this.mmu.io[0x0F] |= 2;
         this.statLine = line;
     }
@@ -2367,12 +2480,18 @@ class PPU {
                         break;
                     }
                     const len = LINE_DOTS - MODE2_DOTS - this.mode3Len;
+                    if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
+                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
+                        this.earlyOamIrq = true;
+                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                    }
                     if (this.cycles < len) return;
                     this.cycles -= len;
                     const ly = this.ly + 1;
                     if (ly >= 144) {
                         // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
-                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                        this.earlyOamIrq = false;
                         this.enter(ly, 1);
                         this.mmu.io[0x0F] |= 1; // VBlank IRQ
                         this.frameComplete = true;
@@ -2423,7 +2542,10 @@ class PPU {
         switch (this.mode) {
             case 2: r = MODE2_DOTS - this.cycles; break;
             case 3: r = this.mode3Len - this.cycles; break;
-            case 0: r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles; break;
+            case 0:
+                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles;
+                if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
+                break;
             default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
         }
         return r > 0 ? r : 1;
@@ -2511,14 +2633,18 @@ class PPU {
                 while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
                 ord[j + 1] = i;
             }
-            let nSeen = 0;
+            let nSeen = 0, drawn = false;
             const scx = this.scx;
             for (let k = 0; k < count; k++) {
                 const x = spX[ord[k]];       // screen X of the leftmost pixel (-8..247)
                 if (x >= 160) continue;      // OAM X >= 168: not drawn, no penalty
-                if (x === -8) { len += 11; continue; }
                 let key, rem;
-                if (x >= winStart) {
+                if (x === -8) {
+                    // OAM X = 0: 11 dots regardless of SCX for the first such object; further
+                    // objects at X = 0 share its fetch like objects on the same tile (6 dots).
+                    key = 0x200;
+                    rem = 7;
+                } else if (x >= winStart) {
                     const c = x - wx + 7;    // window coordinate
                     key = 0x100 | ((c >> 3) & 0xFF);
                     rem = 7 - (c & 7);
@@ -2534,7 +2660,12 @@ class PPU {
                     if (rem > 2) len += rem - 2;
                 }
                 len += 6;
+                drawn = true;
             }
+            // The CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends
+            // (mooneye intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this
+            // model shows it at the end of an M-cycle: end 3 dots earlier to match.
+            if (drawn) len -= 3;
         }
         return len > MODE3_MAX ? MODE3_MAX : len;
     }
@@ -3143,7 +3274,8 @@ class APU {
 
     syncModel() {
         const m = this.mmu;
-        if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
+        if (m && typeof m.cgbHardware === 'boolean') this.cgbMode = m.cgbHardware;
+        else if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
     }
 
     // Zeroes all NRxx registers, channel state and output routing.
@@ -4195,6 +4327,7 @@ const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
 const NEVER = 0x10000;
 const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div) // "nothing will fire" horizon for cyclesUntilNextIrq()
+const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-cgbABCDE; 0x2678..0x267B all satisfy it)
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
 
@@ -4393,8 +4526,8 @@ class IO {
     reset() {
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
-        this.joypadState = 0xCF;
-        this.divCounter = this.cgb ? 0 : DMG_BOOT_DIV;
+        this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
+        this.divCounter = this.cgbHardware ? CGB_BOOT_DIV : DMG_BOOT_DIV;
         this.tima = 0;
         this.tma = 0;
         this.tac = 0;
@@ -4545,7 +4678,8 @@ class IO {
 
     // ---- Serial ----
 
-    get cgb() { return !!this.mmu.cgbMode; }
+    get cgb() { return !!this.mmu.cgbMode; }           // cartridge runs in CGB mode (fast serial clock, ...)
+    get cgbHardware() { return !!this.mmu.cgbHardware; } // CGB console, even when running a DMG cart
 
     writeSC(val) {
         const cgb = this.cgb;
@@ -5075,7 +5209,7 @@ class Gameboy {
     // ---- Controls ----------------------------------------------------------
 
     reset() {
-        this.cpu.reset(this.mmu.cgbMode);
+        this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode);
         this.ppu.reset();
         this.apu.reset();
         this.io.reset();

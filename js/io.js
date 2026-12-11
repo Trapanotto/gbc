@@ -13,6 +13,7 @@ const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
 const NEVER = 0x10000;
 const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div) // "nothing will fire" horizon for cyclesUntilNextIrq()
+const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-cgbABCDE; 0x2678..0x267B all satisfy it)
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
 
@@ -211,8 +212,8 @@ export class IO {
     reset() {
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
-        this.joypadState = 0xCF;
-        this.divCounter = this.cgb ? 0 : DMG_BOOT_DIV;
+        this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
+        this.divCounter = this.cgbHardware ? CGB_BOOT_DIV : DMG_BOOT_DIV;
         this.tima = 0;
         this.tma = 0;
         this.tac = 0;
@@ -363,7 +364,8 @@ export class IO {
 
     // ---- Serial ----
 
-    get cgb() { return !!this.mmu.cgbMode; }
+    get cgb() { return !!this.mmu.cgbMode; }           // cartridge runs in CGB mode (fast serial clock, ...)
+    get cgbHardware() { return !!this.mmu.cgbHardware; } // CGB console, even when running a DMG cart
 
     writeSC(val) {
         const cgb = this.cgb;

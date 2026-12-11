@@ -46,7 +46,12 @@ if (!existsSync(path.join(romsDir, 'blargg')) && !existsSync(path.join(romsDir, 
         return true; // no recognised hardware tag
     }
 
-    // [group, maxFrames, files]
+    // Mooneye ROMs for CGB hardware (suffix C / cgb / cgbABCDE) usually carry a DMG header, so the
+    // header alone would run them on a DMG; run them on CGB hardware (DMG-compatibility mode when
+    // the header has no CGB flag).
+    const cgbHardwareTest = (file) => /^mooneye\//.test(rel(file)) && /-(C|cgb|cgbABCDE)\.gbc?$/.test(file);
+
+    // [group, maxFrames, files, model?] (model as in runRom: default 'auto' = from the header)
     const blargg = path.join(romsDir, 'blargg');
     const mooneye = path.join(romsDir, 'mooneye');
     const only = (dir, re) => walk(dir).filter((f) => re.test(rel(f)));
@@ -59,7 +64,9 @@ if (!existsSync(path.join(romsDir, 'blargg')) && !existsSync(path.join(romsDir, 
         ['blargg/interrupt_time', 1800, only(blargg, /^blargg\/interrupt_time\//)],
         ['blargg/dmg_sound', 2400, only(blargg, /^blargg\/dmg_sound\/rom_singles\//)],
         ['blargg/cgb_sound', 2400, only(blargg, /^blargg\/cgb_sound\/rom_singles\//)],
-        ['blargg/oam_bug', 2400, only(blargg, /^blargg\/oam_bug\/rom_singles\//)],
+        // The OAM corruption bug exists on DMG only; the ROMs' header (CGB flag $80) would
+        // otherwise make them run on CGB hardware.
+        ['blargg/oam_bug', 2400, only(blargg, /^blargg\/oam_bug\/rom_singles\//), 'dmg'],
     ];
     const mooneyeFiles = walk(mooneye).filter((f) => {
         const r = rel(f);
@@ -87,10 +94,10 @@ if (!existsSync(path.join(romsDir, 'blargg')) && !existsSync(path.join(romsDir, 
         const results = {};   // rel path -> { status, detail, frames }
         const summary = [];   // [group, passed, total]
         const t0 = Date.now();
-        for (const [name, maxFrames, files] of groups) {
+        for (const [name, maxFrames, files, groupModel] of groups) {
             let passed = 0;
             for (const f of files) {
-                const r = await runRom(f, { maxFrames });
+                const r = await runRom(f, { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : 'auto') });
                 results[rel(f)] = r;
                 if (r.status === 'pass') passed++;
             }

@@ -51,7 +51,7 @@ function asciiText(bytes) {
 /**
  * @param {string} romPath
  * @param {{maxFrames?: number, model?: 'auto'|'dmg'|'cgb'}} opts
- *   model: 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode.
+ *   model: 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode; 'cgb' = CGB hardware (DMG-header carts run in compatibility mode).
  * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash', detail:string, frames:number, serial:string}>}
  */
 export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {}) {
@@ -66,8 +66,10 @@ export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {})
         mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
         cpu.attachBus({ ppu, apu, io }); // the CPU advances PPU/APU/timers/DMA itself
         mmu.loadRom(new Uint8Array(readFileSync(romPath)));
-        if (model === 'dmg') mmu.cgbMode = false;
-        cpu.reset(mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        if (model === 'dmg') mmu.cgbMode = mmu.cgbHardware = false;
+        // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
+        if (model === 'cgb') mmu.cgbHardware = true;
+        cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
 
         const serialBytes = [];
         io.onSerialByte = (b) => { serialBytes.push(b & 0xFF); serial += String.fromCharCode(b & 0xFF); };

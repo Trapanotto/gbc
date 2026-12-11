@@ -44,6 +44,11 @@ const S_LOCKED = 8;    // executed an illegal opcode: the CPU hangs until reset(
 const LOOKAHEAD = 4;
 const APU_BATCH = 128; // see advance()
 
+// Kinds of OAM access for PPU.oamBug() (DMG OAM corruption bug)
+const OAMBUG_WRITE = 0;
+const OAMBUG_READ = 1;
+const OAMBUG_READ_INC = 2;
+
 export class CPU {
     constructor(mmu) {
         this.mmu = mmu;
@@ -93,8 +98,16 @@ export class CPU {
     get locked() { return (this.special & S_LOCKED) !== 0; }
     set locked(v) { this.special = v ? (this.special | S_LOCKED) : (this.special & ~S_LOCKED); }
 
-    reset(isCGB = false) {
-        if (isCGB) {
+    // isCGB: CGB hardware. cgbFeatures: the cartridge unlocked CGB mode; otherwise the CGB boot
+    // ROM leaves the console in DMG compatibility mode (different DE/HL).
+    reset(isCGB = false, cgbFeatures = isCGB) {
+        if (isCGB && !cgbFeatures) {
+            this.a = 0x11;
+            this.f = 0x80;
+            this.b = 0x00; this.c = 0x00;
+            this.d = 0x00; this.e = 0x08;
+            this.h = 0x00; this.l = 0x7C;
+        } else if (isCGB) {
             this.a = 0x11;
             this.f = 0x80;
             this.b = 0x00; this.c = 0x00;
@@ -202,6 +215,7 @@ export class CPU {
         if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
             this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+            else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
         }
         return this.mmu.readByte(addr);
     }
@@ -211,8 +225,33 @@ export class CPU {
         if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
             this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+            else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_WRITE);
         }
         this.mmu.writeByte(addr, val);
+    }
+
+    // ---- DMG OAM corruption bug (see PPU.oamBug) ----
+    // The 16-bit increment/decrement unit drives its input onto the address bus: an
+    // INC/DEC of a value in FE00-FEFF acts like an OAM write during the OAM scan.
+    // `idu(v)` is one internal M-cycle that increments/decrements `v`.
+    idu(v) {
+        this.pend += 4;
+        if ((v & 0xFF00) === 0xFE00 && this.ppu !== null) {
+            this.sync();
+            this.ppu.oamBug(OAMBUG_WRITE);
+        }
+    }
+
+    // Read in the same M-cycle as an IDU increment/decrement of the same address
+    // (LD A,(HL+/-), first byte of POP/RET): a read and a glitched write at once.
+    rdInc(addr) {
+        if ((addr & 0xFF00) === 0xFE00 && this.ppu !== null) {
+            this.pend += 4;
+            this.sync();
+            this.ppu.oamBug(OAMBUG_READ_INC);
+            return this.mmu.readByte(addr);
+        }
+        return this.rd(addr);
     }
 
     // ---- Main loop ----
@@ -296,7 +335,8 @@ export class CPU {
     dispatch() {
         const mmu = this.mmu;
         this.ime = false;
-        this.pend += 8;
+        this.pend += 4;
+        this.idu(this.sp);
         const pc = this.pc;
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, pc >> 8);
@@ -334,7 +374,7 @@ export class CPU {
 
     // Internal M-cycle (SP decrement), then high byte, then low byte.
     push16(val) {
-        this.pend += 4;
+        this.idu(this.sp);
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, (val >> 8) & 0xFF);
         sp = (sp - 1) & 0xFFFF;
@@ -344,7 +384,7 @@ export class CPU {
 
     pop16() {
         const sp = this.sp;
-        const lo = this.rd(sp);
+        const lo = this.rdInc(sp); // the second SP increment does not glitch
         const hi = this.rd((sp + 1) & 0xFFFF);
         this.sp = (sp + 2) & 0xFFFF;
         return (hi << 8) | lo;
@@ -513,7 +553,7 @@ export class CPU {
             case 0x00: return; // NOP
             case 0x01: { const v = this.fetch16(); this.b = v >> 8; this.c = v & 0xFF; return; }
             case 0x02: this.wr((this.b << 8) | this.c, this.a); return;
-            case 0x03: { const v = (((this.b << 8) | this.c) + 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.pend += 4; return; }
+            case 0x03: { const o = (this.b << 8) | this.c; const v = (o + 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.idu(o); return; }
             case 0x04: this.b = this.inc8(this.b); return;
             case 0x05: this.b = this.dec8(this.b); return;
             case 0x06: this.b = this.fetch8(); return;
@@ -531,7 +571,7 @@ export class CPU {
             }
             case 0x09: this.addHL((this.b << 8) | this.c); this.pend += 4; return;
             case 0x0A: this.a = this.rd((this.b << 8) | this.c); return;
-            case 0x0B: { const v = (((this.b << 8) | this.c) - 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.pend += 4; return; }
+            case 0x0B: { const o = (this.b << 8) | this.c; const v = (o - 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.idu(o); return; }
             case 0x0C: this.c = this.inc8(this.c); return;
             case 0x0D: this.c = this.dec8(this.c); return;
             case 0x0E: this.c = this.fetch8(); return;
@@ -545,7 +585,7 @@ export class CPU {
             case 0x10: this.stop(); return;
             case 0x11: { const v = this.fetch16(); this.d = v >> 8; this.e = v & 0xFF; return; }
             case 0x12: this.wr((this.d << 8) | this.e, this.a); return;
-            case 0x13: { const v = (((this.d << 8) | this.e) + 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.pend += 4; return; }
+            case 0x13: { const o = (this.d << 8) | this.e; const v = (o + 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.idu(o); return; }
             case 0x14: this.d = this.inc8(this.d); return;
             case 0x15: this.d = this.dec8(this.d); return;
             case 0x16: this.d = this.fetch8(); return;
@@ -558,7 +598,7 @@ export class CPU {
             case 0x18: this.jr(true); return;
             case 0x19: this.addHL((this.d << 8) | this.e); this.pend += 4; return;
             case 0x1A: this.a = this.rd((this.d << 8) | this.e); return;
-            case 0x1B: { const v = (((this.d << 8) | this.e) - 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.pend += 4; return; }
+            case 0x1B: { const o = (this.d << 8) | this.e; const v = (o - 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.idu(o); return; }
             case 0x1C: this.e = this.inc8(this.e); return;
             case 0x1D: this.e = this.dec8(this.e); return;
             case 0x1E: this.e = this.fetch8(); return;
@@ -577,7 +617,7 @@ export class CPU {
                 const n = (hl + 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x23: { const v = (((this.h << 8) | this.l) + 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0x23: { const o = (this.h << 8) | this.l; const v = (o + 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.idu(o); return; }
             case 0x24: this.h = this.inc8(this.h); return;
             case 0x25: this.h = this.dec8(this.h); return;
             case 0x26: this.h = this.fetch8(); return;
@@ -586,11 +626,11 @@ export class CPU {
             case 0x29: this.addHL((this.h << 8) | this.l); this.pend += 4; return;
             case 0x2A: { // LD A, (HL+)
                 const hl = (this.h << 8) | this.l;
-                this.a = this.rd(hl);
+                this.a = this.rdInc(hl);
                 const n = (hl + 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x2B: { const v = (((this.h << 8) | this.l) - 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0x2B: { const o = (this.h << 8) | this.l; const v = (o - 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.idu(o); return; }
             case 0x2C: this.l = this.inc8(this.l); return;
             case 0x2D: this.l = this.dec8(this.l); return;
             case 0x2E: this.l = this.fetch8(); return;
@@ -604,7 +644,7 @@ export class CPU {
                 const n = (hl - 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x33: this.sp = (this.sp + 1) & 0xFFFF; this.pend += 4; return;
+            case 0x33: { const o = this.sp; this.sp = (o + 1) & 0xFFFF; this.idu(o); return; }
             case 0x34: { const hl = (this.h << 8) | this.l; const v = this.rd(hl); this.wr(hl, this.inc8(v)); return; }
             case 0x35: { const hl = (this.h << 8) | this.l; const v = this.rd(hl); this.wr(hl, this.dec8(v)); return; }
             case 0x36: { const v = this.fetch8(); this.wr((this.h << 8) | this.l, v); return; }
@@ -613,11 +653,11 @@ export class CPU {
             case 0x39: this.addHL(this.sp); this.pend += 4; return;
             case 0x3A: { // LD A, (HL-)
                 const hl = (this.h << 8) | this.l;
-                this.a = this.rd(hl);
+                this.a = this.rdInc(hl);
                 const n = (hl - 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
                 return;
             }
-            case 0x3B: this.sp = (this.sp - 1) & 0xFFFF; this.pend += 4; return;
+            case 0x3B: { const o = this.sp; this.sp = (o - 1) & 0xFFFF; this.idu(o); return; }
             case 0x3C: this.a = this.inc8(this.a); return;
             case 0x3D: this.a = this.dec8(this.a); return;
             case 0x3E: this.a = this.fetch8(); return;

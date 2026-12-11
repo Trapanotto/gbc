@@ -690,3 +690,26 @@ test('MBC1M multicart: 4-bit low register, high register selects 256 KiB games',
     m2.writeByte(0x2000, 0x13);
     assert.equal(bankAt4000(m2), 0x13);
 });
+
+test('CGB hardware running a DMG cart: CGB registers exist, CGB-mode-only ones are locked', () => {
+    const m = mk({ cgb: 0 });
+    assert.equal(m.cgbMode, false);
+    assert.equal(m.cgbHardware, false);
+    assert.equal(m.readByte(0xFF4F), 0xFF); // plain DMG: nothing there
+    m.cgbHardware = true;
+    assert.equal(m.readByte(0xFF4F), 0xFE);
+    assert.equal(m.readByte(0xFF55), 0xFF);
+    assert.equal(m.readByte(0xFF4D), 0xFF);  // KEY1 locked in compatibility mode
+    assert.equal(m.readByte(0xFF70), 0xFF);  // SVBK locked
+    m.writeByte(0xFF70, 3);
+    assert.equal(m.wramBank, 1);
+    m.writeByte(0xFF55, 0x00);               // VRAM DMA locked: no transfer started
+    assert.equal(m.readByte(0xFF55), 0xFF);
+});
+
+test('a CGB cart implies CGB hardware', () => {
+    const m = mk({ cgb: 0x80 });
+    assert.equal(m.cgbMode, true);
+    assert.equal(m.cgbHardware, true);
+    assert.equal(m.readByte(0xFF70), 0xF8);
+});

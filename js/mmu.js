@@ -101,7 +101,8 @@ export class MMU {
         this.ioHandler = null;
         this.apu = null;
 
-        this.cgbMode = false;
+        this.cgbMode = false;     // cartridge uses CGB features (header flag 0x80/0xC0)
+        this.cgbHardware = false; // running on CGB hardware (superset of cgbMode; DMG carts run in compatibility mode)
         this.vbk = 0;
         this.svbk = 0;
 
@@ -136,6 +137,7 @@ export class MMU {
     loadRom(romData) {
         this.rom = romData;
         this.cgbMode = this.rom[0x143] === 0x80 || this.rom[0x143] === 0xC0;
+        this.cgbHardware = this.cgbMode;
 
         const type = this.rom[0x147] | 0;
         if (type >= 0x01 && type <= 0x03) this.mbcType = 1;
@@ -292,7 +294,7 @@ export class MMU {
         }
         if (addr < 0xFF00) {
             // Unusable area: 0 on DMG, repeating high-nibble pattern on CGB
-            return this.cgbMode ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
+            return this.cgbHardware ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
         }
         if (addr < 0xFF80) return this.readIO(addr);
         if (addr < 0xFFFF) return this.hram[addr - 0xFF80];
@@ -311,7 +313,11 @@ export class MMU {
         if (addr === 0xFF0F) return this.io[0x0F] | 0xE0;
         if (addr === 0xFF46) return this.io[0x46]; // last value written to OAM DMA
         if ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) {
-            if (addr >= 0xFF68 && !this.cgbMode) return 0xFF; // CGB palettes
+            if (addr >= 0xFF68 && !this.cgbHardware) return 0xFF; // CGB palettes
+            // Palette data is not readable while the console is in DMG compatibility mode.
+            if ((addr === 0xFF69 || addr === 0xFF6B) && !this.cgbMode) return 0xFF;
+            // BCPS/OCPS: bit 6 is unused and reads 1.
+            if ((addr === 0xFF68 || addr === 0xFF6A) && this.ppu) return this.ppu.readByte(addr) | 0x40;
             if (this.ppu) return this.ppu.readByte(addr);
             return this.io[addr & 0x7F];
         }
@@ -320,7 +326,7 @@ export class MMU {
             return this.io[addr & 0x7F];
         }
         if (addr === 0xFF4D) { // KEY1 exists on CGB only
-            if (!this.cgbMode) return 0xFF;
+            if (!this.cgbMode) return 0xFF; // KEY1 is locked out in DMG compatibility mode
             if (this.ioHandler) return this.ioHandler.readByte(addr);
             return this.io[0x4D];
         }
@@ -329,18 +335,19 @@ export class MMU {
             return this.io[addr & 0x7F];
         }
         switch (addr) {
-            case 0xFF4F: return this.cgbMode ? (this.vbk | 0xFE) : 0xFF;
+            case 0xFF4F: return this.cgbHardware ? (this.vbk | 0xFE) : 0xFF;
             case 0xFF70: return this.cgbMode ? (this.svbk | 0xF8) : 0xFF;
-            case 0xFF55: return this.cgbMode ? this.hdma5 : 0xFF;
-            case 0xFF6C: return this.cgbMode ? (this.opri | 0xFE) : 0xFF;
+            case 0xFF55: return this.cgbHardware ? this.hdma5 : 0xFF;
+            case 0xFF6C: return this.cgbHardware ? (this.opri | 0xFE) : 0xFF;
             case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: return 0xFF; // write-only
             case 0xFF4C: case 0xFF4E: case 0xFF50: case 0xFF71:
                 return 0xFF;
             // CGB-only registers (all read FF on DMG)
             case 0xFF56: return this.cgbMode ? ((this.io[0x56] & 0xC1) | 0x3E) : 0xFF; // RP: no IR light
-            case 0xFF72: case 0xFF73: case 0xFF74: return this.cgbMode ? this.io[addr & 0x7F] : 0xFF;
-            case 0xFF75: return this.cgbMode ? (this.io[0x75] | 0x8F) : 0xFF;
-            case 0xFF76: case 0xFF77: return this.cgbMode ? 0x00 : 0xFF; // PCM amplitudes: silent
+            case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
+            case 0xFF74: return this.cgbMode ? this.io[0x74] : 0xFF; // only accessible in CGB mode
+            case 0xFF75: return this.cgbHardware ? (this.io[0x75] | 0x8F) : 0xFF;
+            case 0xFF76: case 0xFF77: return this.cgbHardware ? 0x00 : 0xFF; // PCM amplitudes: silent
         }
         if ((addr >= 0xFF08 && addr <= 0xFF0E) ||
             (addr >= 0xFF57 && addr <= 0xFF67) ||
@@ -395,15 +402,22 @@ export class MMU {
     writeIO(addr, val) {
         if (addr === 0xFF46) { this.startOamDma(val); return; }
 
-        if (this.cgbMode) {
+        if (this.cgbHardware) {
             switch (addr) {
                 case 0xFF4F: this.vbk = val & 1; this.vramBank = this.vbk; this.vramOffset = this.vramBank * 8192 - 0x8000; return;
                 case 0xFF70: {
+                    if (!this.cgbMode) return; // WRAM banking is locked in DMG compatibility mode
                     this.svbk = val & 7;
                     this.wramBank = this.svbk === 0 ? 1 : this.svbk;
                     this.wramOffset = this.wramBank * 4096 - 0xD000;
                     return;
                 }
+                case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: case 0xFF55:
+                    if (!this.cgbMode) return; // VRAM DMA is locked in DMG compatibility mode
+                    break;
+                case 0xFF6C: if (!this.cgbMode) return; break; // OPRI is locked in compatibility mode
+            }
+            switch (addr) {
                 case 0xFF51: this.hdma1 = val; return;
                 case 0xFF52: this.hdma2 = val; return;
                 case 0xFF53: this.hdma3 = val; return;
@@ -705,6 +719,7 @@ export class MMU {
             ie: this.ie,
             opri: this.opri,
             cgbMode: this.cgbMode,
+            cgbHardware: this.cgbHardware,
             vbk: this.vbk,
             svbk: this.svbk,
             hdma1: this.hdma1,
@@ -769,6 +784,7 @@ export class MMU {
         this.ie = d(data.ie, 0);
         this.opri = d(data.opri, 0);
         this.cgbMode = !!data.cgbMode;
+        this.cgbHardware = data.cgbHardware !== undefined ? !!data.cgbHardware : this.cgbMode;
         this.vbk = d(data.vbk, 0);
         this.svbk = d(data.svbk, 0);
 

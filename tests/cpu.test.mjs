@@ -625,6 +625,38 @@ function mkBus(bytes, org = 0x8000) {
     return { cpu, mmu, ppu, log, rel };
 }
 
+test('DMG OAM bug hooks: IDU and FE00-FEFF accesses report to the PPU at the right M-cycle', () => {
+    // kinds: 0 = write (also IDU), 1 = read, 2 = read during increment/decrement
+    const cases = [
+        { code: [0x13], de: 0xFE00, calls: [[0, 4]] },                 // INC DE
+        { code: [0x1B], de: 0xFE00, calls: [[0, 4]] },                 // DEC DE
+        { code: [0x13], de: 0xFDFF, calls: [] },                       // value outside FExx
+        { code: [0x1B], de: 0xFF00, calls: [] },
+        { code: [0x33], sp: 0xFEFF, calls: [[0, 4]] },                 // INC SP
+        { code: [0x2A], hl: 0xFE10, calls: [[2, 4]] },                 // LD A,(HL+)
+        { code: [0x3A], hl: 0xFE10, calls: [[2, 4]] },                 // LD A,(HL-)
+        { code: [0x22], hl: 0xFE10, calls: [[0, 4]] },                 // LD (HL+),A: one write
+        { code: [0xC1], sp: 0xFEF0, calls: [[2, 4], [1, 8]] },         // POP: read+inc, read
+        { code: [0xC1], sp: 0xFDFF, calls: [[1, 8]] },
+        { code: [0xC5], sp: 0xFE10, calls: [[0, 4], [0, 8], [0, 12]] }, // PUSH: IDU, 2 writes
+        { code: [0x09], hl: 0xFE00, calls: [] },                       // ADD HL,BC: no IDU
+    ];
+    for (const c of cases) {
+        const { cpu, ppu } = mkBus(c.code);
+        const calls = [];
+        let t0 = null;
+        const step = ppu.step.bind(ppu);
+        ppu.step = (n) => { if (t0 === null) t0 = ppu.t; step(n); };
+        ppu.oamBug = (k) => calls.push([k, ppu.t - t0]);
+        if (c.de !== undefined) { cpu.d = c.de >> 8; cpu.e = c.de & 0xFF; }
+        if (c.hl !== undefined) { cpu.h = c.hl >> 8; cpu.l = c.hl & 0xFF; }
+        if (c.sp !== undefined) cpu.sp = c.sp;
+        cpu.b = 0x12; cpu.c = 0x34;
+        cpu.step();
+        assert.deepEqual(calls, c.calls, c.code.join(','));
+    }
+});
+
 test('bus timing: CALL nn reads, internal delay, then pushes high then low', () => {
     const { cpu, rel } = mkBus([0xCD, 0x00, 0x90]);
     assert.equal(cpu.step(), 24);
@@ -700,4 +732,16 @@ test('bus attached: HALT exit and idle() advance the peripherals by the cycles r
     total += cpu.step();
     assert.equal(cpu.pc, 0x8002);
     assert.equal(ppu.t - start, total);
+});
+
+test('reset(): DMG, CGB-mode cart and DMG cart on CGB hardware', () => {
+    const log = console.log; console.log = () => {};
+    const { cpu } = mk();
+    cpu.reset(false);
+    assert.deepEqual([cpu.a, cpu.d, cpu.e, cpu.h, cpu.l], [0x01, 0x00, 0xD8, 0x01, 0x4D]);
+    cpu.reset(true);
+    assert.deepEqual([cpu.a, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0xFF, 0x56, 0x00, 0x0D]);
+    cpu.reset(true, false);
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0x80, 0, 0, 0x00, 0x08, 0x00, 0x7C]);
+    console.log = log;
 });

@@ -39,12 +39,17 @@ const FRAME_DOTS = 70224;
 const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
+const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
 // LY reads the next line number this many dots before the end of HBlank.
 const LY_EARLY_DOTS = 4;
 // Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
 // the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
 // OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
 const PIXEL_DOT_OFFSET = 12;
+// OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
+// The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
+// cycles 0..3 -> row 1 (row 0 is never corrupted); blargg oam_bug 4/5 pin this down.
+const OAM_BUG_ROW_OFFSET = 1;
 
 export class PPU {
     constructor(mmu) {
@@ -85,6 +90,7 @@ export class PPU {
         this.cycles = 0;
         this.frameComplete = false;
         this.statLine = false; // STAT interrupt line (for rising-edge detection)
+        this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
 
         // DMG shades -> RGB (single place to change the look)
         this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
@@ -144,8 +150,12 @@ export class PPU {
         this.windowEnableLatch = false;
         this.frameComplete = false;
 
-        this.bgpi = 0;
-        this.obpi = 0;
+        // CGB boot ROM in DMG-compatibility mode has already loaded 8 BG and 16 OBJ palette bytes
+        // (auto-increment on), leaving the index registers at 0x88 / 0x90.
+        const compat = !!this.mmu.cgbHardware && !this.mmu.cgbMode;
+        this.bgpi = compat ? 0x88 : 0;
+        this.obpi = compat ? 0x90 : 0;
+        this.mmu.opri = compat ? 1 : 0; // compat mode: DMG-style object priority
 
         // CGB palettes start as a grayscale fallback (compat mode)
         const grey = [0x7FFF, 0x56B5, 0x294A, 0x0000];
@@ -177,6 +187,7 @@ export class PPU {
         this.spCount = 0;
         this.stat = 0x80 | 2;       // writable bits clear, mode 2
         this.statLine = false;
+        this.earlyOamIrq = false;
         this.updateLycFlag();
         this.updateStatLine(false);
 
@@ -292,6 +303,45 @@ export class PPU {
         return this.mode === 3 && (this.lcdc & 0x80) !== 0;
     }
 
+    // ---- DMG OAM corruption bug (Pan Docs "OAM Corruption Bug") ----------
+    // Called by the CPU (at the end of the M-cycle) for an access to FE00-FEFF or a 16-bit
+    // INC/DEC of a value in that range. During the OAM scan the PPU reads one 8-byte row of
+    // OAM per M-cycle; a CPU access in the same M-cycle corrupts that row. OAM has a 16-bit
+    // data bus, but the patterns are bitwise, so each word is handled as two bytes.
+    // kind: 0 = write, 1 = read, 2 = read during increment/decrement.
+    oamBug(kind) {
+        if (this.mode !== 2 || !(this.lcdc & 0x80) || this.mmu.cgbMode || this.mmu.cgbHardware) return;
+        const row = (this.cycles >> 2) + OAM_BUG_ROW_OFFSET;
+        if (row < 1 || row > 19) return; // row 0 (objects 0 and 1) is never corrupted
+        const oam = this.mmu.oam;
+        const r = row << 3, p = r - 8;
+        if (kind === 0) {
+            for (let i = 0; i < 2; i++) { // first word: ((a ^ c) & (b ^ c)) ^ c
+                const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
+                oam[r + i] = ((a ^ c) & (b ^ c)) ^ c;
+            }
+            for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
+            return;
+        }
+        if (kind === 2 && row >= 4 && row < 19) {
+            // The preceding row's first word is glitched, then that row is copied both to
+            // the accessed row and to the row two before it.
+            const pp = r - 16;
+            for (let i = 0; i < 2; i++) { // (b & (a | c | d)) | (a & c & d)
+                const a = oam[pp + i], b = oam[p + i], c = oam[r + i], d = oam[p + 4 + i];
+                oam[p + i] = (b & (a | c | d)) | (a & c & d);
+            }
+            for (let i = 0; i < 8; i++) oam[r + i] = oam[pp + i] = oam[p + i];
+        }
+        // Read corruption: first word b | (a & c) (also lands in the preceding row),
+        // last three words copied from the preceding row.
+        for (let i = 0; i < 2; i++) {
+            const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
+            oam[r + i] = oam[p + i] = b | (a & c);
+        }
+        for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
+    }
+
     // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
     // part of the current line up to "now" is drawn with the old value.
     //
@@ -307,14 +357,17 @@ export class PPU {
                 this.lcdc = val;
                 const isOn = (val & 0x80) !== 0;
                 if (wasOn && !isOn) {
-                    // LCD off: LY=0, mode 0, no STAT line. this.cycles now paces blank frames.
+                    // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
+                    // flag keeps its last value (no comparisons while off; mooneye
+                    // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
                     this.ly = 0;
                     this.cycles = 0;
                     this.mode = 0;
-                    this.stat &= ~0x07;
+                    this.stat &= ~0x03;
                     this.windowLine = 0;
                     this.windowEnableLatch = false;
-                    this.statLine = false;
+                    this.updateStatLine(false);
+                    this.earlyOamIrq = false;
                     this.lyWrapped = false;
                     this.lcdOnLine = false;
                 } else if (!wasOn && isOn) {
@@ -380,15 +433,19 @@ export class PPU {
     // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
     updateStatLine(raise = true) {
         let line = false;
-        if (this.lcdc & 0x80) {
-            const s = this.stat;
-            switch (this.mode) {
-                case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
-                case 1: line = (s & 0x10) !== 0; break;
-                case 2: line = (s & 0x20) !== 0; break;
-            }
-            if (!line && (s & 0x40) && (s & 0x04)) line = true;
+        if (!(this.lcdc & 0x80)) {
+            // LCD off: only the frozen LY=LYC flag can hold the line; no IRQ while off, but
+            // a line still high when the LCD is turned back on gives no new rising edge.
+            this.statLine = (this.stat & 0x44) === 0x44;
+            return;
         }
+        const s = this.stat;
+        switch (this.mode) {
+            case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
+            case 1: line = (s & 0x10) !== 0; break;
+            case 2: line = (s & 0x20) !== 0; break;
+        }
+        if (!line && (s & 0x40) && (s & 0x04)) line = true;
         if (line && !this.statLine && raise) this.mmu.io[0x0F] |= 2;
         this.statLine = line;
     }
@@ -454,12 +511,18 @@ export class PPU {
                         break;
                     }
                     const len = LINE_DOTS - MODE2_DOTS - this.mode3Len;
+                    if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
+                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
+                        this.earlyOamIrq = true;
+                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                    }
                     if (this.cycles < len) return;
                     this.cycles -= len;
                     const ly = this.ly + 1;
                     if (ly >= 144) {
                         // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
-                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                        this.earlyOamIrq = false;
                         this.enter(ly, 1);
                         this.mmu.io[0x0F] |= 1; // VBlank IRQ
                         this.frameComplete = true;
@@ -510,7 +573,10 @@ export class PPU {
         switch (this.mode) {
             case 2: r = MODE2_DOTS - this.cycles; break;
             case 3: r = this.mode3Len - this.cycles; break;
-            case 0: r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles; break;
+            case 0:
+                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles;
+                if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
+                break;
             default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
         }
         return r > 0 ? r : 1;
@@ -598,14 +664,18 @@ export class PPU {
                 while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
                 ord[j + 1] = i;
             }
-            let nSeen = 0;
+            let nSeen = 0, drawn = false;
             const scx = this.scx;
             for (let k = 0; k < count; k++) {
                 const x = spX[ord[k]];       // screen X of the leftmost pixel (-8..247)
                 if (x >= 160) continue;      // OAM X >= 168: not drawn, no penalty
-                if (x === -8) { len += 11; continue; }
                 let key, rem;
-                if (x >= winStart) {
+                if (x === -8) {
+                    // OAM X = 0: 11 dots regardless of SCX for the first such object; further
+                    // objects at X = 0 share its fetch like objects on the same tile (6 dots).
+                    key = 0x200;
+                    rem = 7;
+                } else if (x >= winStart) {
                     const c = x - wx + 7;    // window coordinate
                     key = 0x100 | ((c >> 3) & 0xFF);
                     rem = 7 - (c & 7);
@@ -621,7 +691,12 @@ export class PPU {
                     if (rem > 2) len += rem - 2;
                 }
                 len += 6;
+                drawn = true;
             }
+            // The CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends
+            // (mooneye intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this
+            // model shows it at the end of an M-cycle: end 3 dots earlier to match.
+            if (drawn) len -= 3;
         }
         return len > MODE3_MAX ? MODE3_MAX : len;
     }
