@@ -48,13 +48,34 @@ function asciiText(bytes) {
     return s;
 }
 
+// Greyscale DMG shades used by the screenshot-based suites (shade 0 = lightest).
+export const GREY_DMG_COLORS = [[0xFF, 0xFF, 0xFF], [0xAA, 0xAA, 0xAA], [0x55, 0x55, 0x55], [0x00, 0x00, 0x00]];
+
+const fib = (cpu) => cpu.b === 3 && cpu.c === 5 && cpu.d === 8 && cpu.e === 13 && cpu.h === 21 && cpu.l === 34;
+const hex2 = (v) => v.toString(16).padStart(2, '0');
+
 /**
  * @param {string} romPath
- * @param {{maxFrames?: number, model?: 'auto'|'dmg'|'cgb'}} opts
- *   model: 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode; 'cgb' = CGB hardware (DMG-header carts run in compatibility mode).
- * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash', detail:string, frames:number, serial:string}>}
+ * @param {object} opts
+ * @param {number} [opts.maxFrames] give up after this many frames (status 'timeout')
+ * @param {'auto'|'dmg'|'cgb'} [opts.model] 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode;
+ *   'cgb' = CGB hardware (DMG-header carts run in compatibility mode).
+ * @param {boolean} [opts.stopOnLdBB] stop at the first LD B,B (opcode 0x40) breakpoint: status 'pass' when the
+ *   registers hold the Fibonacci numbers, 'fail' otherwise (screenshot tests judge `frame` themselves).
+ *   Disables the Blargg / Mooneye heuristics.
+ * @param {number} [opts.runFrames] run exactly this many frames, then stop with status 'done' (no heuristics).
+ * @param {boolean} [opts.captureFrame] return `frame`: a copy of the RGBA framebuffer when the run stops. DMG shades
+ *   are rendered as 0xFF/0xAA/0x55/0x00 grey.
+ * @param {Array<[number, string, boolean]>} [opts.inputs] joypad script: [frame, button, pressed] (button names as
+ *   in IO.setButton: a b select start right left up down), applied when that frame begins.
+ * @param {'wall'|'emulated'} [opts.clock] MBC3 RTC clock source: 'wall' (default, Date.now) or 'emulated'
+ *   (derived from the emulated cycle count, deterministic).
+ * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash'|'break'|'done', detail:string, frames:number,
+ *   serial:string, cgbMode?:boolean, frame?:Uint8Array}>}
  */
-export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {}) {
+export async function runRom(romPath, {
+    maxFrames = 3600, model = 'auto', stopOnLdBB = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
+} = {}) {
     const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
     console.log = console.warn = console.info = () => {};
     let serial = '';
@@ -63,6 +84,8 @@ export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {})
         const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
         const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
         mmu.verbose = false;
+        // 4194304 Hz system clock = 70224 cycles per frame * 59.7275 frames per second
+        if (clock === 'emulated') mmu.now = () => Math.floor(cycles * 1000 / 4194304);
         mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
         cpu.attachBus({ ppu, apu, io }); // the CPU advances PPU/APU/timers/DMA itself
         mmu.loadRom(new Uint8Array(readFileSync(romPath)));
@@ -70,19 +93,34 @@ export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {})
         // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
         if (model === 'cgb') mmu.cgbHardware = true;
         cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        if (captureFrame) ppu.setDmgColors(GREY_DMG_COLORS);
 
         const serialBytes = [];
         io.onSerialByte = (b) => { serialBytes.push(b & 0xFF); serial += String.fromCharCode(b & 0xFF); };
 
         let verdict = null;      // { status, detail }
         let verdictAt = 0;
-        const limit = maxFrames * CYCLES_PER_FRAME;
+        const limit = (runFrames || maxFrames) * CYCLES_PER_FRAME;
         let nextBlarggPoll = 0, nextScreenPoll = 0;
+        const script = [...inputs].sort((a, b) => a[0] - b[0]);
+        let nextInput = 0;
+        const heuristics = !stopOnLdBB && !runFrames;
+        const extra = () => ({ cgbMode: !!mmu.cgbMode, ...(captureFrame ? { frame: ppu.frameBuffer.data.slice() } : {}) });
 
         const setVerdict = (status, detail) => { verdict = { status, detail }; verdictAt = cycles; };
 
         while (cycles < limit) {
-            if (verdict) {
+            while (nextInput < script.length && cycles >= script[nextInput][0] * CYCLES_PER_FRAME) {
+                const [, button, pressed] = script[nextInput++];
+                io.setButton(button, pressed, 'script');
+            }
+            if (!heuristics) {
+                if (stopOnLdBB && mmu.readByte(cpu.pc) === 0x40) {
+                    const regs = `B=${hex2(cpu.b)} C=${hex2(cpu.c)} D=${hex2(cpu.d)} E=${hex2(cpu.e)} H=${hex2(cpu.h)} L=${hex2(cpu.l)}`;
+                    const frames = Math.round(cycles / CYCLES_PER_FRAME);
+                    return { status: fib(cpu) ? 'pass' : 'fail', detail: `LD B,B at ${frames} frames: ${regs}`, frames, serial: serial.trim(), ...extra() };
+                }
+            } else if (verdict) {
                 if (cycles - verdictAt > GRACE_CYCLES) break;
             } else {
                 // Mooneye: LD B,B with Fibonacci (pass) or 0x42 (fail) in the registers.
@@ -126,6 +164,8 @@ export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {})
             const detail = verdict.detail.startsWith('blargg ram') || verdict.detail.startsWith('screen:') || verdict.detail.startsWith('mooneye') ? verdict.detail : (text || verdict.detail || 'ok');
             return { status: verdict.status, detail, frames, serial: text };
         }
+        if (runFrames) return { status: 'done', detail: `ran ${runFrames} frames`, frames, serial: text, ...extra() };
+        if (!heuristics) return { status: 'timeout', detail: text || `no LD B,B after ${maxFrames} frames`, frames, serial: text, ...extra() };
         return { status: 'timeout', detail: text || `no verdict after ${maxFrames} frames`, frames, serial: text };
     } catch (e) {
         return { status: 'crash', detail: (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : String(e)), frames: Math.round(cycles / CYCLES_PER_FRAME), serial: serial.trim() };

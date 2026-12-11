@@ -1,5 +1,7 @@
-// Accuracy regression test: runs the public Blargg / Mooneye ROMs through the emulator and
-// compares each result with tests/rom-baseline.json.
+// Accuracy regression test: runs the public Blargg / Mooneye / dmg-acid2 / cgb-acid2 / Mealybug Tearoom /
+// SameSuite / rtc3test ROMs through the emulator and compares each result with tests/rom-baseline.json.
+// Screenshot-based suites must match their reference PNG exactly (colour convention: tests/screenshot.mjs);
+// their baseline keys carry '@model' (and '#subtest' for rtc3test).
 //   node tools/fetch-test-roms.mjs                       # download ROMs once
 //   node --test tests/roms.test.mjs                       # run (ROMs with baseline "pass" must still pass)
 //   UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs # rewrite the baseline from current results
@@ -20,7 +22,9 @@ const romsDir = path.join(here, 'roms');
 const baselinePath = path.join(here, 'rom-baseline.json');
 const UPDATE = process.env.UPDATE_ROM_BASELINE === '1';
 
-if (!existsSync(path.join(romsDir, 'blargg')) && !existsSync(path.join(romsDir, 'mooneye'))) {
+const SUITES = ['blargg', 'mooneye', 'dmg-acid2', 'cgb-acid2', 'mealybug-tearoom-tests', 'same-suite', 'rtc3test'];
+
+if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     test('ROM accuracy suites', { skip: 'tests/roms/ not found - run `node tools/fetch-test-roms.mjs` to download the test ROMs' }, () => {});
 } else {
     const { runRom } = await import('./rom-runner.mjs');
@@ -88,20 +92,108 @@ if (!existsSync(path.join(romsDir, 'blargg')) && !existsSync(path.join(romsDir, 
         }
     }
 
+    // Every group becomes [name, cases]; a case is { key, file, opts, ref? } where key is the baseline key
+    // (the ROM path, plus '#subtest' / '@model' when one ROM is run several ways) and ref a reference
+    // screenshot that the final frame must match exactly.
+    const suites = groups.map(([name, maxFrames, files, groupModel]) => [name, files.map((f) => ({
+        key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : 'auto') },
+    }))]);
+    const exists = (f) => existsSync(f) ? f : null;
+    const shot = (file, model, ref, maxFrames = 300) => ({
+        key: `${rel(file)}@${model}`, file, ref,
+        opts: { model, maxFrames, stopOnLdBB: true, captureFrame: true, clock: 'emulated' },
+    });
+
+    // dmg-acid2 / cgb-acid2: LD B,B when done; DMG and CGB (compatibility mode) references for dmg-acid2.
+    const dmgAcid2 = path.join(romsDir, 'dmg-acid2');
+    if (exists(path.join(dmgAcid2, 'dmg-acid2.gb'))) {
+        const f = path.join(dmgAcid2, 'dmg-acid2.gb');
+        suites.push(['dmg-acid2', [shot(f, 'dmg', path.join(dmgAcid2, 'dmg-acid2-dmg.png')), shot(f, 'cgb', path.join(dmgAcid2, 'dmg-acid2-cgb.png'))]]);
+    }
+    const cgbAcid2 = path.join(romsDir, 'cgb-acid2');
+    if (exists(path.join(cgbAcid2, 'cgb-acid2.gbc'))) {
+        suites.push(['cgb-acid2', [shot(path.join(cgbAcid2, 'cgb-acid2.gbc'), 'cgb', path.join(cgbAcid2, 'cgb-acid2.png'))]]);
+    }
+
+    // Mealybug Tearoom: screenshot at LD B,B. DMG reference = *_dmg_blob.png; CGB reference = *_cgb_d.png
+    // (closest to the CGB D/E this emulator models), else *_cgb_c.png. The DMG-CPU B variants (*_dmg_b)
+    // are not used. ROMs without any reference (win_without_bg) are skipped; the dma/ and mbc/ ROMs report
+    // Mooneye-style Fibonacci registers at LD B,B and run on CGB hardware.
+    const mealybug = path.join(romsDir, 'mealybug-tearoom-tests');
+    const mbDmg = [], mbCgb = [], mbOther = [];
+    for (const f of walk(mealybug)) {
+        const base = f.replace(/\.gbc?$/, '');
+        if (/[\\/]ppu[\\/]/.test(f)) {
+            const dmgRef = exists(base + '_dmg_blob.png');
+            const cgbRef = exists(base + '_cgb_d.png') || exists(base + '_cgb_c.png');
+            if (dmgRef) mbDmg.push(shot(f, 'dmg', dmgRef));
+            if (cgbRef) mbCgb.push(shot(f, 'cgb', cgbRef));
+        } else {
+            mbOther.push({ key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 1200, stopOnLdBB: true, clock: 'emulated' } });
+        }
+    }
+    if (mbDmg.length) suites.push(['mealybug/ppu (dmg)', mbDmg]);
+    if (mbCgb.length) suites.push(['mealybug/ppu (cgb)', mbCgb]);
+    if (mbOther.length) suites.push(['mealybug/dma+mbc (cgb)', mbOther]);
+
+    // SameSuite: Fibonacci registers at LD B,B = pass. Run on CGB hardware (the suite targets CGB; some apu
+    // tests are CGB-E only). Skipped: sgb/ (SGB-only) and revision-specific ROMs for other revisions
+    // (-A, -cgb0*, -cgbB*); -cgbDE is kept.
+    const same = path.join(romsDir, 'same-suite');
+    const sameFiles = walk(same).filter((f) => !/[\\/]sgb[\\/]/.test(f) && !/-(A|cgb0\w*|cgbB\w*)\.gbc?$/.test(f));
+    const sameDirs = [...new Set(sameFiles.map((f) => path.dirname(rel(f))))].sort();
+    for (const d of sameDirs) {
+        suites.push([d, sameFiles.filter((f) => path.dirname(rel(f)) === d).map((f) => ({
+            key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 600, stopOnLdBB: true, clock: 'emulated' },
+        }))]);
+    }
+
+    // rtc3test: menu-driven. Script the joypad (sub-test selection, then A), run for the documented test
+    // duration (emulated seconds) plus a margin with an emulated RTC clock, then compare the screen.
+    const rtcRom = path.join(romsDir, 'rtc3test', 'rtc3test.gb');
+    if (exists(rtcRom)) {
+        const subtests = [['basic-tests', [], 13], ['range-tests', ['down'], 8], ['sub-second-writes', ['down', 'down'], 26]];
+        for (const [model, refModel] of [['dmg', 'dmg'], ['auto', 'cgb']]) {
+            const cases = subtests.map(([name, moves, secs]) => {
+                const inputs = [];
+                let fr = 60;
+                for (const b of [...moves, 'a']) { inputs.push([fr, b, true], [fr + 6, b, false]); fr += 15; }
+                return {
+                    key: `${rel(rtcRom)}#${name}@${refModel}`, file: rtcRom,
+                    ref: path.join(romsDir, 'rtc3test', `rtc3test-${name}-${refModel}.png`),
+                    opts: { model, runFrames: fr + Math.ceil(secs * 60) + 120, captureFrame: true, inputs, clock: 'emulated' },
+                };
+            });
+            suites.push([`rtc3test (${refModel})`, cases]);
+        }
+    }
+
     const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, 'utf8')) : {};
 
     test('ROM accuracy suites', { timeout: 30 * 60 * 1000 }, async () => {
-        const results = {};   // rel path -> { status, detail, frames }
-        const summary = [];   // [group, passed, total]
+        const { compareFrame } = await import('./screenshot.mjs');
+        const results = {};   // baseline key -> { status, detail, frames }
+        const summary = [];   // [group, passed, total, seconds]
         const t0 = Date.now();
-        for (const [name, maxFrames, files, groupModel] of groups) {
+        for (const [name, cases] of suites) {
+            if (!cases.length) continue;
             let passed = 0;
-            for (const f of files) {
-                const r = await runRom(f, { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : 'auto') });
-                results[rel(f)] = r;
+            const tg = Date.now();
+            for (const c of cases) {
+                let r = await runRom(c.file, c.opts);
+                if (c.ref && r.frame) {
+                    // Screenshot tests: the frame decides, whatever the registers say.
+                    const { diff, total } = compareFrame(r.frame, r.cgbMode, c.ref);
+                    const where = r.status === 'timeout' ? `no LD B,B within ${c.opts.maxFrames} frames, ` : '';
+                    r = diff === 0
+                        ? { ...r, status: 'pass', detail: `${where}screenshot matches` }
+                        : { ...r, status: r.status === 'timeout' ? 'timeout' : 'fail', detail: `${where}${diff} of ${total} pixels differ from ${path.basename(c.ref)}` };
+                }
+                delete r.frame;
+                results[c.key] = r;
                 if (r.status === 'pass') passed++;
             }
-            summary.push([name, passed, files.length]);
+            summary.push([name, passed, cases.length, (Date.now() - tg) / 1000]);
         }
 
         const regressions = [], improved = [], isNew = [], stillFailing = [];
@@ -125,7 +217,11 @@ if (!existsSync(path.join(romsDir, 'blargg')) && !existsSync(path.join(romsDir, 
 
         console.log('\n=== Summary (passed / total) ===');
         let tp = 0, tt = 0;
-        for (const [n, p, t] of summary) { console.log(`  ${n.padEnd(34)} ${String(p).padStart(3)} / ${t}`); tp += p; tt += t; }
+        for (const [n, p, t, s] of summary) {
+            console.log(`  ${n.padEnd(34)} ${String(p).padStart(3)} / ${String(t).padEnd(4)} ${s >= 0.5 ? `(${s.toFixed(1)} s)` : ''}`.trimEnd());
+            tp += p; tt += t;
+        }
+        for (const s of SUITES) if (!existsSync(path.join(romsDir, s))) console.log(`  (${s}: not downloaded - run node tools/fetch-test-roms.mjs)`);
         console.log(`  ${'TOTAL'.padEnd(34)} ${String(tp).padStart(3)} / ${tt}   (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
 
         if (UPDATE) {

@@ -924,6 +924,7 @@ export class PPU {
             cycles: this.cycles,
             frameComplete: this.frameComplete,
             statLine: this.statLine,
+            earlyOamIrq: this.earlyOamIrq,
             windowLine: this.windowLine,
             windowEnableLatch: this.windowEnableLatch,
             sgbMask: this.sgbMask,
@@ -970,6 +971,7 @@ export class PPU {
         this.mode = data.mode ?? 2;
         this.cycles = data.cycles ?? 0;
         this.frameComplete = !!data.frameComplete;
+        this.earlyOamIrq = !!data.earlyOamIrq; // absent in older states
         this.windowLine = data.windowLine || 0;
         this.windowEnableLatch = !!data.windowEnableLatch;
         this.sgbMask = data.sgbMask || 0;

@@ -2893,6 +2893,7 @@ class PPU {
             cycles: this.cycles,
             frameComplete: this.frameComplete,
             statLine: this.statLine,
+            earlyOamIrq: this.earlyOamIrq,
             windowLine: this.windowLine,
             windowEnableLatch: this.windowEnableLatch,
             sgbMask: this.sgbMask,
@@ -2939,6 +2940,7 @@ class PPU {
         this.mode = data.mode ?? 2;
         this.cycles = data.cycles ?? 0;
         this.frameComplete = !!data.frameComplete;
+        this.earlyOamIrq = !!data.earlyOamIrq; // absent in older states
         this.windowLine = data.windowLine || 0;
         this.windowEnableLatch = !!data.windowEnableLatch;
         this.sgbMask = data.sgbMask || 0;
@@ -4773,6 +4775,8 @@ class IO {
             prepareSpeedSwitch: this.prepareSpeedSwitch,
             doubleSpeed: this.doubleSpeed,
             reloadDelay: this.reloadDelay,
+            // only a reload within the last 8 T-cycles is observable (a long updateTimers() call can leave a larger value)
+            reloadedAgo: this.reloadedAgo >= 0 && this.reloadedAgo <= 8 ? this.reloadedAgo : -1,
             sb: this.sb,
             sc: this.sc,
             serialCycles: this.serialCycles
@@ -4790,7 +4794,8 @@ class IO {
         this.prepareSpeedSwitch = !!data.prepareSpeedSwitch;
         this.doubleSpeed = !!data.doubleSpeed;
         this.reloadDelay = (data.reloadDelay ?? 0) & 7;
-        this.reloadedAgo = -1;
+        // Absent in older states: "long ago"
+        this.reloadedAgo = typeof data.reloadedAgo === 'number' && data.reloadedAgo >= 0 && data.reloadedAgo <= 8 ? data.reloadedAgo : -1;
         this.sb = (data.sb ?? 0) & 0xFF;
         this.sc = (data.sc ?? 0) & 0x83;
         this.serialCycles = Math.max(0, data.serialCycles ?? 0);

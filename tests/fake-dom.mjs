@@ -1,0 +1,317 @@
+// Small hand-written fake browser environment for tests/main.test.mjs.
+// Installs document, window, canvas 2D context, requestAnimationFrame, AudioContext /
+// AudioWorkletNode, localStorage, navigator.getGamepads, location and ImageData on globalThis.
+// Elements are created from every id="..." found in index.html, so a lookup of an id that
+// the page does not define returns null (like a browser) and is recorded in env.missingIds.
+import { readFileSync } from 'node:fs';
+
+class Listeners {
+    constructor() { this.map = new Map(); }
+    add(type, fn, opts) {
+        if (!this.map.has(type)) this.map.set(type, []);
+        this.map.get(type).push({ fn, once: !!(opts && typeof opts === 'object' && opts.once) });
+    }
+    dispatch(target, type, props = {}) {
+        const ev = {
+            type, target, defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+            ...props,
+        };
+        const list = this.map.get(type);
+        if (list) {
+            for (const entry of [...list]) {
+                if (entry.once) list.splice(list.indexOf(entry), 1);
+                entry.fn(ev);
+            }
+        }
+        return ev;
+    }
+    count(type) { return (this.map.get(type) || []).length; }
+}
+
+class FakeElement {
+    constructor(id, tag = 'div') {
+        this.id = id;
+        this.tagName = tag.toUpperCase();
+        this.style = {};
+        this.textContent = '';
+        this.value = '';
+        this.files = [];
+        this._classes = new Set();
+        this._listeners = new Listeners();
+        const classes = this._classes;
+        this.classList = {
+            add: (c) => classes.add(c),
+            remove: (c) => classes.delete(c),
+            toggle: (c, on) => { if (on === undefined ? !classes.has(c) : on) classes.add(c); else classes.delete(c); },
+            contains: (c) => classes.has(c),
+        };
+    }
+    addEventListener(type, fn, opts) { this._listeners.add(type, fn, opts); }
+    dispatch(type, props) { return this._listeners.dispatch(this, type, props); }
+    listenerCount(type) { return this._listeners.count(type); }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 10, bottom: 10, width: 10, height: 10 }; }
+    select() {}
+}
+
+export function parseIndexIds(htmlPath) {
+    const html = readFileSync(htmlPath, 'utf8');
+    const ids = new Map(); // id -> tag
+    for (const m of html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"/g)) ids.set(m[2], m[1]);
+    return ids;
+}
+
+class FakeCanvasContext {
+    constructor() { this.putImageDataCalls = 0; this.lastImage = null; this.fillStyle = ''; }
+    putImageData(img) { this.putImageDataCalls++; this.lastImage = img; }
+    fillRect() {}
+}
+
+class FakeAudioContext {
+    constructor() {
+        this.sampleRate = 48000;
+        this.state = 'running';
+        this.destination = {};
+        this.onstatechange = null;
+        this.scriptProcessors = [];
+        this.audioWorklet = { addModule: async (url) => { FakeAudioContext.moduleUrls.push(url); } };
+        FakeAudioContext.instances.push(this);
+    }
+    createGain() { return { gain: { value: 1 }, connect() {} }; }
+    createScriptProcessor(size, inCh, outCh) {
+        const node = { size, inCh, outCh, onaudioprocess: null, connect() {} };
+        this.scriptProcessors.push(node);
+        return node;
+    }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+}
+FakeAudioContext.instances = [];
+FakeAudioContext.moduleUrls = [];
+
+class FakeAudioWorkletNode {
+    constructor(ctx, name, opts) {
+        this.ctx = ctx; this.name = name; this.opts = opts;
+        this.onprocessorerror = null;
+        this.messages = [];
+        const node = this;
+        this.port = {
+            onmessage: null,
+            postMessage(msg, transfer) { node.messages.push(msg); },
+        };
+        FakeAudioWorkletNode.instances.push(this);
+    }
+    connect() {}
+    disconnect() {}
+}
+FakeAudioWorkletNode.instances = [];
+
+// Minimal in-memory stand-in for the parts of IndexedDB that StateStore uses
+// (values are structured-cloned like the real thing).
+export function createFakeIndexedDB() {
+    const databases = new Map();
+    function makeDb() {
+        const stores = new Map();
+        return {
+            version: 0,
+            objectStoreNames: { contains: (name) => stores.has(name) },
+            createObjectStore(name) { stores.set(name, new Map()); return stores.get(name); },
+            transaction(storeName) {
+                const data = stores.get(storeName);
+                if (!data) throw new Error('NotFoundError: no such store ' + storeName);
+                const tx = {
+                    oncomplete: null, onerror: null, onabort: null, error: null, _pending: 0, _done: false,
+                    _finish() {
+                        if (this._pending === 0 && !this._done) {
+                            this._done = true;
+                            queueMicrotask(() => this.oncomplete && this.oncomplete({ target: this }));
+                        }
+                    },
+                    objectStore() {
+                        const track = (fn) => {
+                            const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                            tx._pending++;
+                            queueMicrotask(() => {
+                                req.result = fn();
+                                tx._pending--;
+                                if (req.onsuccess) req.onsuccess({ target: req });
+                                tx._finish();
+                            });
+                            return req;
+                        };
+                        return {
+                            get: (key) => track(() => (data.has(key) ? structuredClone(data.get(key)) : undefined)),
+                            put: (value, key) => track(() => { data.set(key, structuredClone(value)); return key; }),
+                            delete: (key) => track(() => { data.delete(key); return undefined; }),
+                        };
+                    },
+                };
+                return tx;
+            },
+        };
+    }
+    return {
+        databases,
+        open(name, version) {
+            const req = { result: undefined, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+            queueMicrotask(() => {
+                let db = databases.get(name);
+                if (!db) { db = makeDb(); databases.set(name, db); }
+                req.result = db;
+                if (db.version < version) {
+                    db.version = version;
+                    if (req.onupgradeneeded) req.onupgradeneeded({ target: req });
+                }
+                if (req.onsuccess) req.onsuccess({ target: req });
+            });
+            return req;
+        },
+    };
+}
+
+function setGlobal(name, value) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+}
+
+/**
+ * Installs the fake environment. Returns an env object (see below); call env.uninstall() to restore.
+ * @param {{indexHtml: string}} opts
+ */
+export function installFakeDom({ indexHtml }) {
+    const saved = new Map();
+    const names = ['document', 'window', 'ImageData', 'requestAnimationFrame', 'cancelAnimationFrame',
+        'localStorage', 'navigator', 'location', 'indexedDB', 'AudioWorkletNode', 'fetch'];
+    for (const n of names) saved.set(n, Object.getOwnPropertyDescriptor(globalThis, n));
+
+    const idTags = parseIndexIds(indexHtml);
+    const elements = new Map();
+    for (const [id, tag] of idTags) elements.set(id, new FakeElement(id, tag));
+    const missingIds = new Set();
+
+    const ctx = new FakeCanvasContext();
+    elements.get('screen').getContext = (kind) => (kind === '2d' ? ctx : null);
+
+    const docListeners = new Listeners();
+    const dpad = new FakeElement(null, 'div');
+    const document = {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        getElementById(id) {
+            const el = elements.get(id);
+            if (!el) { missingIds.add(id); return null; }
+            return el;
+        },
+        querySelector: (sel) => (sel === '.dpad' ? dpad : null),
+        addEventListener: (t, fn, o) => docListeners.add(t, fn, o),
+        createElement: (tag) => new FakeElement(null, tag),
+        execCommand() { return true; },
+    };
+    const windowListeners = new Listeners();
+    const win = {
+        AudioContext: FakeAudioContext,
+        addEventListener: (t, fn, o) => windowListeners.add(t, fn, o),
+    };
+
+    // requestAnimationFrame: callbacks run only when the test calls env.frames(n)
+    let rafId = 0;
+    const rafQueue = new Map();
+    let clock = 1000; // fake ms timestamp passed to the callbacks
+    const FRAME_MS = 70224 / 4194.304; // exactly one Game Boy frame
+
+    const storage = new Map();
+    const localStorage = {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => { storage.set(k, String(v)); },
+        removeItem: (k) => { storage.delete(k); },
+        get length() { return storage.size; },
+    };
+
+    const gamepads = [null];
+    const navigator = { getGamepads: () => gamepads, userAgent: 'fake' };
+
+    setGlobal('document', document);
+    setGlobal('window', win);
+    setGlobal('ImageData', class {
+        constructor(w, h) { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); }
+    });
+    setGlobal('requestAnimationFrame', (cb) => { const id = ++rafId; rafQueue.set(id, cb); return id; });
+    setGlobal('cancelAnimationFrame', (id) => { rafQueue.delete(id); });
+    setGlobal('localStorage', localStorage);
+    setGlobal('navigator', navigator);
+    const location = { protocol: 'http:' };
+    setGlobal('location', location);
+    setGlobal('AudioWorkletNode', FakeAudioWorkletNode);
+    setGlobal('indexedDB', createFakeIndexedDB());
+
+    const env = {
+        location, document, window: win, elements, missingIds, idTags, ctx, localStorage, storage, gamepads,
+        FakeAudioContext, FakeAudioWorkletNode, FRAME_MS,
+        el: (id) => elements.get(id),
+        keydown: (key, extra) => docListeners.dispatch(document, 'keydown', { key, ...extra }),
+        keyup: (key, extra) => docListeners.dispatch(document, 'keyup', { key, ...extra }),
+        docEvent: (type, props) => docListeners.dispatch(document, type, props),
+        winEvent: (type, props) => windowListeners.dispatch(win, type, props),
+        pendingFrames: () => rafQueue.size,
+        // Runs n animation frames of `ms` fake milliseconds each (default: one GB frame)
+        frames(n, ms = FRAME_MS) {
+            for (let i = 0; i < n; i++) {
+                const entries = [...rafQueue.entries()];
+                rafQueue.clear();
+                clock += ms;
+                for (const [, cb] of entries) cb(clock);
+            }
+        },
+        // Lets pending promises (file reads, IndexedDB fake, addModule) settle
+        async settle() { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); },
+        uninstall() {
+            for (const [n, d] of saved) {
+                if (d) Object.defineProperty(globalThis, n, d); else delete globalThis[n];
+            }
+        },
+    };
+    return env;
+}
+
+// ---- Synthetic ROMs --------------------------------------------------------
+//
+// 32 KiB, no MBC. Entry: nop; jp 0150h. The program (at 0150h):
+//   LCD off, fill VRAM tile 0 with FF (so the whole BG is colour 3), LCD on, then forever:
+//     select directions -> C000 = P1;  select buttons -> C002 = P1;  inc (C001)
+export function makeRom({ cgb = false, battery = false } = {}) {
+    const rom = new Uint8Array(0x8000);
+    rom.set([0x00, 0xC3, 0x50, 0x01], 0x100); // nop; jp 0x0150
+    const title = 'SYNTH';
+    for (let i = 0; i < title.length; i++) rom[0x134 + i] = title.charCodeAt(i);
+    rom[0x143] = cgb ? 0x80 : 0x00;
+    rom[0x147] = battery ? 0x03 : 0x00; // MBC1+RAM+BATTERY, or ROM only
+    rom[0x148] = 0x00; // 32 KiB
+    rom[0x149] = battery ? 0x02 : 0x00; // 8 KiB RAM, or none
+    let sum = 0;
+    for (let i = 0x134; i <= 0x14C; i++) sum = (sum - rom[i] - 1) & 0xFF;
+    rom[0x14D] = sum;
+    const prog = [
+        0xAF,                   // 0150 xor a
+        0xE0, 0x40,             // 0151 ldh (40),a      LCD off
+        0x21, 0x00, 0x80,       // 0153 ld hl,8000
+        0x06, 0x10,             // 0156 ld b,16
+        0x3E, 0xFF,             // 0158 ld a,FF
+        0x22,                   // 015A ld (hl+),a
+        0x05,                   // 015B dec b
+        0x20, 0xFC,             // 015C jr nz,015A
+        0x3E, 0x91,             // 015E ld a,91
+        0xE0, 0x40,             // 0160 ldh (40),a      LCD on
+        // loop: 0162
+        0x3E, 0x20,             // 0162 ld a,20         select the d-pad
+        0xE0, 0x00,             // 0164 ldh (00),a
+        0xF0, 0x00,             // 0166 ldh a,(00)
+        0xEA, 0x00, 0xC0,       // 0168 ld (C000),a
+        0x3E, 0x10,             // 016B ld a,10         select the buttons
+        0xE0, 0x00,             // 016D ldh (00),a
+        0xF0, 0x00,             // 016F ldh a,(00)
+        0xEA, 0x02, 0xC0,       // 0171 ld (C002),a
+        0x21, 0x01, 0xC0,       // 0174 ld hl,C001
+        0x34,                   // 0177 inc (hl)
+        0x18, 0xE8,             // 0178 jr 0162
+    ];
+    rom.set(prog, 0x150);
+    return rom;
+}

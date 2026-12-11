@@ -459,6 +459,8 @@ export class IO {
             prepareSpeedSwitch: this.prepareSpeedSwitch,
             doubleSpeed: this.doubleSpeed,
             reloadDelay: this.reloadDelay,
+            // only a reload within the last 8 T-cycles is observable (a long updateTimers() call can leave a larger value)
+            reloadedAgo: this.reloadedAgo >= 0 && this.reloadedAgo <= 8 ? this.reloadedAgo : -1,
             sb: this.sb,
             sc: this.sc,
             serialCycles: this.serialCycles
@@ -476,7 +478,8 @@ export class IO {
         this.prepareSpeedSwitch = !!data.prepareSpeedSwitch;
         this.doubleSpeed = !!data.doubleSpeed;
         this.reloadDelay = (data.reloadDelay ?? 0) & 7;
-        this.reloadedAgo = -1;
+        // Absent in older states: "long ago"
+        this.reloadedAgo = typeof data.reloadedAgo === 'number' && data.reloadedAgo >= 0 && data.reloadedAgo <= 8 ? data.reloadedAgo : -1;
         this.sb = (data.sb ?? 0) & 0xFF;
         this.sc = (data.sc ?? 0) & 0x83;
         this.serialCycles = Math.max(0, data.serialCycles ?? 0);
