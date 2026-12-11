@@ -328,6 +328,16 @@ export class APU {
     }
 
     step(cycles) {
+        // Large steps (HALT fast-forward passes hundreds of cycles at once) must be
+        // split: the sampler below averages everything accumulated in one call into
+        // a single sample, so a step spanning several output samples would emit one
+        // real sample followed by zeros (audible as rattling). 16 cycles is shorter
+        // than one output sample at any realistic sample rate.
+        while (cycles > 16) {
+            this.step(16);
+            cycles -= 16;
+        }
+
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
         // phase is preserved across power cycles.

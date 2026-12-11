@@ -835,3 +835,28 @@ describe('model selection and savestates of the new state', () => {
         assert.equal(c.ch3.readAge, -1);
     });
 });
+
+test('large step() calls produce the same samples as many small ones (no zero-filled gaps)', () => {
+    const run = (chunk) => {
+        const apu = new APU();
+        apu.reset();
+        apu.writeByte(0xFF26, 0x80);
+        apu.writeByte(0xFF25, 0xFF);
+        apu.writeByte(0xFF24, 0x77);
+        apu.writeByte(0xFF11, 0x80);
+        apu.writeByte(0xFF12, 0xF0);
+        apu.writeByte(0xFF13, 0x00);
+        apu.writeByte(0xFF14, 0x87);
+        for (let done = 0; done < 45600; done += chunk) apu.step(chunk);
+        return Array.from(apu.ringBuffer.subarray(0, apu.count * 2));
+    };
+    const small = run(4);
+    const large = run(456);
+    assert.equal(large.length, small.length);
+    assert.ok(small.length > 800);
+    let maxDiff = 0;
+    for (let i = 0; i < small.length; i++) maxDiff = Math.max(maxDiff, Math.abs(small[i] - large[i]));
+    // Sample boundaries fall on 16- instead of 4-cycle steps, so allow a small difference;
+    // the zero-filled gaps this guards against differ by the full signal amplitude.
+    assert.ok(maxDiff < 0.04, `samples differ by up to ${maxDiff}`);
+});
