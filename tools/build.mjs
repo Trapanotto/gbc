@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const ORDER = ['utils', 'storage', 'cpu', 'mmu', 'ppu', 'apu', 'io', 'sgb', 'main'];
+const ORDER = ['utils', 'settings', 'rewind', 'storage', 'recent', 'cpu', 'mmu', 'ppu', 'apu', 'io', 'sgb', 'main'];
 const WORKLET_EXPR = "new URL('./audio-worklet.js', import.meta.url).href";
 const read = (f) => readFileSync(path.join(root, 'js', f), 'utf8').replace(/\r\n/g, '\n');
 

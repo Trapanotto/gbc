@@ -6,9 +6,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>TrapanottoGBC - Gameboy Color Emulator</title>
     <link rel="stylesheet" href="style.css">
-    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
-    <link rel="icon"
-        href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect x=%2225%22 y=%2210%22 width=%2250%22 height=%2280%22 rx=%225%22 fill=%22%23ccc%22/><rect x=%2230%22 y=%2220%22 width=%2240%22 height=%2230%22 fill=%22%239c9%22/><circle cx=%2265%22 cy=%2265%22 r=%224%22 fill=%22%23f00%22/><circle cx=%2255%22 cy=%2270%22 r=%224%22 fill=%22%23f00%22/><rect x=%2232%22 y=%2265%22 width=%2212%22 height=%224%22 fill=%22%23333%22/><rect x=%2236%22 y=%2261%22 width=%224%22 height=%2212%22 fill=%22%23333%22/></svg>">
+    <!-- The pixel font is optional: loaded without blocking rendering, and when it is
+         unavailable (offline) the CSS falls back to the local monospace stack. -->
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" media="print"
+        onload="this.media='all'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap"></noscript>
+    <meta name="theme-color" content="#151515">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+    <link rel="apple-touch-icon" href="icons/icon-192.png">
 </head>
 
 <body>
@@ -26,12 +32,14 @@
             </select>
             <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD</label>
             <input type="file" id="mobile-rom-file" accept=".gb,.gbc,.rom" style="display:none;">
+            <button id="btn-menu-mobile" class="file-btn mobile menu-btn-mobile" aria-label="Open menu: save states, recent ROMs, settings">MENU</button>
         </div>
 
-        <div class="screen-column">
-            <div class="screen-wrapper">
-                <canvas id="screen" width="160" height="144"></canvas>
+        <div class="screen-column" id="screen-column">
+            <div class="screen-wrapper" id="screen-wrapper">
+                <canvas id="screen" width="160" height="144" role="img" aria-label="Game screen"></canvas>
                 <span id="fps-counter" style="display:none;">FPS: 0</span>
+                <span id="rewind-indicator" role="status" style="display:none;">&lt;&lt; REWIND</span>
             </div>
             <!-- Debug Output Area -->
             <!-- Debug Output Area Moved to Sidebar -->
@@ -62,19 +70,25 @@
 
             <div class="controls-text">
                 <div class="control-row">
-                    <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                    <span class="key" id="legend-dpad">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
                 </div>
                 <div class="control-row">
-                    <span class="key">Y / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                    <span class="key" id="legend-ba">Z / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
                 </div>
                 <div class="control-row">
-                    <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
+                    <span class="key" id="legend-start">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
                 </div>
                 <div class="control-row">
-                    <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                    <span class="key" id="legend-select">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
                 </div>
                 <div class="control-row">
-                    <span class="key">NUM 0</span> <span class="arrow">→</span> <span class="action">TURBO</span>
+                    <span class="key" id="legend-turbo">NUM 0</span> <span class="arrow">→</span> <span class="action">TURBO</span>
+                </div>
+                <div class="control-row">
+                    <span class="key" id="legend-rewind">BKSP</span> <span class="arrow">→</span> <span class="action">REWIND</span>
+                </div>
+                <div class="control-row">
+                    <span class="key" id="legend-pause">P</span> <span class="arrow">→</span> <span class="action">PAUSE</span>
                 </div>
                 <div class="control-row">
                     <span class="key">GAMEPAD</span> <span class="arrow">→</span> <span class="action">SUPPORTED</span>
@@ -92,8 +106,20 @@
                     <button id="btn-load" class="sys-btn">LOAD STATE</button>
                 </div>
                 <div class="sys-btn-row">
+                    <button id="btn-slot" class="sys-btn" aria-label="Savestate slot (activate to switch to the next slot)">SLOT 1</button>
+                    <button id="btn-rewind" class="sys-btn" aria-label="Rewind (hold)">REWIND</button>
+                </div>
+                <div class="sys-btn-row">
                     <button id="btn-debug" class="sys-btn">DEBUG</button>
                     <button id="btn-turbo" class="sys-btn">TURBO: OFF</button>
+                </div>
+                <div class="sys-btn-row">
+                    <button id="btn-states" class="sys-btn">STATES</button>
+                    <button id="btn-recent" class="sys-btn">RECENT</button>
+                </div>
+                <div class="sys-btn-row">
+                    <button id="btn-settings" class="sys-btn">SETTINGS</button>
+                    <button id="btn-fullscreen" class="sys-btn">FULLSCREEN</button>
                 </div>
             </div>
 
@@ -112,6 +138,7 @@
                 <button id="btn-save-mobile" class="sys-btn-mobile-state">SAVE</button>
                 <button id="btn-load-mobile" class="sys-btn-mobile-state">LOAD</button>
                 <button id="btn-turbo-mobile" class="sys-btn-mobile-state">TURBO</button>
+                <button id="btn-rewind-mobile" class="sys-btn-mobile-state" aria-label="Rewind (hold)">REWIND</button>
             </div>
             <div class="controls-upper">
                 <div class="dpad">
@@ -134,6 +161,204 @@
             </div>
         </div>
     </div>
+
+    <!-- Menu: save state slots, recent ROMs, display / audio settings, controls -->
+    <dialog id="menu-dialog" aria-labelledby="menu-title">
+        <div class="dlg-head">
+            <h2 id="menu-title">MENU</h2>
+            <button id="menu-close" class="sys-btn" aria-label="Close menu (Escape)">CLOSE</button>
+        </div>
+
+        <section id="sec-states" aria-labelledby="h-states">
+            <h3 id="h-states">SAVE STATES</h3>
+            <p class="hint">Quick save / load / next slot: F5 / F7 / F8 (see Controls).</p>
+            <div class="slots">
+                    <div class="slot-row" id="slot-1-row">
+                        <canvas id="slot-1-thumb" class="slot-thumb" width="80" height="72" role="img" aria-label="Preview of slot 1"></canvas>
+                        <div class="slot-info">
+                            <span class="slot-title">SLOT 1</span>
+                            <span class="slot-time" id="slot-1-time">EMPTY</span>
+                        </div>
+                        <div class="slot-buttons">
+                            <button id="slot-1-save" class="sys-btn" aria-label="Save to slot 1">SAVE</button>
+                            <button id="slot-1-load" class="sys-btn" aria-label="Load slot 1" disabled>LOAD</button>
+                        </div>
+                    </div>
+                    <div class="slot-row" id="slot-2-row">
+                        <canvas id="slot-2-thumb" class="slot-thumb" width="80" height="72" role="img" aria-label="Preview of slot 2"></canvas>
+                        <div class="slot-info">
+                            <span class="slot-title">SLOT 2</span>
+                            <span class="slot-time" id="slot-2-time">EMPTY</span>
+                        </div>
+                        <div class="slot-buttons">
+                            <button id="slot-2-save" class="sys-btn" aria-label="Save to slot 2">SAVE</button>
+                            <button id="slot-2-load" class="sys-btn" aria-label="Load slot 2" disabled>LOAD</button>
+                        </div>
+                    </div>
+                    <div class="slot-row" id="slot-3-row">
+                        <canvas id="slot-3-thumb" class="slot-thumb" width="80" height="72" role="img" aria-label="Preview of slot 3"></canvas>
+                        <div class="slot-info">
+                            <span class="slot-title">SLOT 3</span>
+                            <span class="slot-time" id="slot-3-time">EMPTY</span>
+                        </div>
+                        <div class="slot-buttons">
+                            <button id="slot-3-save" class="sys-btn" aria-label="Save to slot 3">SAVE</button>
+                            <button id="slot-3-load" class="sys-btn" aria-label="Load slot 3" disabled>LOAD</button>
+                        </div>
+                    </div>
+                    <div class="slot-row" id="slot-4-row">
+                        <canvas id="slot-4-thumb" class="slot-thumb" width="80" height="72" role="img" aria-label="Preview of slot 4"></canvas>
+                        <div class="slot-info">
+                            <span class="slot-title">SLOT 4</span>
+                            <span class="slot-time" id="slot-4-time">EMPTY</span>
+                        </div>
+                        <div class="slot-buttons">
+                            <button id="slot-4-save" class="sys-btn" aria-label="Save to slot 4">SAVE</button>
+                            <button id="slot-4-load" class="sys-btn" aria-label="Load slot 4" disabled>LOAD</button>
+                        </div>
+                    </div>
+            </div>
+        </section>
+
+        <section id="sec-recent" aria-labelledby="h-recent">
+            <h3 id="h-recent">RECENT ROMS</h3>
+            <p class="hint">ROM files you loaded or dropped are kept in this browser only.</p>
+            <p id="recent-empty" class="hint">No recent ROM files yet.</p>
+            <div class="recents">
+                    <div class="recent-row" id="recent-1-row" style="display:none;">
+                        <button id="recent-1-open" class="sys-btn recent-open">-</button>
+                        <button id="recent-1-del" class="sys-btn recent-del" aria-label="Remove from the list">DEL</button>
+                    </div>
+                    <div class="recent-row" id="recent-2-row" style="display:none;">
+                        <button id="recent-2-open" class="sys-btn recent-open">-</button>
+                        <button id="recent-2-del" class="sys-btn recent-del" aria-label="Remove from the list">DEL</button>
+                    </div>
+                    <div class="recent-row" id="recent-3-row" style="display:none;">
+                        <button id="recent-3-open" class="sys-btn recent-open">-</button>
+                        <button id="recent-3-del" class="sys-btn recent-del" aria-label="Remove from the list">DEL</button>
+                    </div>
+                    <div class="recent-row" id="recent-4-row" style="display:none;">
+                        <button id="recent-4-open" class="sys-btn recent-open">-</button>
+                        <button id="recent-4-del" class="sys-btn recent-del" aria-label="Remove from the list">DEL</button>
+                    </div>
+                    <div class="recent-row" id="recent-5-row" style="display:none;">
+                        <button id="recent-5-open" class="sys-btn recent-open">-</button>
+                        <button id="recent-5-del" class="sys-btn recent-del" aria-label="Remove from the list">DEL</button>
+                    </div>
+                    <div class="recent-row" id="recent-6-row" style="display:none;">
+                        <button id="recent-6-open" class="sys-btn recent-open">-</button>
+                        <button id="recent-6-del" class="sys-btn recent-del" aria-label="Remove from the list">DEL</button>
+                    </div>
+            </div>
+        </section>
+
+        <section id="sec-display" aria-labelledby="h-display">
+            <h3 id="h-display">DISPLAY AND SOUND</h3>
+            <div class="opt-row">
+                <label for="volume-slider">VOLUME</label>
+                <input type="range" id="volume-slider" min="0" max="100" step="1" value="100">
+                <button id="btn-mute" class="sys-btn" aria-pressed="false">MUTE</button>
+            </div>
+            <label class="opt-check"><input type="checkbox" id="opt-integer"> Integer scaling (sharp pixels)</label>
+            <label class="opt-check"><input type="checkbox" id="opt-smooth"> Smooth scaling (blurry)</label>
+            <label class="opt-check"><input type="checkbox" id="opt-rewind" checked> Enable rewind (uses memory)</label>
+        </section>
+
+        <section id="sec-controls" aria-labelledby="h-controls">
+            <h3 id="h-controls">CONTROLS</h3>
+            <p class="hint">Activate a button, then press the new key or gamepad button. Escape cancels.</p>
+            <div class="bind-wrap">
+                <table class="bind-table">
+                    <thead>
+                        <tr><th scope="col">ACTION</th><th scope="col">KEY</th><th scope="col">GAMEPAD</th></tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <th scope="row">D-PAD UP</th>
+                            <td><button id="bind-key-up" class="sys-btn bind-btn" aria-label="Keyboard binding for D-PAD UP">-</button></td>
+                            <td><button id="bind-pad-up" class="sys-btn bind-btn" aria-label="Gamepad binding for D-PAD UP">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">D-PAD DOWN</th>
+                            <td><button id="bind-key-down" class="sys-btn bind-btn" aria-label="Keyboard binding for D-PAD DOWN">-</button></td>
+                            <td><button id="bind-pad-down" class="sys-btn bind-btn" aria-label="Gamepad binding for D-PAD DOWN">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">D-PAD LEFT</th>
+                            <td><button id="bind-key-left" class="sys-btn bind-btn" aria-label="Keyboard binding for D-PAD LEFT">-</button></td>
+                            <td><button id="bind-pad-left" class="sys-btn bind-btn" aria-label="Gamepad binding for D-PAD LEFT">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">D-PAD RIGHT</th>
+                            <td><button id="bind-key-right" class="sys-btn bind-btn" aria-label="Keyboard binding for D-PAD RIGHT">-</button></td>
+                            <td><button id="bind-pad-right" class="sys-btn bind-btn" aria-label="Gamepad binding for D-PAD RIGHT">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">A</th>
+                            <td><button id="bind-key-a" class="sys-btn bind-btn" aria-label="Keyboard binding for A">-</button></td>
+                            <td><button id="bind-pad-a" class="sys-btn bind-btn" aria-label="Gamepad binding for A">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">B</th>
+                            <td><button id="bind-key-b" class="sys-btn bind-btn" aria-label="Keyboard binding for B">-</button></td>
+                            <td><button id="bind-pad-b" class="sys-btn bind-btn" aria-label="Gamepad binding for B">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">START</th>
+                            <td><button id="bind-key-start" class="sys-btn bind-btn" aria-label="Keyboard binding for START">-</button></td>
+                            <td><button id="bind-pad-start" class="sys-btn bind-btn" aria-label="Gamepad binding for START">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">SELECT</th>
+                            <td><button id="bind-key-select" class="sys-btn bind-btn" aria-label="Keyboard binding for SELECT">-</button></td>
+                            <td><button id="bind-pad-select" class="sys-btn bind-btn" aria-label="Gamepad binding for SELECT">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">TURBO</th>
+                            <td><button id="bind-key-turbo" class="sys-btn bind-btn" aria-label="Keyboard binding for TURBO">-</button></td>
+                            <td><button id="bind-pad-turbo" class="sys-btn bind-btn" aria-label="Gamepad binding for TURBO">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">REWIND (HOLD)</th>
+                            <td><button id="bind-key-rewind" class="sys-btn bind-btn" aria-label="Keyboard binding for REWIND (HOLD)">-</button></td>
+                            <td><button id="bind-pad-rewind" class="sys-btn bind-btn" aria-label="Gamepad binding for REWIND (HOLD)">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">PAUSE</th>
+                            <td><button id="bind-key-pause" class="sys-btn bind-btn" aria-label="Keyboard binding for PAUSE">-</button></td>
+                            <td><button id="bind-pad-pause" class="sys-btn bind-btn" aria-label="Gamepad binding for PAUSE">-</button></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">QUICK SAVE</th>
+                            <td><button id="bind-key-quicksave" class="sys-btn bind-btn" aria-label="Keyboard binding for QUICK SAVE">-</button></td>
+                            <td><span class="bind-none" aria-hidden="true">-</span></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">QUICK LOAD</th>
+                            <td><button id="bind-key-quickload" class="sys-btn bind-btn" aria-label="Keyboard binding for QUICK LOAD">-</button></td>
+                            <td><span class="bind-none" aria-hidden="true">-</span></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">NEXT SLOT</th>
+                            <td><button id="bind-key-nextslot" class="sys-btn bind-btn" aria-label="Keyboard binding for NEXT SLOT">-</button></td>
+                            <td><span class="bind-none" aria-hidden="true">-</span></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">FULLSCREEN</th>
+                            <td><button id="bind-key-fullscreen" class="sys-btn bind-btn" aria-label="Keyboard binding for FULLSCREEN">-</button></td>
+                            <td><span class="bind-none" aria-hidden="true">-</span></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">MUTE</th>
+                            <td><button id="bind-key-mute" class="sys-btn bind-btn" aria-label="Keyboard binding for MUTE">-</button></td>
+                            <td><span class="bind-none" aria-hidden="true">-</span></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <button id="btn-bindings-reset" class="sys-btn">RESET TO DEFAULTS</button>
+        </section>
+    </dialog>
 
     <!-- Core Modules -->
     <!-- Opened as a local file (file://) browsers refuse ES modules, so the single-file

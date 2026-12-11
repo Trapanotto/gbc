@@ -85,7 +85,8 @@ export async function runRom(romPath, {
         const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
         mmu.verbose = false;
         // 4194304 Hz system clock = 70224 cycles per frame * 59.7275 frames per second
-        if (clock === 'emulated') mmu.now = () => Math.floor(cycles * 1000 / 4194304);
+        // (fractional ms: the RTC prescaler needs sub-millisecond resolution)
+        if (clock === 'emulated') mmu.now = () => cycles * 1000 / 4194304;
         mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
         cpu.attachBus({ ppu, apu, io }); // the CPU advances PPU/APU/timers/DMA itself
         mmu.loadRom(new Uint8Array(readFileSync(romPath)));

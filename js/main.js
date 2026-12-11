@@ -6,6 +6,20 @@ import { IO } from './io.js';
 import { SGB } from './sgb.js';
 import { Utils } from './utils.js';
 import { StateStore } from './storage.js';
+import { RecentRoms } from './recent.js';
+import { RewindBuffer } from './rewind.js';
+import { Settings, ACTIONS, PAD_ACTIONS, ACTION_LABELS, keyToken, keyLabel, padLabel } from './settings.js';
+
+const SLOT_COUNT = 4;
+const THUMB_W = 80;
+const THUMB_H = 72;
+const REWIND_INTERVAL = 4;       // emulated frames between rewind snapshots (~15 per second)
+const REWIND_MAX_SNAPSHOTS = 600; // ~40 s of history
+const REWIND_EVERY = 2;          // one snapshot restored per 2 display frames: ~2x real time backwards
+const FRAME_SECONDS = 70224 / 4194304;
+const IGNORED_BIND_KEYS = new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
+
+const $ = (id) => document.getElementById(id);
 
 class Gameboy {
     constructor() {
@@ -33,6 +47,29 @@ class Gameboy {
         this.sramFrames = 0;  // completed frames since the last battery flush
         this.lastFrameTime = 0; // timestamp of the last completed frame (LCD-off safety)
         this.stateStore = new StateStore();
+        this.recents = new RecentRoms(this.stateStore);
+
+        // Persisted preferences and input bindings (shared with the IO key / gamepad mapping)
+        this.settings = new Settings();
+        this.io.input.bindings = this.settings.bindings;
+        this.io.input.onAction = (action, pressed, source) => this.handleAction(action, pressed, source);
+
+        // Savestate slots (1..SLOT_COUNT); slot 1 is the legacy single slot
+        this.slot = 1;
+
+        // Rewind: a ring of recent snapshots, filled from the frame loop
+        this.rewindBuf = new RewindBuffer({ maxSnapshots: REWIND_MAX_SNAPSHOTS });
+        this.rewindOn = this.settings.get('rewind');
+        this.rewinding = false;
+        this.rewindSources = new Set();
+        this.rewindFrames = 0;
+        this.rewindTick = 0;
+        this.rewindStats = { captures: 0, totalMs: 0, maxMs: 0 };
+
+        // Menu dialog / key rebinding state
+        this.menuOpen = false;
+        this.menuResume = false;
+        this.capture = null;
 
         this.debugMode = false;
 
@@ -43,6 +80,8 @@ class Gameboy {
         this.lastFpsTime = 0;
 
         this.bindUI();
+        this.bindExtraUI();
+        this.applySettings();
     }
 
     bindUI() {
@@ -84,13 +123,7 @@ class Gameboy {
             });
         }
 
-        document.addEventListener('keydown', (e) => {
-            // Numpad 0 (key: "0" or code: "Numpad0")
-            if (e.code === 'Numpad0') {
-                e.preventDefault();
-                this.toggleTurbo();
-            }
-        });
+        // Turbo / rewind / pause / quick save keys come from the bindings (io.input.onAction)
 
         const gameSelector = document.getElementById('game-selector');
         if (gameSelector) {
@@ -200,12 +233,91 @@ class Gameboy {
         this.flushBatteryRam();          // save the previous game, if any
         this.romName = name;
         this.mmu.loadRom(romData);
+        this.setupCartSensors();
         this.restoreBatteryRam();
         this.apu.init();
+        this.applyVolume();
         this.romLoaded = true;
         this.reset();                    // resets components and starts the loop
         if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.turboMode ? 3 : 1);
         document.getElementById('status-text').textContent = "Running: " + name;
+    }
+
+    // ---- Cartridge sensors (MBC7 tilt, Pocket Camera) -------------------------
+
+    // Called after every ROM load: connects the host's sensors to carts that have one.
+    setupCartSensors() {
+        const type = this.mmu.rom ? this.mmu.rom[0x147] : 0;
+        this.tiltCart = type === 0x22;
+        this.tiltKeys = { left: false, right: false, up: false, down: false };
+        this.stopCamera();
+        if (type === 0xFC) this.startCamera();
+        if (this.tiltCart && !this.tiltBound) {
+            this.tiltBound = true;
+            // Phone / tablet: tilt the device. 45 degrees = 1 g.
+            window.addEventListener('deviceorientation', (e) => {
+                if (!this.tiltCart || e.gamma == null || e.beta == null) return;
+                this.mmu.setTilt(e.gamma / 45, (e.beta - 30) / 45); // held at ~30 degrees is "level"
+            });
+            // Keyboard: I/J/K/L tilt while held.
+            const key = (e, down) => {
+                if (!this.tiltCart || this.capture || e.ctrlKey || e.altKey || e.metaKey) return;
+                const t = e.target;
+                if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+                const dir = { KeyJ: 'left', KeyL: 'right', KeyI: 'up', KeyK: 'down' }[e.code];
+                if (!dir) return;
+                this.tiltKeys[dir] = down;
+                const k = this.tiltKeys;
+                this.mmu.setTilt((k.right ? 0.6 : 0) - (k.left ? 0.6 : 0), (k.down ? 0.6 : 0) - (k.up ? 0.6 : 0));
+            };
+            document.addEventListener('keydown', (e) => key(e, true));
+            document.addEventListener('keyup', (e) => key(e, false));
+        }
+    }
+
+    // Pocket Camera: feed the webcam (if the user allows it) to the cartridge as a 128x112
+    // greyscale picture. Without a camera the cartridge falls back to its test pattern.
+    startCamera() {
+        const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : null;
+        if (!md || typeof md.getUserMedia !== 'function') return;
+        const W = 128, H = 112;
+        md.getUserMedia({ video: { width: 320, height: 240, facingMode: 'user' }, audio: false }).then((stream) => {
+            if (!this.mmu.rom || this.mmu.rom[0x147] !== 0xFC) { // another game was loaded meanwhile
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
+            const video = document.createElement('video');
+            video.muted = true;
+            video.playsInline = true;
+            video.srcObject = stream;
+            const played = video.play();
+            if (played && typeof played.catch === 'function') played.catch(() => {});
+            const canvas = document.createElement('canvas');
+            canvas.width = W; canvas.height = H;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            const grey = new Uint8Array(W * H);
+            this.camera = { stream, video };
+            this.mmu.cameraSource = () => {
+                const vw = video.videoWidth, vh = video.videoHeight;
+                if (!vw || !vh) return null; // no frame yet: test pattern
+                // Centre-crop to the sensor's 8:7 shape.
+                const sw = Math.min(vw, vh * W / H), sh = sw * H / W;
+                ctx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, W, H);
+                const px = ctx.getImageData(0, 0, W, H).data;
+                for (let i = 0, j = 0; i < grey.length; i++, j += 4) {
+                    grey[i] = (px[j] * 77 + px[j + 1] * 150 + px[j + 2] * 29) >> 8;
+                }
+                return grey;
+            };
+        }).catch((e) => console.warn('Camera not available, using the test pattern:', e && e.name));
+    }
+
+    stopCamera() {
+        this.mmu.cameraSource = null;
+        if (this.camera) {
+            this.camera.stream.getTracks().forEach((t) => t.stop());
+            this.camera = null;
+        }
     }
 
     async loadROMFromUrl(url) {
@@ -233,6 +345,7 @@ class Gameboy {
             const arrayBuffer = await file.arrayBuffer();
             const romData = new Uint8Array(arrayBuffer);
             this.bootRom(romData, file.name);
+            this.rememberRom(file.name, romData); // only files the user picked / dropped
         } catch (e) {
             console.error("Failed to load ROM:", e);
             document.getElementById('status-text').textContent = "Load Failed: " + file.name;
@@ -272,6 +385,9 @@ class Gameboy {
     // ---- Controls ----------------------------------------------------------
 
     reset() {
+        this.cancelRewind();
+        this.rewindBuf.clear();
+        this.rewindFrames = 0;
         this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode);
         this.ppu.reset();
         this.apu.reset();
@@ -453,25 +569,71 @@ class Gameboy {
 
     // Returns true if the state was stored, false otherwise.
     // Primary store is IndexedDB; falls back to localStorage (legacy location).
-    async saveState() {
-        if (!this.romLoaded || !this.romName) return false;
-        const state = {
+    // `slot` is 1..SLOT_COUNT; slot 1 uses the original single-slot keys, so states saved by
+    // older versions load as slot 1.
+    slotKey(slot) {
+        return slot === 1 ? 'state:' + this.romName : 'state:' + this.romName + '#slot' + slot;
+    }
+
+    slotLegacyKey(slot) {
+        return slot === 1 ? 'gb_savestate_' + this.romName : 'gb_savestate_' + this.romName + '#slot' + slot;
+    }
+
+    // The per-component state objects (what a savestate and a rewind snapshot are made of).
+    captureState() {
+        return {
             cpu: this.cpu.save(),
             mmu: this.mmu.save(),
             ppu: this.ppu.save(),
             apu: this.apu.save(),
-            io: this.io.save(),
-            savedAt: Date.now()
+            io: this.io.save()
         };
+    }
+
+    restoreState(state) {
+        this.cpu.load(state.cpu);
+        this.mmu.load(state.mmu);
+        this.ppu.load(state.ppu);
+        this.apu.load(state.apu);
+        this.io.load(state.io);
+        this.lastTime = 0;   // avoid a time jump on the next frame
+        this.cycleDebt = 0;
+        if (typeof this.apu.flush === 'function') this.apu.flush();
+    }
+
+    // 80x72 RGB preview of the last rendered frame, base64 encoded (undefined if unavailable).
+    makeThumb() {
         try {
-            await this.stateStore.set('state:' + this.romName, state);
+            const fb = this.ppu.frameBuffer;
+            if (!fb || !fb.data || fb.data.length !== 160 * 144 * 4) return undefined;
+            const out = new Uint8Array(THUMB_W * THUMB_H * 3);
+            let o = 0;
+            for (let y = 0; y < THUMB_H; y++) {
+                for (let x = 0; x < THUMB_W; x++) {
+                    const i = ((y * 2) * 160 + x * 2) * 4;
+                    out[o++] = fb.data[i]; out[o++] = fb.data[i + 1]; out[o++] = fb.data[i + 2];
+                }
+            }
+            return Utils.bytesToBase64(out);
+        } catch (e) {
+            return undefined;
+        }
+    }
+
+    async saveState(slot = this.slot) {
+        if (!this.romLoaded || !this.romName) return false;
+        const state = this.captureState();
+        state.savedAt = Date.now();
+        state.thumb = this.makeThumb();
+        try {
+            await this.stateStore.set(this.slotKey(slot), state);
             console.log("State Saved for " + this.romName);
             return true;
         } catch (e) {
             console.warn("IndexedDB save failed, trying localStorage", e);
         }
         try {
-            localStorage.setItem('gb_savestate_' + this.romName, JSON.stringify(state));
+            localStorage.setItem(this.slotLegacyKey(slot), JSON.stringify(state));
             console.log("State Saved for " + this.romName);
             return true;
         } catch (e) {
@@ -481,31 +643,35 @@ class Gameboy {
         }
     }
 
-    async loadState() {
+    // Reads a slot's raw record (IndexedDB first, then the legacy localStorage copy); null if empty.
+    async readSlot(slot) {
+        let state = null;
+        try {
+            state = await this.stateStore.get(this.slotKey(slot));
+        } catch (e) {
+            state = null;
+        }
+        if (state === null) {
+            // States written by the previous (localStorage-only) version
+            const json = localStorage.getItem(this.slotLegacyKey(slot));
+            if (!json) return null;
+            state = JSON.parse(json);
+        }
+        return state;
+    }
+
+    async loadState(slot = this.slot) {
         if (!this.romLoaded || !this.romName) return false;
 
         try {
-            let state = null;
-            try {
-                state = await this.stateStore.get('state:' + this.romName);
-            } catch (e) {
-                state = null;
-            }
-            if (state === null) {
-                // States written by the previous (localStorage-only) version
-                const json = localStorage.getItem('gb_savestate_' + this.romName);
-                if (!json) return false;
-                state = JSON.parse(json);
-            }
+            const state = await this.readSlot(slot);
+            if (state === null) return false;
 
-            this.cpu.load(state.cpu);
-            this.mmu.load(state.mmu);
-            this.ppu.load(state.ppu);
-            this.apu.load(state.apu);
-            this.io.load(state.io);
-            this.lastTime = 0;   // avoid a time jump on the next frame
-            this.cycleDebt = 0;
-            if (typeof this.apu.flush === 'function') this.apu.flush();
+            this.cancelRewind();
+            this.restoreState(state);
+            this.afterRestore();
+            this.rewindBuf.clear(); // the old history belongs to a different timeline
+            this.rewindFrames = 0;
             console.log("State Loaded for " + this.romName);
             return true;
         } catch (e) {
@@ -515,11 +681,591 @@ class Gameboy {
         }
     }
 
+    // ---- Rewind --------------------------------------------------------------
+
+    // Called from the frame loop every REWIND_INTERVAL emulated frames.
+    captureRewind() {
+        const t0 = performance.now();
+        this.rewindBuf.push(this.captureState());
+        const dt = performance.now() - t0;
+        const st = this.rewindStats;
+        st.captures++;
+        st.totalMs += dt;
+        if (dt > st.maxMs) st.maxMs = dt;
+    }
+
+    // Shared by rewind and savestate loads: cartridge RAM may now differ from what is on disk.
+    afterRestore() {
+        if (this.mmu.hasBattery) this.mmu.ramDirty = true;
+    }
+
+    // Runs the machine until the PPU finishes the next frame (bounded; the LCD may be off).
+    runOneFrame() {
+        const cpu = this.cpu, ppu = this.ppu;
+        ppu.frameComplete = false;
+        let c = 0;
+        while (c < 80000) {
+            c += cpu.step();
+            if (ppu.frameComplete) break;
+        }
+        ppu.frameComplete = false;
+    }
+
+    // One display frame while the rewind input is held: every REWIND_EVERY-th call steps one
+    // snapshot back, shows it and keeps the oldest snapshot as a floor.
+    rewindStep() {
+        const buf = this.rewindBuf;
+        if (this.rewindTick++ % REWIND_EVERY !== 0) return;
+        const snap = buf.length > 1 ? buf.pop() : buf.peek();
+        if (snap) {
+            this.restoreState(snap);
+            this.afterRestore();
+            this.runOneFrame();         // the snapshot has no picture: run one frame to draw it
+            this.ppu.renderFrame();
+        }
+        this.updateRewindIndicator();
+    }
+
+    rewindSeconds() {
+        return this.rewindBuf.length * REWIND_INTERVAL * FRAME_SECONDS;
+    }
+
+    updateRewindIndicator() {
+        const ind = $('rewind-indicator');
+        if (!ind) return;
+        const left = this.rewindSeconds();
+        ind.textContent = left > 0.2 ? '<< REWIND ' + left.toFixed(1) + 's' : '<< REWIND (START)';
+        ind.style.display = 'block';
+    }
+
+    // `source` identifies who holds the rewind input ('key', 'gamepad', 'btn', ...); rewinding
+    // lasts while any source holds it.
+    setRewind(source, on) {
+        if (on) this.rewindSources.add(source); else this.rewindSources.delete(source);
+        const want = this.rewindSources.size > 0;
+        if (want === this.rewinding) return;
+        if (want) this.beginRewind(); else this.endRewind();
+    }
+
+    beginRewind() {
+        if (!this.romLoaded || !this.running || !this.rewindOn || this.menuOpen) return;
+        this.rewinding = true;
+        this.rewindTick = 0;
+        this.applyVolume();      // mutes: the frames replayed to draw each step must not be heard
+        if (typeof this.apu.flush === 'function') this.apu.flush();
+        const wrap = $('screen-wrapper');
+        if (wrap) wrap.classList.add('rewinding');
+        const btn = $('btn-rewind');
+        if (btn) btn.classList.add('active');
+        this.updateRewindIndicator();
+        this.setStatus('Rewinding');
+    }
+
+    endRewind() {
+        if (!this.rewinding) return;
+        this.rewinding = false;
+        this.lastTime = 0;       // resume without a time jump
+        this.cycleDebt = 0;
+        this.rewindFrames = 0;
+        if (typeof this.apu.flush === 'function') this.apu.flush();
+        this.applyVolume();
+        this.flushBatteryRam();  // the restored cartridge RAM is what the player now has
+        const ind = $('rewind-indicator');
+        if (ind) ind.style.display = 'none';
+        const wrap = $('screen-wrapper');
+        if (wrap) wrap.classList.remove('rewinding');
+        const btn = $('btn-rewind');
+        if (btn) btn.classList.remove('active');
+        if (this.running) this.setStatus('Running: ' + this.romName);
+    }
+
+    cancelRewind() {
+        this.rewindSources.clear();
+        this.endRewind();
+    }
+
+    setStatus(text) {
+        const el = $('status-text');
+        if (el) el.textContent = text;
+    }
+
+    // ---- Actions (keys / gamepad / buttons) -----------------------------------
+
+    handleAction(action, pressed, source = 'key') {
+        if (action === 'rewind') { this.setRewind(source, pressed); return; }
+        if (!pressed) return;
+        switch (action) {
+            case 'turbo': this.toggleTurbo(); break;
+            case 'pause': this.togglePause(); break;
+            case 'quicksave': this.quickSave(); break;
+            case 'quickload': this.quickLoad(); break;
+            case 'nextslot': this.cycleSlot(); break;
+            case 'fullscreen': this.toggleFullscreen(); break;
+            case 'mute': this.toggleMute(); break;
+        }
+    }
+
+    // ---- Savestate slots -------------------------------------------------------
+
+    setSlot(n) {
+        this.slot = n;
+        const btn = $('btn-slot');
+        if (btn) btn.textContent = 'SLOT ' + n;
+        for (let i = 1; i <= SLOT_COUNT; i++) {
+            const row = $('slot-' + i + '-row');
+            if (row) { if (i === n) row.classList.add('current'); else row.classList.remove('current'); }
+        }
+    }
+
+    cycleSlot() {
+        this.setSlot(this.slot % SLOT_COUNT + 1);
+        this.setStatus('State slot ' + this.slot);
+    }
+
+    async quickSave() {
+        if (!this.romLoaded) return false;
+        const ok = await this.saveState();
+        this.setStatus(ok ? 'Saved to slot ' + this.slot : 'Save failed');
+        if (this.menuOpen) this.renderSlots();
+        return ok;
+    }
+
+    async quickLoad() {
+        if (!this.romLoaded) return false;
+        const ok = await this.loadState();
+        if (ok) this.setStatus('Loaded slot ' + this.slot);
+        else if (!/failed/i.test($('status-text') ? $('status-text').textContent : '')) this.setStatus('Slot ' + this.slot + ' is empty');
+        return ok;
+    }
+
+    // Fills the slot list of the menu (thumbnail, time, load enabled).
+    async renderSlots() {
+        const token = this.slotsToken = (this.slotsToken || 0) + 1;
+        this.setSlot(this.slot);
+        for (let n = 1; n <= SLOT_COUNT; n++) {
+            let state = null;
+            if (this.romLoaded && this.romName) {
+                try { state = await this.readSlot(n); } catch (e) { state = null; }
+            }
+            if (token !== this.slotsToken) return; // a newer render started
+            const time = $('slot-' + n + '-time');
+            if (time) time.textContent = state && state.savedAt ? new Date(state.savedAt).toLocaleString() : (state ? 'SAVED' : 'EMPTY');
+            const load = $('slot-' + n + '-load');
+            if (load) load.disabled = !state;
+            const canvas = $('slot-' + n + '-thumb');
+            if (canvas && canvas.getContext) {
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    if (state && typeof state.thumb === 'string' && typeof ImageData !== 'undefined') {
+                        const rgb = Utils.base64ToBytes(state.thumb);
+                        const img = new ImageData(THUMB_W, THUMB_H);
+                        for (let i = 0, o = 0; i < THUMB_W * THUMB_H; i++) {
+                            img.data[i * 4] = rgb[o++]; img.data[i * 4 + 1] = rgb[o++]; img.data[i * 4 + 2] = rgb[o++]; img.data[i * 4 + 3] = 255;
+                        }
+                        ctx.putImageData(img, 0, 0);
+                    } else {
+                        ctx.fillStyle = '#000';
+                        ctx.fillRect(0, 0, THUMB_W, THUMB_H);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Settings (volume, scaling, smoothing, rewind) --------------------------
+
+    applyVolume() {
+        const s = this.settings;
+        const v = (s.get('muted') || this.rewinding) ? 0 : s.get('volume'); // silent while going backwards
+        // the APU's own master gain is 0.5 at full volume
+        if (typeof this.apu.setMasterVolume === 'function') this.apu.setMasterVolume(v * 0.5);
+    }
+
+    toggleMute() {
+        this.settings.set('muted', !this.settings.get('muted'));
+        this.applyVolume();
+        this.syncSettingsUI();
+        this.setStatus(this.settings.get('muted') ? 'Sound muted' : 'Sound on');
+    }
+
+    // Size of the canvas wrapper: whole multiples of 160x144 when "integer scaling" is on.
+    applyScale() {
+        const wrap = $('screen-wrapper'), col = $('screen-column'), canvas = $('screen');
+        if (canvas && canvas.style) canvas.style.imageRendering = this.settings.get('smoothing') ? 'auto' : 'pixelated';
+        if (!wrap || !wrap.style) return;
+        let w = '', h = '';
+        if (this.settings.get('integerScale') && col && col.clientWidth) {
+            const mobile = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 600px)').matches
+                && !(typeof document !== 'undefined' && document.fullscreenElement);
+            const availH = mobile ? window.innerHeight * 0.5 : col.clientHeight;
+            const k = Math.floor(Math.min(col.clientWidth / 160, (availH || Infinity) / 144));
+            if (k >= 1) { w = 160 * k + 'px'; h = 144 * k + 'px'; }
+        }
+        wrap.style.width = w;
+        wrap.style.height = h;
+    }
+
+    toggleFullscreen() {
+        if (typeof document === 'undefined') return;
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+            if (exit) exit.call(document);
+            return;
+        }
+        const el = $('screen-column');
+        const req = el && (el.requestFullscreen || el.webkitRequestFullscreen);
+        if (!req) { this.setStatus('Fullscreen is not supported here'); return; }
+        const p = req.call(el);
+        if (p && typeof p.catch === 'function') p.catch(() => this.setStatus('Fullscreen was blocked'));
+    }
+
+    // Applies all persisted settings to the machine and the page.
+    applySettings() {
+        this.rewindOn = !!this.settings.get('rewind');
+        if (!this.rewindOn) { this.cancelRewind(); this.rewindBuf.clear(); }
+        this.applyVolume();
+        this.applyScale();
+        this.syncSettingsUI();
+        this.updateLegend();
+        this.renderBindings();
+    }
+
+    syncSettingsUI() {
+        const s = this.settings;
+        const vol = $('volume-slider');
+        if (vol) vol.value = String(Math.round(s.get('volume') * 100));
+        const mute = $('btn-mute');
+        if (mute) {
+            mute.textContent = s.get('muted') ? 'UNMUTE' : 'MUTE';
+            if (mute.setAttribute) mute.setAttribute('aria-pressed', String(!!s.get('muted')));
+        }
+        const set = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+        set('opt-integer', s.get('integerScale'));
+        set('opt-smooth', s.get('smoothing'));
+        set('opt-rewind', s.get('rewind'));
+    }
+
+    // ---- Menu dialog -------------------------------------------------------------
+
+    openMenu(section) {
+        const dlg = $('menu-dialog');
+        if (!dlg) return;
+        if (!this.menuOpen) {
+            this.cancelRewind();
+            this.menuOpen = true;
+            this.io.input.blocked = true;
+            this.io.releaseKeys();
+            this.menuResume = this.running && !this.debugMode;
+            if (this.menuResume) {
+                this.stop();
+                this.setStatus('Paused (menu)');
+                const bp = $('btn-pause');
+                if (bp) bp.textContent = 'RESUME';
+            }
+            this.syncSettingsUI();
+            this.renderBindings();
+            this.renderSlots();
+            this.renderRecents();
+            if (dlg.showModal) dlg.showModal();
+            else if (dlg.setAttribute) dlg.setAttribute('open', '');
+        }
+        const sec = section && $(section);
+        if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'start' });
+    }
+
+    closeMenu() {
+        const dlg = $('menu-dialog');
+        if (dlg && dlg.open !== false && dlg.close) dlg.close(); // fires 'close' -> onMenuClosed
+        else if (dlg && dlg.removeAttribute) dlg.removeAttribute('open');
+        this.onMenuClosed();
+    }
+
+    onMenuClosed() {
+        if (!this.menuOpen) return;
+        this.endCapture();
+        this.menuOpen = false;
+        this.io.input.blocked = false;
+        if (this.menuResume && this.romLoaded && !this.running && !this.debugMode) {
+            this.start();
+            this.setStatus('Running: ' + this.romName);
+        }
+        this.menuResume = false;
+    }
+
+    // ---- Rebinding -----------------------------------------------------------------
+
+    renderBindings() {
+        const b = this.settings.bindings;
+        for (const a of ACTIONS) {
+            const btn = $('bind-key-' + a);
+            if (!btn) continue;
+            const capturing = this.capture && this.capture.kind === 'key' && this.capture.action === a;
+            btn.textContent = capturing ? 'PRESS A KEY...' : b.keysText(a);
+            if (btn.setAttribute) btn.setAttribute('aria-label', 'Keyboard binding for ' + ACTION_LABELS[a] + ': ' + b.keysText(a) + '. Activate to change.');
+        }
+        for (const a of PAD_ACTIONS) {
+            const btn = $('bind-pad-' + a);
+            if (!btn) continue;
+            const capturing = this.capture && this.capture.kind === 'pad' && this.capture.action === a;
+            const text = b.pad[a].length ? b.pad[a].map(padLabel).join(' / ') : '-';
+            btn.textContent = capturing ? 'PRESS A BUTTON...' : text;
+            if (btn.setAttribute) btn.setAttribute('aria-label', 'Gamepad binding for ' + ACTION_LABELS[a] + ': ' + text + '. Activate to change.');
+        }
+    }
+
+    beginCapture(kind, action) {
+        this.capture = { kind, action, baseline: new Set() };
+        if (kind === 'pad') {
+            const pad = this.firstPad();
+            if (pad) pad.buttons.forEach((bt, i) => { if (bt && bt.pressed) this.capture.baseline.add(i); });
+            requestAnimationFrame(() => this.capturePadTick());
+        }
+        this.renderBindings();
+    }
+
+    endCapture() {
+        if (!this.capture) return;
+        this.capture = null;
+        this.renderBindings();
+    }
+
+    firstPad() {
+        const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : null;
+        if (!pads) return null;
+        for (let i = 0; i < pads.length; i++) if (pads[i] && pads[i].connected !== false) return pads[i];
+        return null;
+    }
+
+    capturePadTick() {
+        const cap = this.capture;
+        if (!cap || cap.kind !== 'pad') return;
+        const pad = this.firstPad();
+        if (pad) {
+            for (let i = 0; i < pad.buttons.length; i++) {
+                const down = !!(pad.buttons[i] && pad.buttons[i].pressed);
+                if (!down) cap.baseline.delete(i);
+                else if (!cap.baseline.has(i)) {
+                    this.settings.bindings.bindPad(cap.action, i);
+                    this.settings.save();
+                    this.capture = null;
+                    this.renderBindings();
+                    return;
+                }
+            }
+        }
+        requestAnimationFrame(() => this.capturePadTick());
+    }
+
+    onCaptureKey(e) {
+        const cap = this.capture;
+        if (!cap || cap.kind !== 'key') return false;
+        e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        if (e.key === 'Escape') { this.endCapture(); return true; }
+        const token = keyToken(e);
+        if (!token || IGNORED_BIND_KEYS.has(token)) return true;
+        this.settings.bindings.bindKey(cap.action, token);
+        this.settings.save();
+        this.capture = null;
+        this.renderBindings();
+        this.updateLegend();
+        return true;
+    }
+
+    resetBindings() {
+        this.endCapture();
+        this.settings.resetBindings();
+        this.renderBindings();
+        this.updateLegend();
+    }
+
+    // The on-page control legend follows the current key bindings.
+    updateLegend() {
+        const b = this.settings.bindings;
+        const first = (a) => (b.keys[a].length ? keyLabel(b.keys[a][0]) : '-');
+        const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+        const arrows = b.keys.up[0] === 'ArrowUp' && b.keys.down[0] === 'ArrowDown'
+            && b.keys.left[0] === 'ArrowLeft' && b.keys.right[0] === 'ArrowRight';
+        set('legend-dpad', arrows ? 'ARROWS' : ['up', 'left', 'down', 'right'].map(first).join(' '));
+        set('legend-ba', first('b') + ' / ' + first('a'));
+        set('legend-start', first('start'));
+        set('legend-select', first('select'));
+        set('legend-turbo', first('turbo'));
+        set('legend-rewind', first('rewind'));
+        set('legend-pause', first('pause'));
+    }
+
+    // ---- Recently loaded ROM files ---------------------------------------------------
+
+    async rememberRom(name, bytes) {
+        try {
+            await this.recents.add(name, bytes);
+            if (this.menuOpen) this.renderRecents();
+        } catch (e) {
+            console.warn("Could not remember ROM", e);
+        }
+    }
+
+    async renderRecents() {
+        let list = [];
+        try { list = await this.recents.list(); } catch (e) { list = []; }
+        this.recentList = list;
+        for (let i = 1; i <= 6; i++) {
+            const row = $('recent-' + i + '-row');
+            if (!row) continue;
+            const entry = list[i - 1];
+            row.style.display = entry ? 'flex' : 'none';
+            const open = $('recent-' + i + '-open');
+            const del = $('recent-' + i + '-del');
+            if (entry && open) {
+                open.textContent = entry.name + ' (' + Math.max(1, Math.round(entry.size / 1024)) + ' KB)';
+                if (open.setAttribute) open.setAttribute('aria-label', 'Open ' + entry.name);
+            }
+            if (entry && del && del.setAttribute) del.setAttribute('aria-label', 'Remove ' + entry.name + ' from the list');
+        }
+        const none = $('recent-empty');
+        if (none) none.style.display = list.length ? 'none' : 'block';
+    }
+
+    async openRecent(index) {
+        const entry = this.recentList && this.recentList[index];
+        if (!entry) return false;
+        let bytes = null;
+        try { bytes = await this.recents.get(entry.name); } catch (e) { bytes = null; }
+        if (!bytes) { this.setStatus('Could not read ' + entry.name); await this.renderRecents(); return false; }
+        this.closeMenu();
+        this.bootRom(bytes, entry.name);
+        this.recents.touch(entry.name).catch(() => {});
+        return true;
+    }
+
+    async deleteRecent(index) {
+        const entry = this.recentList && this.recentList[index];
+        if (!entry) return;
+        try { await this.recents.remove(entry.name); } catch (e) { console.warn("Remove failed", e); }
+        await this.renderRecents();
+    }
+
+    // ---- Page wiring for the features above -------------------------------------------
+
+    bindExtraUI() {
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        const flash = (btn, text, back) => {
+            if (!btn) return;
+            btn.textContent = text;
+            setTimeout(() => { btn.textContent = back; }, 1000);
+        };
+
+        // Menu dialog
+        on('btn-states', 'click', () => this.openMenu('sec-states'));
+        on('btn-recent', 'click', () => this.openMenu('sec-recent'));
+        on('btn-settings', 'click', () => this.openMenu('sec-display'));
+        on('btn-menu-mobile', 'click', () => this.openMenu('sec-states'));
+        on('menu-close', 'click', () => this.closeMenu());
+        const dlg = $('menu-dialog');
+        if (dlg) {
+            dlg.addEventListener('close', () => this.onMenuClosed());
+            dlg.addEventListener('cancel', (e) => { if (this.capture) e.preventDefault(); });
+            dlg.addEventListener('click', (e) => { if (e.target === dlg) this.closeMenu(); });
+        }
+        // Key capture runs before everything else (capture phase) so the pressed key is not acted on
+        document.addEventListener('keydown', (e) => { this.onCaptureKey(e); }, true);
+
+        // Rewind: hold the button (pointer or Space)
+        for (const [id, src] of [['btn-rewind', 'btn'], ['btn-rewind-mobile', 'btn-mobile']]) {
+            const btn = $(id);
+            if (!btn) continue;
+            const down = (e) => { if (e && e.preventDefault) e.preventDefault(); this.setRewind(src, true); };
+            const up = () => this.setRewind(src, false);
+            btn.addEventListener('pointerdown', down);
+            btn.addEventListener('pointerup', up);
+            btn.addEventListener('pointercancel', up);
+            btn.addEventListener('pointerleave', up);
+            btn.addEventListener('blur', up);
+            btn.addEventListener('contextmenu', (e) => { if (e && e.preventDefault) e.preventDefault(); });
+            btn.addEventListener('keydown', (e) => {
+                if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); if (!e.repeat) this.setRewind(src, true); }
+            });
+            btn.addEventListener('keyup', (e) => {
+                if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); this.setRewind(src, false); }
+            });
+        }
+
+        // Slots
+        on('btn-slot', 'click', () => this.cycleSlot());
+        for (let n = 1; n <= SLOT_COUNT; n++) {
+            on('slot-' + n + '-save', 'click', async () => {
+                this.setSlot(n);
+                const btn = $('slot-' + n + '-save');
+                const ok = await this.saveState(n);
+                flash(btn, ok ? 'SAVED!' : 'FAILED', 'SAVE');
+                this.renderSlots();
+            });
+            on('slot-' + n + '-load', 'click', async () => {
+                this.setSlot(n);
+                const btn = $('slot-' + n + '-load');
+                const ok = await this.loadState(n);
+                flash(btn, ok ? 'LOADED!' : 'EMPTY', 'LOAD');
+            });
+        }
+
+        // Settings
+        on('volume-slider', 'input', () => {
+            const v = Number($('volume-slider').value) / 100;
+            if (!Number.isFinite(v)) return;
+            this.settings.set('volume', Math.min(1, Math.max(0, v)));
+            if (this.settings.get('muted') && v > 0) this.settings.set('muted', false);
+            this.applyVolume();
+            this.syncSettingsUI();
+        });
+        on('btn-mute', 'click', () => this.toggleMute());
+        on('opt-integer', 'change', () => { this.settings.set('integerScale', !!$('opt-integer').checked); this.applyScale(); });
+        on('opt-smooth', 'change', () => { this.settings.set('smoothing', !!$('opt-smooth').checked); this.applyScale(); });
+        on('opt-rewind', 'change', () => { this.settings.set('rewind', !!$('opt-rewind').checked); this.applySettings(); });
+        on('btn-fullscreen', 'click', () => this.toggleFullscreen());
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('resize', () => this.applyScale());
+        document.addEventListener('fullscreenchange', () => this.applyScale());
+
+        // Bindings
+        for (const a of ACTIONS) on('bind-key-' + a, 'click', () => this.beginCapture('key', a));
+        for (const a of PAD_ACTIONS) on('bind-pad-' + a, 'click', () => this.beginCapture('pad', a));
+        on('btn-bindings-reset', 'click', () => this.resetBindings());
+
+        // Recent ROMs
+        for (let i = 1; i <= 6; i++) {
+            on('recent-' + i + '-open', 'click', () => this.openRecent(i - 1));
+            on('recent-' + i + '-del', 'click', () => this.deleteRecent(i - 1));
+        }
+    }
+
+    // Offline support: only over http(s); file:// has no service workers.
+    registerServiceWorker() {
+        if (typeof navigator === 'undefined' || !navigator.serviceWorker || typeof location === 'undefined'
+            || !/^https?:$/.test(location.protocol)) return null;
+        try {
+            return Promise.resolve(navigator.serviceWorker.register('sw.js')).catch((e) => console.warn("Service worker not registered", e));
+        } catch (e) {
+            return null;
+        }
+    }
+
     // ---- Main loop ---------------------------------------------------------
 
     loop(timestamp) {
         if (!this.running) return;
         if (typeof this.io.pollGamepad === 'function') this.io.pollGamepad();
+
+        if (this.rewinding) {
+            try {
+                this.rewindStep();
+            } catch (e) {
+                console.error("Rewind failed:", e);
+                this.cancelRewind();
+                this.rewindBuf.clear();
+            }
+            this.frameId = requestAnimationFrame((t) => this.loop(t));
+            return;
+        }
 
         if (this.lastTime === 0) this.lastTime = timestamp;
         const elapsed = timestamp - this.lastTime;
@@ -572,6 +1318,10 @@ class Gameboy {
                     frameReady = true;
                     this.frameCount++;
                     this.sramFrames++;
+                    if (this.rewindOn && ++this.rewindFrames >= REWIND_INTERVAL) {
+                        this.rewindFrames = 0;
+                        this.captureRewind();
+                    }
                 }
             }
 
@@ -618,6 +1368,9 @@ class Gameboy {
 function initEmulator() {
     const gb = new Gameboy();
     window.gb = gb; // For debugging
+    // Offline support (http/https only); registered after load so it never competes with startup
+    if (document.readyState === 'complete') gb.registerServiceWorker();
+    else window.addEventListener('load', () => gb.registerServiceWorker());
 }
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initEmulator);

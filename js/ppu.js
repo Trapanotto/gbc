@@ -28,6 +28,11 @@ const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREE
 // Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
 // Mode 3 length follows Pan Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn
 // on the line + the per-OBJ penalty (6..11 dots, see computeMode3Len), capped at 289.
+// That formula and a whole-line render are the fast path. The first pixel-affecting register
+// write during a line's pixel transfer switches that line to a dot-by-dot pixel FIFO/fetcher
+// model (beginSlow/runLine), which replays the line from its first dot and then follows the
+// writes, so mid-line changes land on the right pixels; LCDC/SCX/WX writes re-derive the mode-3
+// length from the model. Both paths agree exactly when nothing changes (see tests/ppu.test.mjs).
 // Set to false to get the old fixed 172/204 split (e.g. to bisect a timing regression).
 export const VARIABLE_MODE3 = true;
 const LINE_DOTS = 456;
@@ -42,10 +47,68 @@ const LY153_DOTS = 4;
 const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
 // LY reads the next line number this many dots before the end of HBlank.
 const LY_EARLY_DOTS = 4;
-// Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
-// the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
-// OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
-const PIXEL_DOT_OFFSET = 12;
+// Line 0 (after VBlank): the mode 2 STAT request comes this many dots into the line rather
+// than at its start as on lines 1-143, while its time relative to VBlank stays the same
+// (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
+const LINE0_EARLY = 4;
+// ---- Mode 3 dot model (see runLine) ----------------------------------------
+// Lines on which no pixel-affecting register changes during mode 3 are drawn in one go when
+// mode 3 ends (fast path, renderRange). The first such write in mode 3 switches the line to
+// a dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
+// output, run lazily up to the dot of each write. Both give the same picture and the same
+// mode 3 length for a line without writes. Dot numbers below are in units of this.cycles
+// during mode 3 (a CPU write is seen at the end of its M-cycle).
+// First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
+// PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
+// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0.
+const PX0 = 15;
+const END_LAG = PX0 + 160 - MODE3_MIN;
+// The line is completed (drawn, window line counter advanced) this many dots into mode 0, so
+// writes during the last pixels (up to END_LAG + 3 dots after mode 0 started) still count.
+const LINE_TAIL = 8;
+// BG fetcher: tile map read, tile data low and high read this many dots after the FIFO
+// was (re)filled; the fetched tile can be pushed FETCH_DOTS dots after the fetch started.
+const F_MAP = 0, F_LO = 2, F_HI = 4, FETCH_DOTS = 6;
+const CGB_DATA_LATE = 1; // CGB: tile data reads one dot later
+// Object fetch: tile data low/high read when this many stall dots are left.
+const OBJ_LO_AT = 2, OBJ_HI_AT = 0;
+// Write latencies (dots after the write's M-cycle end at which the new value is first used).
+const LAT_LCDC = 0, LAT_SCROLL = 0, LAT_PAL = 0, LAT_WIN = 1;
+const CGB_LAT_EXTRA = 2; // CGB: LCDC/scroll/window register writes reach the PPU later
+// Bit-reversed bytes (horizontal flip of a tile row)
+const REV8 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+    let r = 0;
+    for (let b = 0; b < 8; b++) if (i & (1 << b)) r |= 0x80 >> b;
+    REV8[i] = r;
+}
+
+function newLineModel() {
+    return {
+        slow: false,   // current line rendered by the dot model
+        dot: 0,        // next dot to simulate
+        lx: 0,         // X of the next pixel popped from the BG FIFO (< 0: discarded)
+        fifoN: 0,      // pixels left in the BG FIFO (one tile)
+        p: 0,          // dot at which the FIFO was last (re)filled / the fetcher restarted
+        stage: 0,      // fetcher: 0 = map read due, 1 = low, 2 = high, 3 = tile ready
+        lo: 0, hi: 0, attr: 0,                  // tile in the FIFO
+        fTile: 0, fAttr: 0, fLo: 0, fHi: 0, fRow: 0, fWin: false, // tile being fetched
+        stall: 0,      // dots left of an object fetch stall
+        sprPend: -1,   // object being fetched
+        oLo: 0, oHi: 0, // its tile data
+        sprIdx: 0,     // next object in X order
+        tileUsed: false, x0Used: false, drawn: false,
+        outLcdc: 0,    // LCDC as seen by the pixel mixer (one dot late)
+        win: false,    // fetcher in window mode
+        winX: 0, bgX: 0, winCount: 0,
+        winLx: 0,      // X at which the window was last activated
+        end: -1,       // dot after the last pixel
+        ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
+        oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
+        oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
+        oIdx: new Uint8Array(176),   // OAM offset (CGB priority)
+    };
+}
 // OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
 // The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
 // cycles 0..3 -> row 1 (row 0 is never corrupted); blargg oam_bug 4/5 pin this down.
@@ -91,6 +154,7 @@ export class PPU {
         this.frameComplete = false;
         this.statLine = false; // STAT interrupt line (for rising-edge detection)
         this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
+        this.hblankExtra = 0;     // line 0: HBlank is LINE0_EARLY dots longer
 
         // DMG shades -> RGB (single place to change the look)
         this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
@@ -116,9 +180,10 @@ export class PPU {
         this.penOrder = new Uint8Array(10);   // scratch for computeMode3Len
         this.penSeen = new Int16Array(10);
 
-        // Incremental line state
-        this.lineX = 0;            // pixels of the current line already drawn (0..160)
+        // Line state
         this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
+        this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
+        this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
         this.mode3Len = MODE3_MIN; // length of the current line's mode 3
         this.winTriggered = false; // window drawn on the current line
         this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
@@ -179,8 +244,9 @@ export class PPU {
         this.cycles = 0;
         this.mode = 2;
         this.mode3Len = MODE3_MIN;
-        this.lineX = 0;
         this.lineScx7 = 0;
+        this.lm.slow = false;
+        this.linePending = false;
         this.winTriggered = false;
         this.lyWrapped = false;
         this.lcdOnLine = false;
@@ -188,14 +254,37 @@ export class PPU {
         this.stat = 0x80 | 2;       // writable bits clear, mode 2
         this.statLine = false;
         this.earlyOamIrq = false;
+        this.hblankExtra = 0;
         this.updateLycFlag();
         this.updateStatLine(false);
 
         this.rebuildAllPalettes();
+        this.bootVram();
 
         // Blank screen (light shade of the DMG palette)
         this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
         if (this.ctx) this.renderFrame();
+    }
+
+    // VRAM as the boot ROM leaves it (the boot ROM itself is not run): the ® tile ($8190,
+    // tile $19; on DMG and CGB) and, on DMG, the logo decompressed from the cartridge header
+    // into tiles 1-24 plus its tile map. Only done for a cartridge that carries the logo.
+    bootVram() {
+        const rom = this.mmu.rom, vram = this.mmu.vram;
+        if (!rom || rom.length < 0x150 || rom[0x104] !== 0xCE || rom[0x105] !== 0xED || !vram) return;
+        const reg = [0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C];
+        for (let r = 0; r < 8; r++) { vram[0x190 + r * 2] = reg[r]; vram[0x191 + r * 2] = 0; }
+        if (this.mmu.cgbHardware) return;
+        const dbl = (n) => { let v = 0; for (let b = 0; b < 4; b++) if (n & (1 << b)) v |= 3 << (b * 2); return v; };
+        let a = 0x10;
+        for (let i = 0; i < 48; i++) {
+            const v = rom[0x104 + i];
+            for (const n of [v >> 4, v & 15]) {
+                for (let k = 0; k < 2; k++) { vram[a] = dbl(n); vram[a + 1] = 0; a += 2; }
+            }
+        }
+        for (let i = 0; i < 12; i++) { vram[0x1904 + i] = i + 1; vram[0x1924 + i] = i + 13; }
+        vram[0x1910] = 0x19;
     }
 
     // ---- Palette caches ------------------------------------------------
@@ -270,7 +359,7 @@ export class PPU {
     // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
     inLyEarly() {
         return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
-            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len - LY_EARLY_DOTS;
+            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra - LY_EARLY_DOTS;
     }
 
     // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
@@ -311,7 +400,8 @@ export class PPU {
     // kind: 0 = write, 1 = read, 2 = read during increment/decrement.
     oamBug(kind) {
         if (this.mode !== 2 || !(this.lcdc & 0x80) || this.mmu.cgbMode || this.mmu.cgbHardware) return;
-        const row = (this.cycles >> 2) + OAM_BUG_ROW_OFFSET;
+        // (line 0: the scan keeps its timing relative to the STAT request, see LINE0_EARLY)
+        const row = ((this.cycles - this.hblankExtra) >> 2) + OAM_BUG_ROW_OFFSET;
         if (row < 1 || row > 19) return; // row 0 (objects 0 and 1) is never corrupted
         const oam = this.mmu.oam;
         const r = row << 3, p = r - 8;
@@ -342,8 +432,8 @@ export class PPU {
         for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
     }
 
-    // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
-    // part of the current line up to "now" is drawn with the old value.
+    // Registers that affect pixels call m3Sync() (via inPx()) BEFORE the new value is applied
+    // during pixel transfer, so the dot model has drawn the line up to "now" with the old value.
     //
     // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU to the end
     // of the M-cycle doing the access before every VRAM/OAM/IO access, so `this.cycles` is
@@ -352,11 +442,15 @@ export class PPU {
     writeByte(addr, val) {
         switch (addr) {
             case 0xFF40: {
-                if (this.mode === 3) this.catchUp();
+                const m3 = this.inPx() && val !== this.lcdc && (this.lcdc & 0x80) !== 0;
+                if (m3) this.m3Sync(LAT_LCDC);
+                if (this.linePending && !(val & 0x80)) this.flushLine(); // LCD off: complete the line
                 const wasOn = (this.lcdc & 0x80) !== 0;
                 this.lcdc = val;
                 const isOn = (val & 0x80) !== 0;
+                if (m3 && isOn) this.m3Retime();
                 if (wasOn && !isOn) {
+                    this.lm.slow = false; // the partly drawn line stays as it is
                     // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
                     // flag keeps its last value (no comparisons while off; mooneye
                     // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
@@ -368,6 +462,7 @@ export class PPU {
                     this.windowEnableLatch = false;
                     this.updateStatLine(false);
                     this.earlyOamIrq = false;
+                    this.hblankExtra = 0;
                     this.lyWrapped = false;
                     this.lcdOnLine = false;
                 } else if (!wasOn && isOn) {
@@ -379,6 +474,7 @@ export class PPU {
                     this.lyWrapped = false;
                     this.lcdOnLine = true;
                     this.mode3Len = MODE3_MIN;
+                    this.lm.slow = false;
                     this.enter(0, 0);
                 }
                 break;
@@ -387,8 +483,15 @@ export class PPU {
                 this.stat = (this.stat & 0x07) | (val & 0x78);
                 this.updateStatLine(true);
                 break;
-            case 0xFF42: if (this.mode === 3) this.catchUp(); this.scy = val; break;
-            case 0xFF43: if (this.mode === 3) this.catchUp(); this.scx = val; break;
+            case 0xFF42: if (this.inPx() && val !== this.scy) this.m3Sync(LAT_SCROLL); this.scy = val; break;
+            case 0xFF43:
+                if (this.inPx() && val !== this.scx) {
+                    this.m3Sync(LAT_SCROLL);
+                    this.scx = val;
+                    if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
+                }
+                this.scx = val;
+                break;
             case 0xFF44: break;
             case 0xFF45:
                 this.lyc = val;
@@ -397,15 +500,28 @@ export class PPU {
                     this.updateStatLine(true);
                 }
                 break;
-            case 0xFF47: if (this.mode === 3) this.catchUp(); this.bgp = val; this.updateDmgPalette(0); break;
-            case 0xFF48: if (this.mode === 3) this.catchUp(); this.obp0 = val; this.updateDmgPalette(1); break;
-            case 0xFF49: if (this.mode === 3) this.catchUp(); this.obp1 = val; this.updateDmgPalette(2); break;
-            case 0xFF4A: if (this.mode === 3) this.catchUp(); this.wy = val; break;
-            case 0xFF4B: if (this.mode === 3) this.catchUp(); this.wx = val; break;
+            case 0xFF47:
+                if (this.inPx() && val !== this.bgp) this.m3PalWrite(0, val);
+                this.bgp = val; this.updateDmgPalette(0); break;
+            case 0xFF48:
+                if (this.inPx() && val !== this.obp0) this.m3PalWrite(1, val);
+                this.obp0 = val; this.updateDmgPalette(1); break;
+            case 0xFF49:
+                if (this.inPx() && val !== this.obp1) this.m3PalWrite(2, val);
+                this.obp1 = val; this.updateDmgPalette(2); break;
+            case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(LAT_WIN); this.wy = val; break;
+            case 0xFF4B:
+                if (this.inPx() && val !== this.wx) {
+                    this.m3Sync(LAT_WIN);
+                    this.wx = val;
+                    this.m3Retime();
+                }
+                this.wx = val;
+                break;
 
             case 0xFF68: this.bgpi = val; break;
             case 0xFF69: {
-                if (this.mode === 3) this.catchUp();
+                if (this.inPx()) this.m3Sync(LAT_PAL, false);
                 const i = this.bgpi & 0x3F;
                 this.cgbBgPal[i] = val;
                 this.updateCgbEntry(false, i);
@@ -414,7 +530,7 @@ export class PPU {
             }
             case 0xFF6A: this.obpi = val; break;
             case 0xFF6B: {
-                if (this.mode === 3) this.catchUp();
+                if (this.inPx()) this.m3Sync(LAT_PAL, false);
                 const i = this.obpi & 0x3F;
                 this.cgbObjPal[i] = val;
                 this.updateCgbEntry(true, i);
@@ -503,6 +619,10 @@ export class PPU {
                     if (this.mmu.cgbMode) this.mmu.stepHDMA(); // HBlank DMA
                     break;
                 case 0: { // HBlank (376 - mode3Len cycles)
+                    if (this.linePending) {
+                        if (this.cycles < LINE_TAIL) return;
+                        this.flushLine();
+                    }
                     if (this.lcdOnLine) { // first line after LCD on: no OAM scan
                         if (this.cycles < LCD_ON_MODE0_DOTS) return;
                         this.cycles -= LCD_ON_MODE0_DOTS;
@@ -510,7 +630,7 @@ export class PPU {
                         this.startMode3();
                         break;
                     }
-                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len;
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
                     if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
                         // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
                         this.earlyOamIrq = true;
@@ -518,6 +638,7 @@ export class PPU {
                     }
                     if (this.cycles < len) return;
                     this.cycles -= len;
+                    this.hblankExtra = 0;
                     const ly = this.ly + 1;
                     if (ly >= 144) {
                         // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
@@ -551,6 +672,10 @@ export class PPU {
                         this.lyWrapped = false;
                         this.windowLine = 0;
                         this.windowEnableLatch = (this.wy === 0);
+                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+                        // HBlank is longer by as much, so line 1 starts on time.
+                        this.cycles += LINE0_EARLY;
+                        this.hblankExtra = LINE0_EARLY;
                         this.enter(0, 2);
                     } else {
                         this.enter(this.ly + 1, 1);
@@ -574,7 +699,7 @@ export class PPU {
             case 2: r = MODE2_DOTS - this.cycles; break;
             case 3: r = this.mode3Len - this.cycles; break;
             case 0:
-                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles;
+                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
                 if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
                 break;
             default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
@@ -585,28 +710,291 @@ export class PPU {
     // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
     startMode3() {
         this.setMode(3);
-        this.lineX = 0;
+        this.lm.slow = false;
         this.lineScx7 = this.scx & 7;
         this.winTriggered = false;
         this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
     }
 
-    // Draw the current line up to the pixel the beam has reached ("now" = this.cycles).
-    catchUp() {
-        if (this.mode !== 3) return;
-        let x = this.cycles - PIXEL_DOT_OFFSET - this.lineScx7;
-        if (x <= this.lineX) return;
-        if (x > 160) x = 160;
-        this.renderRange(this.lineX, x);
-        this.lineX = x;
+    // End of mode 3: the line is completed LINE_TAIL dots later (flushLine).
+    finishLine() {
+        this.linePending = true;
     }
 
-    // End of mode 3: draw the rest of the line, advance the window line counter.
-    finishLine() {
-        if (this.lineX < 160) this.renderRange(this.lineX, 160);
-        this.lineX = 160;
+    // Draw the line (fast path) or the rest of it (dot model), advance the window line counter.
+    flushLine() {
+        this.linePending = false;
+        const m = this.lm;
+        if (m.slow) {
+            this.runLine(0x7FFFFFFF, false);
+            m.slow = false;
+            if (m.winCount) this.windowLine++;
+            return;
+        }
+        this.renderRange(0, 160);
         if (this.winTriggered) this.windowLine++;
+    }
+
+    // ---- Mode 3 dot model -------------------------------------------------
+
+    // Pixel transfer in progress: mode 3, or the start of mode 0 before the line is completed.
+    inPx() {
+        return this.mode === 3 || this.linePending;
+    }
+
+    // A pixel-affecting register is about to change during pixel transfer: switch the line to
+    // the dot model (the registers have not changed since mode 3 started, so it can start
+    // from dot 0) and run it up to the dot at which the new value is first used.
+    m3Sync(lat, fetchReg = true) {
+        if (!(this.lcdc & 0x80)) return;
+        if (!this.lm.slow) this.beginSlow();
+        if (fetchReg && this.mmu.cgbHardware) lat += CGB_LAT_EXTRA;
+        this.runLine((this.mode === 3 ? this.cycles : this.mode3Len + this.cycles) + lat, false);
+    }
+
+    // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
+    // palette reads as old | new.
+    m3PalWrite(which, val) {
+        this.m3Sync(LAT_PAL, false);
+        if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
+        const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
+        if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
+        this.updateDmgPalette(which);
+        this.runLine(this.lm.dot + 1, false);
+    }
+
+    // After an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    m3Retime() {
+        if (!this.lm.slow || this.mode !== 3) return;
+        const m = this.lm;
+        const snap = Object.assign({}, m);
+        this.runLine(0x7FFFFFFF, true);
+        const end = m.end, drawn = m.drawn;
+        Object.assign(m, snap);
+        let len = end - END_LAG - (drawn ? 3 : 0);
+        if (len > MODE3_MAX) len = MODE3_MAX;
+        this.mode3Len = len;
+    }
+
+    beginSlow() {
+        const m = this.lm;
+        m.slow = true;
+        m.dot = 0;
+        m.lx = -8 - this.lineScx7;
+        m.fifoN = 0;
+        m.p = PX0 - 8 - FETCH_DOTS; // dummy tile is pushed at PX0 - 8
+        m.stage = 3;
+        m.lo = m.hi = m.attr = 0;
+        m.fTile = m.fAttr = m.fLo = m.fHi = m.fRow = 0;
+        m.fWin = false;
+        m.stall = 0;
+        m.sprPend = -1;
+        m.sprIdx = 0;
+        m.tileUsed = m.x0Used = m.drawn = false;
+        m.outLcdc = this.lcdc;
+        m.win = false;
+        m.winX = m.bgX = m.winCount = 0;
+        m.end = -1;
+        m.oCol.fill(0);
+        // objects in X order, ties by OAM index (spO is in OAM order)
+        const ord = m.ord, spX = this.spX, n = this.spCount;
+        for (let i = 0; i < n; i++) {
+            let j = i - 1;
+            while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
+            ord[j + 1] = i;
+        }
+    }
+
+    // Run the dot model of the current line for dots [m.dot, until). dry: timing only (no
+    // VRAM reads, no output, windowLine untouched); the caller restores the state.
+    runLine(until, dry) {
+        const m = this.lm;
+        const spX = this.spX, ord = m.ord, count = this.spCount;
+        const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
+        let d = m.dot;
+        for (; d < until && m.lx < 160; d++) {
+            const lcdc = this.lcdc;
+            const outLcdc = mixLag ? m.outLcdc : lcdc;
+            m.outLcdc = lcdc;
+            if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
+                if (m.stage < 3) this.lmFetch(d, dry);
+                const st = --m.stall;
+                if (!dry) {
+                    if (st === OBJ_LO_AT) m.oLo = this.lmObjByte(m.sprPend, 0);
+                    else if (st === OBJ_HI_AT) m.oHi = this.lmObjByte(m.sprPend, 1);
+                    if (st === 0) this.lmObject(m.sprPend);
+                }
+                continue;
+            }
+            // Window: starts when the next pixel is at WX - 7; the fetcher restarts.
+            if (!m.win && (lcdc & 0x20) && this.windowEnableLatch && m.lx === this.wx - 7) {
+                m.win = true;
+                if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
+                m.winLx = m.lx;
+                m.winX = 0;
+                m.fifoN = 0;
+                m.p = d;
+                m.stage = 0;
+            }
+            if (m.fifoN === 0 && m.stage === 3 && d >= m.p + FETCH_DOTS) {
+                if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
+                    m.lx = -8 - (this.scx & 7);
+                    if (!dry) this.lineScx7 = this.scx & 7;
+                }
+                m.lo = m.fLo; m.hi = m.fHi; m.attr = m.fAttr;
+                m.fifoN = 8;
+                m.p = d;
+                m.stage = 0;
+                m.tileUsed = false;
+            }
+            if (m.stage < 3) this.lmFetch(d, dry);
+            if (m.fifoN === 0) continue; // waiting for the fetcher
+            // WX matching again while the window is shown, at the start of a window tile:
+            // one pixel of colour 0 is inserted.
+            if (m.win && m.fifoN === 8 && m.lx === this.wx - 7 && m.lx !== m.winLx && (lcdc & 0x20)) {
+                const x = m.lx++;
+                if (!dry) this.lmPixel(x, -1, outLcdc);
+                if (m.lx === 160) m.end = d + 1;
+                continue;
+            }
+            // Objects starting at this pixel
+            while (m.sprIdx < count && spX[ord[m.sprIdx]] < m.lx) m.sprIdx++;
+            if (m.sprIdx < count && spX[ord[m.sprIdx]] === m.lx) {
+                const s = ord[m.sprIdx++];
+                if (lcdc & 0x02) {
+                    let st;
+                    if (m.lx === -8) { // OAM X = 0
+                        st = m.x0Used ? 6 : 11;
+                        m.x0Used = true;
+                    } else {
+                        const j = 8 - m.fifoN;
+                        st = (m.tileUsed || j >= 5) ? 6 : 11 - j;
+                        m.tileUsed = true;
+                    }
+                    m.stall = st - 1;
+                    m.sprPend = s;
+                    m.drawn = true;
+                    continue;
+                }
+            }
+            // Pop one pixel. The mixer sees LCDC one dot late.
+            const i = 8 - m.fifoN--;
+            const x = m.lx++;
+            if (!dry) this.lmPixel(x, i, outLcdc);
+            if (m.lx === 160) m.end = d + 1;
+        }
+        m.dot = d;
+    }
+
+    // BG/window fetcher steps due at dot d.
+    lmFetch(d, dry) {
+        const m = this.lm;
+        const j = d - m.p;
+        const lcdc = this.lcdc;
+        const mmu = this.mmu;
+        const vram = mmu.vram;
+        if (m.stage === 0) {
+            if (j < F_MAP) return;
+            m.stage = 1;
+            if (m.win && !(lcdc & 0x20)) m.win = false; // window switched off: back to BG
+            m.fWin = m.win;
+            if (dry) return;
+            let a;
+            if (m.win) {
+                const wl = this.windowLine;
+                a = ((lcdc & 0x40) ? 0x1C00 : 0x1800) + (((wl >> 3) & 0x1F) << 5) + (m.winX++ & 0x1F);
+                m.fRow = wl & 7;
+            } else {
+                const y = (this.ly + this.scy) & 0xFF;
+                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (((this.scx >> 3) + m.bgX++) & 0x1F);
+                m.fRow = y & 7;
+            }
+            m.fTile = vram[a];
+            m.fAttr = mmu.cgbMode ? vram[a + 0x2000] : 0;
+        }
+        if (m.stage === 1 || m.stage === 2) {
+            const hiStep = m.stage === 2;
+            if (j < (hiStep ? F_HI : F_LO) + (mmu.cgbHardware ? CGB_DATA_LATE : 0)) return;
+            m.stage++;
+            if (dry) return;
+            let row = m.fRow;
+            if (!m.fWin && !mmu.cgbHardware) row = (this.ly + this.scy) & 7; // DMG: SCY read per step
+            const attr = m.fAttr;
+            if (attr & 0x40) row = 7 - row;
+            const t = m.fTile;
+            let a = (lcdc & 0x10) ? (t << 4) : (0x1000 + (((t ^ 0x80) - 0x80) << 4));
+            a += (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0);
+            let v = vram[a];
+            if (attr & 0x20) v = REV8[v];
+            if (hiStep) m.fHi = v; else m.fLo = v;
+            if (hiStep) return;
+            if (j >= F_HI) this.lmFetch(d, dry);
+        }
+    }
+
+    // Object tile data read (hi: 0 = low bitplane, 1 = high), with the OBJ size as of now.
+    lmObjByte(s, hi) {
+        const mmu = this.mmu;
+        const o = this.spO[s];
+        const attr = mmu.oam[o + 3];
+        const h16 = (this.lcdc & 0x04) !== 0;
+        let t = mmu.oam[o + 2];
+        let py = this.spRow[s] & (h16 ? 15 : 7);
+        if (attr & 0x40) py ^= h16 ? 15 : 7;
+        if (h16) t &= 0xFE;
+        const v = mmu.vram[((mmu.cgbMode && (attr & 0x08)) ? 0x2000 : 0) + (t << 4) + (py << 1) + hi];
+        return (attr & 0x20) ? REV8[v] : v;
+    }
+
+    // Object fetch done: merge its row into the object pixels ahead of the beam.
+    lmObject(s) {
+        const m = this.lm;
+        const mmu = this.mmu;
+        const cgb = !!mmu.cgbMode;
+        const o = this.spO[s];
+        const attr = mmu.oam[o + 3];
+        const b1 = m.oLo, b2 = m.oHi;
+        const a = (cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0)) | (attr & 0x80);
+        const cgbPrio = cgb && !(mmu.opri & 1);
+        const oCol = m.oCol, oAttr = m.oAttr, oIdx = m.oIdx;
+        const min = m.lx + 8;
+        let pos = this.spX[s] + 8;
+        for (let bit = 7; bit >= 0; bit--, pos++) {
+            if (pos < min) continue;
+            const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+            if (col === 0) continue;
+            if (oCol[pos] === 0 || (cgbPrio && o < oIdx[pos])) {
+                oCol[pos] = col; oAttr[pos] = a; oIdx[pos] = o;
+            }
+        }
+    }
+
+    // Output pixel x (< 0: discarded) from FIFO position i (-1: colour 0), mixing in the
+    // object pixel.
+    lmPixel(x, i, lcdc) {
+        const m = this.lm;
+        const oc = x >= -8 ? m.oCol[x + 8] : 0;
+        if (x < 0) { if (oc) m.oCol[x + 8] = 0; return; }
+        const cgb = !!this.mmu.cgbMode;
+        const bit = 7 - i;
+        let col = i < 0 ? 0 : ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
+        let color;
+        if (cgb) color = this.cgbBg32[((m.attr & 7) << 2) + col];
+        else if (lcdc & 0x01) color = this.dmgBg32[col];
+        else { col = 0; color = this.colors32[0]; }
+        if (oc) {
+            m.oCol[x + 8] = 0;
+            const oa = m.oAttr[x + 8];
+            if (!(lcdc & 0x02)) { /* objects switched off: fetched pixels are not shown */ }
+            else if ((cgb && !(lcdc & 0x01)) || col === 0 || !((cgb && (m.attr & 0x80)) || (oa & 0x80))) {
+                color = (cgb ? this.cgbObj32 : this.dmgObj32)[(oa & 0x7F) + oc];
+            }
+        }
+        const mask = this.sgbMask;
+        if (mask === 1) return;
+        if (mask === 2 || mask === 3) color = mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255);
+        this.pix32[this.ly * 160 + x] = color;
     }
 
     // OAM scan: first 10 objects on this line in OAM order, plus priority order.
@@ -653,7 +1041,7 @@ export class PPU {
         let winStart = 999;
         if ((lcdc & 0x20) && this.windowEnableLatch && wx <= 166) {
             len += 6;
-            winStart = wx < 7 ? 0 : wx - 7;
+            winStart = wx - 7; // < 0 for WX < 7: objects left of the screen see window tiles too
         }
         const count = this.spCount;
         if (count && (lcdc & 0x02)) {
@@ -925,6 +1313,7 @@ export class PPU {
             frameComplete: this.frameComplete,
             statLine: this.statLine,
             earlyOamIrq: this.earlyOamIrq,
+            hblankExtra: this.hblankExtra,
             windowLine: this.windowLine,
             windowEnableLatch: this.windowEnableLatch,
             sgbMask: this.sgbMask,
@@ -935,8 +1324,9 @@ export class PPU {
             sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
             // incremental line state (absent in older states)
             mode3Len: this.mode3Len,
-            lineX: this.lineX,
             lineScx7: this.lineScx7,
+            lm: this.lm.slow ? this.saveLineModel() : null,
+            linePending: this.linePending,
             winTriggered: this.winTriggered,
             lyWrapped: this.lyWrapped,
             lcdOnLine: this.lcdOnLine,
@@ -946,9 +1336,27 @@ export class PPU {
             spRow: Array.from(this.spRow.subarray(0, this.spCount)),
             spOrder: Array.from(this.spOrder.subarray(0, this.spCount)),
             // pixels of a partly drawn line (not otherwise part of the state)
-            linePixels: (this.mode === 3 && this.lineX > 0 && this.ly < 144)
-                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + this.lineX)) : null
+            linePixels: (this.lm.slow && this.lm.lx > 0 && this.ly < 144)
+                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + Math.min(160, this.lm.lx))) : null
         };
+    }
+
+    saveLineModel() {
+        const out = {};
+        for (const [k, v] of Object.entries(this.lm)) out[k] = ArrayBuffer.isView(v) ? Array.from(v) : v;
+        return out;
+    }
+
+    loadLineModel(data) {
+        const m = this.lm;
+        m.slow = false;
+        m.oCol.fill(0);
+        if (!data || typeof data !== 'object' || !this.inPx()) return;
+        for (const [k, v] of Object.entries(m)) {
+            if (!(k in data)) continue;
+            if (ArrayBuffer.isView(v)) { if (Array.isArray(data[k])) v.set(data[k].slice(0, v.length)); }
+            else if (typeof data[k] === typeof v) m[k] = data[k];
+        }
     }
 
     load(data) {
@@ -972,6 +1380,7 @@ export class PPU {
         this.cycles = data.cycles ?? 0;
         this.frameComplete = !!data.frameComplete;
         this.earlyOamIrq = !!data.earlyOamIrq; // absent in older states
+        this.hblankExtra = data.hblankExtra === LINE0_EARLY ? LINE0_EARLY : 0; // absent in older states
         this.windowLine = data.windowLine || 0;
         this.windowEnableLatch = !!data.windowEnableLatch;
         this.sgbMask = data.sgbMask || 0;
@@ -987,9 +1396,10 @@ export class PPU {
 
         this.lyWrapped = !!data.lyWrapped;
         this.lcdOnLine = !!data.lcdOnLine;
+        // absent in older states: their lines were completed when mode 3 ended
+        this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;
-            this.lineX = data.lineX || 0;
             this.lineScx7 = data.lineScx7 || 0;
             this.winTriggered = !!data.winTriggered;
             this.spH16 = !!data.spH16;
@@ -1002,13 +1412,17 @@ export class PPU {
                 this.spOrder.set(data.spOrder.slice(0, n));
             }
             this.sprDone.fill(0);
-            if (this.mode === 3 && this.lineX > 0 && data.linePixels && this.ly < 144) {
-                this.pix32.set(data.linePixels.slice(0, this.lineX), this.ly * 160);
+            // Line model of a line with mid-mode-3 writes (states without it - including
+            // older ones split by the previous renderer - redraw the line when mode 3 ends).
+            this.loadLineModel(data.lm);
+            const drawn = this.lm.slow ? Math.min(160, Math.max(0, this.lm.lx)) : 0;
+            if (drawn > 0 && Array.isArray(data.linePixels) && this.ly < 144) {
+                this.pix32.set(data.linePixels.slice(0, drawn), this.ly * 160);
             }
         } else {
             // Old state: it was timed with the fixed 172/204 split; finish this line that way.
             this.mode3Len = MODE3_MIN;
-            this.lineX = 0;
+            this.lm.slow = false;
             this.lineScx7 = this.scx & 7;
             this.winTriggered = false;
             this.spCount = 0;

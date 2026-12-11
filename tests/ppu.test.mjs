@@ -170,15 +170,21 @@ function stepUntil(ppu, pred, limit = 5000) {
     for (let i = 0; i < limit && !pred(); i++) ppu.step(ppu.cyclesUntilNextEvent());
     assert.ok(pred(), 'condition not reached');
 }
-// Position at the start of mode 3 of line `ly`, then advance to pixel x (pixel x is drawn at
-// mode-3 dot 12 + SCX%8 + x).
+// Position at the start of mode 3 of line `ly`, then advance to pixel x (without objects or
+// window, pixel x is output at mode-3 dot 15 + SCX%8 + x; a DMG write made at that dot is seen
+// from that pixel on).
 function toPixel(ppu, ly, x) {
     stepUntil(ppu, () => ppu.ly === ly && ppu.mode === 3);
     assert.equal(ppu.cycles, 0);
-    const d = 12 + (ppu.scx & 7) + x;
+    const d = 15 + (ppu.scx & 7) + x;
     if (d) ppu.step(d);
 }
-function finishLine(ppu) { stepUntil(ppu, () => ppu.mode === 0); }
+// The line is completed a few dots into HBlank (the last pixels are output after STAT mode 0).
+function finishLine(ppu) {
+    stepUntil(ppu, () => ppu.mode === 0);
+    ppu.step(8);
+    assert.ok(!ppu.linePending);
+}
 
 // The first line after LCD on is a full 456 dots; LY reads 1 during its last 4 dots
 // (blargg oam_bug 1-lcd_sync, mooneye lcdon_timing-GS).
@@ -205,16 +211,22 @@ test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, LY changes 4 dots 
 test('mid-line SCX write splits the line', () => {
     const { ppu, mmu } = makePpu();
     setTile(mmu, 1, solid(0xF0, 0xF0)); // left half colour 3
-    mmu.vram.fill(1, 0x1800, 0x1800 + 32 * 32);
+    for (let i = 0; i < 32 * 32; i += 2) mmu.vram[0x1800 + i] = 1; // even map columns: tile 1
     toPixel(ppu, 10, 80);
-    ppu.writeByte(0xFF43, 4);
+    ppu.writeByte(0xFF43, 12);
     finishLine(ppu);
-    assert.deepEqual(px(ppu, 0, 10), shade(3));  // old SCX=0
+    assert.deepEqual(px(ppu, 0, 10), shade(3));  // old SCX=0: column 0
     assert.deepEqual(px(ppu, 79, 10), shade(0));
-    assert.deepEqual(px(ppu, 80, 10), shade(0)); // new SCX=4: (80+4)&7 = 4 -> light
-    assert.deepEqual(px(ppu, 84, 10), shade(3));
-    // next line uses SCX=4 throughout
-    stepUntil(ppu, () => ppu.ly === 11 && ppu.mode === 0);
+    // the tile for pixels 80-87 was fetched before the write: old SCX
+    assert.deepEqual(px(ppu, 80, 10), shade(3));
+    assert.deepEqual(px(ppu, 84, 10), shade(0));
+    // later fetches use the new coarse scroll (column (88+12)>>3 = 12); the fine scroll
+    // (SCX & 7) is only applied at the start of a line
+    assert.deepEqual(px(ppu, 88, 10), shade(3));
+    assert.deepEqual(px(ppu, 96, 10), shade(0));
+    // next line uses SCX=12 throughout: pixel 0 = column 1 pixel 4
+    stepUntil(ppu, () => ppu.ly === 11 && ppu.mode === 3);
+    finishLine(ppu);
     assert.deepEqual(px(ppu, 0, 11), shade(0));
     assert.deepEqual(px(ppu, 4, 11), shade(3));
 });
@@ -266,8 +278,10 @@ test('mid-line LCDC: sprite enable and window enable toggles', () => {
     assert.equal(w.ppu.windowLine, 3);
     w.ppu.writeByte(0xFF40, 0x91 | 0x40);
     finishLine(w.ppu);
-    assert.deepEqual(px(w.ppu, 79, 3), shade(3));
-    assert.deepEqual(px(w.ppu, 80, 3), shade(0));
+    // LCDC.5 = 0 is seen at the fetcher's next map read: the window tile already fetched
+    // for pixels 80-87 is still shown
+    assert.deepEqual(px(w.ppu, 87, 3), shade(3));
+    assert.deepEqual(px(w.ppu, 88, 3), shade(0));
     assert.equal(w.ppu.windowLine, 4); // drawn on this line: counted once
     // Enabled again mid-line after WX was passed: not drawn on this line, counter unchanged
     toPixel(w.ppu, 4, 40);
@@ -275,7 +289,8 @@ test('mid-line LCDC: sprite enable and window enable toggles', () => {
     finishLine(w.ppu);
     assert.deepEqual(px(w.ppu, 100, 4), shade(0));
     assert.equal(w.ppu.windowLine, 4);
-    stepUntil(w.ppu, () => w.ppu.ly === 5 && w.ppu.mode === 0);
+    stepUntil(w.ppu, () => w.ppu.ly === 5 && w.ppu.mode === 3);
+    finishLine(w.ppu);
     assert.deepEqual(px(w.ppu, 100, 5), shade(3));
     assert.equal(w.ppu.windowLine, 5);
 });
@@ -333,7 +348,8 @@ test('every line is 456 dots; sprites, SCX and window lengthen mode 3 only', () 
     }
     assert.equal(dots, 70224);
     assert.equal(lines, 154);
-    assert.ok(ppu.ly === 0 && ppu.mode === 2 && ppu.cycles === 0);
+    // line 0 runs 4 dots ahead of its mode-2 STAT change (LINE0_EARLY in ppu.js)
+    assert.ok(ppu.ly === 0 && ppu.mode === 2 && ppu.cycles === 4);
     assert.equal(m3[10], 172);
     assert.ok(m3[20] > 172 + 60, `sprite line mode 3 = ${m3[20]}`);
     assert.ok(m3[20] <= 289);
@@ -404,11 +420,11 @@ test('save/load in the middle of a split line resumes exactly', () => {
     setSprite(mmu, 1, 120, 40, 9, 0);
     ppu.writeByte(0xFF40, 0x93);
     toPixel(ppu, 40, 90);
-    ppu.writeByte(0xFF43, 3); // split at x=90
+    ppu.writeByte(0xFF43, 0x13); // split near x=90: the dot-accurate line model takes over
     ppu.step(5);
     const saved = JSON.parse(JSON.stringify(ppu.save()));
     assert.equal(saved.mode, 3);
-    assert.equal(saved.lineX, 90);
+    assert.ok(saved.lm && saved.lm.slow && saved.lm.lx > 0 && saved.lm.lx < 160);
 
     const other = makePpu(true);
     other.mmu.vram.set(mmu.vram);
@@ -423,6 +439,51 @@ test('save/load in the middle of a split line resumes exactly', () => {
     assert.deepEqual(other.ppu.save(), ppu.save());
     run(ppu, 70224); run(other.ppu, 70224);
     assert.deepEqual(Array.from(other.ppu.frameBuffer.data), Array.from(ppu.frameBuffer.data));
+});
+
+// The fast path (whole line rendered at once, mode-3 length from computeMode3Len) must give
+// exactly what the dot-by-dot line model gives when nothing changes during the line.
+test('mode 3: fast path and dot-accurate line model agree (random lines)', () => {
+    let seed = 12345;
+    const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+    for (let iter = 0; iter < 400; iter++) {
+        const cgb = rnd(2) === 1;
+        const mmu = makeMmu(cgb);
+        mmu.cgbHardware = cgb;
+        for (let i = 0; i < mmu.vram.length; i++) mmu.vram[i] = rnd(256);
+        const ppu = new PPU(mmu); ppu.reset();
+        for (let i = 0; i < 40; i++) mmu.oam[i * 4] = 200;
+        const nspr = rnd(12);
+        for (let i = 0; i < nspr; i++) {
+            mmu.oam[i * 4] = 36 - rnd(8); // covers LY 20
+            mmu.oam[i * 4 + 1] = rnd(3) === 0 ? rnd(12) : rnd(175);
+            mmu.oam[i * 4 + 2] = rnd(256); mmu.oam[i * 4 + 3] = rnd(256);
+        }
+        ppu.scx = rnd(256); ppu.scy = rnd(256);
+        ppu.bgp = rnd(256); ppu.obp0 = rnd(256); ppu.obp1 = rnd(256); ppu.rebuildAllPalettes();
+        ppu.wy = 0; ppu.wx = rnd(3) === 0 ? rnd(8) : rnd(175);
+        ppu.lcdc = 0x80 | rnd(0x80);
+        ppu.windowEnableLatch = true;
+        ppu.ly = 20; ppu.windowLine = 5; ppu.mode = 2; ppu.cycles = 0;
+        ppu.step(80);
+        assert.equal(ppu.mode, 3);
+        const formula = ppu.mode3Len;
+        const line = () => Array.from(ppu.pix32.subarray(20 * 160, 21 * 160));
+        const st = ppu.save();
+        ppu.finishLine(); ppu.flushLine();
+        const fast = line(), wl1 = ppu.windowLine;
+        ppu.load(st); ppu.windowLine = 5; ppu.pix32.fill(0);
+        ppu.beginSlow();
+        const m = ppu.lm, snap = Object.assign({}, m);
+        ppu.runLine(1e9, true);
+        const len = Math.min(289, m.end - 3 - (m.drawn ? 3 : 0));
+        Object.assign(m, snap);
+        ppu.finishLine(); ppu.flushLine();
+        const ctx = `iter ${iter}`;
+        assert.equal(len, formula, ctx);
+        assert.deepEqual(line(), fast, ctx);
+        assert.equal(ppu.windowLine, wl1, ctx);
+    }
 });
 
 test('render: BG pattern and scroll', () => {

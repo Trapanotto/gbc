@@ -109,7 +109,7 @@ test('every PPU/MMU/IO/CPU field set by the reset paths is saved (guards against
         mmu: ['verbose', 'rom', 'romBankCount', 'romBankMask', 'romBank0Offset', 'romBankOffset', 'mbc1Shift',
             'hasBattery', 'hasRtc', 'ramDirty', 'eram', 'ramOffset', 'ramAddrMask', 'ramOr', 'ramWriteMask',
             'rtcReg', 'now', 'vramOffset', 'wramOffset', 'ppu', 'ppuBlocks', 'ioHandler', 'apu',
-            'dmaState', 'ramSizeExpected', 'mbcType'],
+            'dmaState', 'ramSizeExpected', 'mbcType', 'cameraSource'],
         cpu: ['mmu', 'pend', 'flushed', 'bus', 'ppu', 'apu', 'io', 'apuPend', 'special', 'ticks'],
     };
     const m = machine(true);

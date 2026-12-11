@@ -1,5 +1,6 @@
 // Joypad (FF00), serial port (FF01/FF02), timer (FF04-FF07), gamepad polling
 // and CGB speed switch (FF4D).
+import { Bindings, BUTTON_ACTIONS, keyToken } from './settings.js';
 
 // TIMA is clocked by the falling edge of one bit of the internal 16-bit
 // divider counter, selected by TAC bits 0-1 (00: 4096 Hz, 01: 262144 Hz,
@@ -17,12 +18,18 @@ const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-c
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
 
-const KEY_MAP = {
-    'ArrowRight': 'right', 'ArrowLeft': 'left', 'ArrowUp': 'up', 'ArrowDown': 'down',
-    'z': 'b', 'Z': 'b', 'y': 'b', 'Y': 'b', 's': 'b', 'S': 'b',
-    'x': 'a', 'X': 'a', 'a': 'a', 'A': 'a',
-    'Enter': 'start', 'Shift': 'select'
-};
+// Keyboard / gamepad -> button bindings live in js/settings.js (Bindings) and are
+// reachable as io.input.bindings; this file only applies them.
+const BUTTON_SET = new Set(BUTTON_ACTIONS);
+const PAD_EXTRAS = ['turbo', 'rewind', 'pause']; // padMask bits 8..10: emulator actions, not joypad buttons
+
+// Typing in a text field must never reach the game.
+function isTypingTarget(t) {
+    if (!t || !t.tagName) return false;
+    if (t.isContentEditable || t.tagName === 'TEXTAREA') return true;
+    if (t.tagName !== 'INPUT') return false;
+    return !/^(checkbox|radio|range|button|file|submit|reset|color|image)$/i.test(t.type || 'text');
+}
 
 export class IO {
     constructor(cpu, mmu, sgb) {
@@ -59,7 +66,16 @@ export class IO {
         // Joypad sources: which sources (keys, touch, gamepad) hold each button.
         this.holders = {};
         for (const n of BUTTON_NAMES) this.holders[n] = new Set();
-        this.padMask = 0; // last polled gamepad state, bit i = BUTTON_NAMES[i]
+        this.padMask = 0; // last polled gamepad state, bit i = BUTTON_NAMES[i] (bits 8..10: turbo, rewind, pause)
+
+        // Host-side input configuration. Not enumerable: it is not machine state.
+        //   bindings  key / gamepad bindings (see settings.js)
+        //   blocked   true while a dialog is open or a key is being rebound: keys are ignored
+        //   onAction  (action, pressed) => void for the non-joypad actions (turbo, rewind, pause, ...)
+        Object.defineProperty(this, 'input', {
+            value: { bindings: new Bindings(), blocked: false, onAction: null, heldExtras: new Set() },
+            enumerable: false, writable: true, configurable: true,
+        });
 
         // CGB Speed (KEY1)
         this.prepareSpeedSwitch = false;
@@ -103,17 +119,19 @@ export class IO {
         let mask = 0;
         if (pad) {
             const b = pad.buttons, ax = pad.axes;
-            const on = (k) => { const x = b[k]; return x !== undefined && x !== null && (x.pressed === true || x === true); };
+            const bind = this.input.bindings;
+            const on = (name) => bind.padPressed(name, b);
             const x = ax && ax.length > 0 ? ax[0] : 0;
             const y = ax && ax.length > 1 ? ax[1] : 0;
-            if (on(15) || x > 0.5) mask |= 1;   // right
-            if (on(14) || x < -0.5) mask |= 2;  // left
-            if (on(12) || y < -0.5) mask |= 4;  // up
-            if (on(13) || y > 0.5) mask |= 8;   // down
-            if (on(0) || on(3)) mask |= 16;     // a
-            if (on(1) || on(2)) mask |= 32;     // b
-            if (on(8)) mask |= 64;              // select
-            if (on(9)) mask |= 128;             // start
+            if (on('right') || x > 0.5) mask |= 1;
+            if (on('left') || x < -0.5) mask |= 2;
+            if (on('up') || y < -0.5) mask |= 4;
+            if (on('down') || y > 0.5) mask |= 8;
+            if (on('a')) mask |= 16;
+            if (on('b')) mask |= 32;
+            if (on('select')) mask |= 64;
+            if (on('start')) mask |= 128;
+            for (let i = 0; i < PAD_EXTRAS.length; i++) if (on(PAD_EXTRAS[i])) mask |= 256 << i;
         }
         const diff = mask ^ this.padMask;
         if (diff === 0) return;
@@ -121,24 +139,55 @@ export class IO {
         for (let i = 0; i < 8; i++) {
             if (diff & (1 << i)) this.setButton(BUTTON_NAMES[i], (mask & (1 << i)) !== 0, 'gamepad');
         }
+        for (let i = 0; i < PAD_EXTRAS.length; i++) {
+            const bit = 256 << i;
+            if ((diff & bit) && this.input.onAction) this.input.onAction(PAD_EXTRAS[i], (mask & bit) !== 0, 'gamepad');
+        }
+    }
+
+    // Releases every keyboard-held button and held extra action (window blur, dialog opened).
+    releaseKeys() {
+        const inp = this.input;
+        for (const name of BUTTON_NAMES) {
+            for (const src of [...this.holders[name]]) if (src.startsWith('key:')) this.setButton(name, false, src);
+        }
+        const held = [...inp.heldExtras];
+        inp.heldExtras.clear();
+        if (inp.onAction) for (const a of held) inp.onAction(a, false, 'key');
     }
 
     bindEvents() {
         document.addEventListener('keydown', (e) => {
-            const key = KEY_MAP[e.key];
-            if (key) {
-                e.preventDefault(); // Prevent scrolling
-                this.setButton(key, true, 'key:' + e.key);
+            const inp = this.input;
+            if (inp.blocked || isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+            const token = keyToken(e);
+            const action = inp.bindings.actionForKey(token);
+            if (!action) return;
+            e.preventDefault(); // Prevent scrolling / browser shortcuts (F5, Backspace)
+            if (BUTTON_SET.has(action)) {
+                this.setButton(action, true, 'key:' + token);
+            } else if (!e.repeat) {
+                inp.heldExtras.add(action);
+                if (inp.onAction) inp.onAction(action, true, 'key');
             }
         });
 
         document.addEventListener('keyup', (e) => {
-            const key = KEY_MAP[e.key];
-            if (key) {
-                e.preventDefault();
-                this.setButton(key, false, 'key:' + e.key);
+            const inp = this.input;
+            const token = keyToken(e);
+            const action = inp.bindings.actionForKey(token);
+            if (!action) return;
+            if (BUTTON_SET.has(action)) {
+                this.setButton(action, false, 'key:' + token); // always release, even while blocked
+            } else if (inp.heldExtras.delete(action) && inp.onAction) {
+                inp.onAction(action, false, 'key');
             }
+            if (!inp.blocked && !isTypingTarget(e.target)) e.preventDefault();
         });
+
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            window.addEventListener('blur', () => this.releaseKeys());
+        }
 
         // Touch bindings for mobile gamepad
         // Non-Directional Buttons (Click/Tap style)
@@ -214,6 +263,7 @@ export class IO {
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
         this.divCounter = this.cgbHardware ? CGB_BOOT_DIV : DMG_BOOT_DIV;
+        if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;
         this.tma = 0;
         this.tac = 0;
@@ -304,6 +354,9 @@ export class IO {
     resetDiv() {
         if (this.timerSignal()) this.incrementTima();
         this.divCounter = 0;
+        // The APU frame sequencer is clocked by a falling edge of a DIV bit
+        const cpu = this.cpu;
+        if (cpu && cpu.apu) { cpu.flushApu(); cpu.apu.divReset(); }
     }
 
     writeTac(val) {

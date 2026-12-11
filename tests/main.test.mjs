@@ -58,6 +58,7 @@ function snapshot() {
         cpu: gb.cpu.save(), mmu: gb.mmu.save(), ppu: gb.ppu.save(), io: gb.io.save(),
     };
     delete s.mmu.rtcLast;
+    delete s.mmu.rtcSub; // sub-second RTC remainder, also wall-clock based
     return JSON.parse(JSON.stringify(s));
 }
 
@@ -72,7 +73,8 @@ test('every element id the scripts look up exists in index.html', () => {
     // Static: string literals passed to getElementById in the page scripts
     for (const file of ['js/main.js', 'js/io.js', 'js/ppu.js']) {
         const src = readFileSync(ROOT + file, 'utf8');
-        const used = [...src.matchAll(/getElementById\(\s*(['"`])([^'"`$]+)\1\s*\)/g)].map((m) => m[2]);
+        // getElementById('x') and main.js's shorthand $('x')
+        const used = [...src.matchAll(/(?:getElementById|(?<![\w$])\$)\(\s*(['"`])([^'"`$]+)\1\s*\)/g)].map((m) => m[2]);
         if (file === 'js/main.js') assert.ok(used.length > 10, file + ' uses getElementById');
         for (const id of used) {
             if (OPTIONAL_IDS.has(id)) continue;
@@ -632,4 +634,646 @@ test('audio fallback: a failing worklet falls back to ScriptProcessor and still 
     const L = new Float32Array(4096), R = new Float32Array(4096);
     node.onaudioprocess({ outputBuffer: { getChannelData: (c) => (c === 0 ? L : R) } });
     for (const v of L) assert.ok(Number.isFinite(v));
+});
+
+// ---- Comfort features: rewind, bindings, slots, settings, recent ROMs, PWA ------------------
+
+const { Settings, Bindings, SETTINGS_KEY } = await import('../js/settings.js');
+const { Utils } = await import('../js/utils.js');
+const flushTimers = () => new Promise((r) => setTimeout(r, 0));
+// A gamepad whose given standard-mapping buttons are pressed
+const padWith = (...pressed) => ({
+    connected: true, mapping: 'standard', axes: [0, 0],
+    buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: pressed.includes(i) })),
+});
+const clockT = () => gb.cpu.save().clock.t;
+const resetSettings = () => {
+    gb.settings.values = { ...gb.settings.values, volume: 1, muted: false, integerScale: false, smoothing: false, rewind: true };
+    gb.settings.bindings.reset();
+    gb.settings.save();
+    gb.applySettings();
+};
+const closeMenuIfOpen = () => { if (gb.menuOpen) env.el('menu-close').dispatch('click'); };
+
+test('rewind: holding the key steps back through history, release continues forward', async () => {
+    await loadViaInput(makeRom(), 'rewind.gb');
+    env.frames(61);
+    const len0 = gb.rewindBuf.length;
+    assert.ok(len0 >= 13 && len0 <= 16, 'a snapshot every 4 frames: ' + len0);
+    assert.ok(gb.rewindStats.captures >= len0);
+    const t0 = clockT();
+    const gain = () => gb.apu.masterGain.gain.value;
+    assert.equal(gain(), 0.5, 'full volume');
+
+    const down = env.keydown('Backspace');
+    assert.equal(down.defaultPrevented, true);
+    assert.equal(gb.rewinding, true);
+    assert.equal(gain(), 0, 'muted while rewinding');
+    assert.equal(env.el('rewind-indicator').style.display, 'block');
+    assert.match(env.el('rewind-indicator').textContent, /REWIND/);
+    assert.equal(env.el('status-text').textContent, 'Rewinding');
+    env.keydown('Backspace', { repeat: true }); // auto-repeat is ignored
+    env.frames(10);
+    const t1 = clockT();
+    assert.equal(gb.rewindBuf.length, len0 - 5, 'one snapshot per 2 display frames');
+    assert.ok(t1 < t0 - 10 * 70224, `machine went back in time: ${t0} -> ${t1}`);
+    assert.equal(gb.running, true);
+    assert.equal(env.pendingFrames(), 1);
+
+    env.keyup('Backspace');
+    assert.equal(gb.rewinding, false);
+    assert.equal(gain(), 0.5, 'sound is back');
+    assert.equal(env.el('rewind-indicator').style.display, 'none');
+    assert.equal(env.el('status-text').textContent, 'Running: rewind.gb');
+    const lenAfter = gb.rewindBuf.length;
+    env.frames(9);
+    assert.ok(clockT() > t1 + 5 * 70224, 'time moves forward again');
+    assert.ok(gb.rewindBuf.length > lenAfter, 'recording resumed');
+
+    // Rewinding far enough stops at the oldest snapshot instead of failing
+    env.keydown('Backspace');
+    env.frames(80);
+    assert.equal(gb.rewindBuf.length, 1);
+    const floor = clockT();
+    env.frames(6);
+    assert.ok(Math.abs(clockT() - floor) < 3 * 70224, 'stays at the start of the history');
+    assert.match(env.el('rewind-indicator').textContent, /START/);
+    env.keyup('Backspace');
+    env.frames(5);
+    assert.ok(clockT() > floor);
+});
+
+test('rewind restores an earlier state exactly and continues deterministically', async () => {
+    await loadViaInput(makeRom(), 'rewind-det.gb');
+    env.frames(45);
+    const snap = gb.rewindBuf.peek();
+    assert.ok(snap && snap.cpu && snap.mmu && snap.ppu && snap.apu && snap.io);
+    const expected = JSON.parse(JSON.stringify({ cpu: snap.cpu, mmu: snap.mmu, ppu: snap.ppu, io: snap.io }));
+    delete expected.mmu.rtcLast; delete expected.mmu.rtcSub;
+    env.frames(8);
+    assert.notDeepEqual(snapshot().cpu, expected.cpu);
+    gb.restoreState(snap);
+    assert.deepEqual(snapshot(), expected, 'state equals the snapshot');
+    const K = 2 * 70224 + 777;
+    runCycles(K);
+    const ref = snapshot();
+    gb.restoreState(snap);
+    assert.deepEqual(snapshot(), expected);
+    runCycles(K);
+    assert.deepEqual(snapshot(), ref, 'same cycles after the restore give the same machine');
+
+    // Through the key: rewind, release, and two further runs from the same point agree
+    env.keydown('Backspace'); env.frames(4); env.keyup('Backspace');
+    const point = gb.captureState();
+    env.frames(6);
+    const runA = snapshot();
+    gb.restoreState(point);
+    env.frames(6);
+    assert.deepEqual(snapshot(), runA);
+});
+
+test('rewind: bounded history, can be disabled, ignored while paused / without a ROM', async () => {
+    await loadViaInput(makeRom(), 'rewind-cap.gb');
+    gb.rewindBuf.maxSnapshots = 6;
+    env.frames(60);
+    assert.equal(gb.rewindBuf.length, 6, 'ring is bounded by snapshot count');
+    assert.ok(gb.rewindBuf.bytes > 0 && gb.rewindBuf.bytes < 6 * 400 * 1024);
+    // unchanged big memory images are shared between neighbouring snapshots
+    const a = gb.rewindBuf.items.at(-1).snap.mmu, b = gb.rewindBuf.items.at(-2).snap.mmu;
+    assert.equal(a.vram, b.vram);
+    gb.rewindBuf.maxSnapshots = 600;
+
+    // pause: rewind input does nothing
+    env.el('btn-pause').dispatch('click');
+    env.keydown('Backspace');
+    assert.equal(gb.rewinding, false);
+    env.keyup('Backspace');
+    env.el('btn-pause').dispatch('click');
+
+    // setting off: history cleared and not recorded; input ignored
+    env.el('opt-rewind').checked = false;
+    env.el('opt-rewind').dispatch('change');
+    assert.equal(gb.rewindBuf.length, 0);
+    env.frames(30);
+    assert.equal(gb.rewindBuf.length, 0);
+    env.keydown('Backspace');
+    assert.equal(gb.rewinding, false);
+    env.keyup('Backspace');
+    env.el('opt-rewind').checked = true;
+    env.el('opt-rewind').dispatch('change');
+    env.frames(10);
+    assert.ok(gb.rewindBuf.length > 0);
+
+    // loading a state or resetting starts a new timeline
+    assert.equal(await gb.saveState(), true);
+    env.frames(10);
+    assert.ok(gb.rewindBuf.length > 0);
+    assert.equal(await gb.loadState(), true);
+    assert.equal(gb.rewindBuf.length, 0);
+    env.frames(10);
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.rewindBuf.length, 0);
+    resetSettings();
+});
+
+test('rewind: mobile button and gamepad button hold; cartridge RAM follows the rewound state', async () => {
+    await loadViaInput(makeRom({ battery: true }), 'rewind-sram.gb');
+    gb.mmu.writeByte(0x0000, 0x0A);
+    gb.mmu.writeByte(0xA000, 0x42);
+    env.frames(16);
+    gb.mmu.writeByte(0xA000, 0x99);
+    env.frames(8);
+    assert.equal(gb.mmu.readByte(0xA000), 0x99);
+
+    const btn = env.el('btn-rewind-mobile');
+    btn.dispatch('pointerdown');
+    assert.equal(gb.rewinding, true);
+    assert.ok(env.el('screen-wrapper').classList.contains('rewinding'));
+    env.frames(24);
+    btn.dispatch('pointerup');
+    assert.equal(gb.rewinding, false);
+    assert.equal(gb.mmu.readByte(0xA000), 0x42, 'cartridge RAM was rewound too');
+    assert.equal(Utils.base64ToBytes(env.localStorage.getItem('gb_sram_rewind-sram.gb'))[0], 0x42, 'battery save follows');
+
+    // two holders: rewinding lasts until both let go
+    btn.dispatch('pointerdown');
+    env.el('btn-rewind').dispatch('pointerdown');
+    btn.dispatch('pointerup');
+    assert.equal(gb.rewinding, true);
+    env.el('btn-rewind').dispatch('pointerleave');
+    assert.equal(gb.rewinding, false);
+
+    // gamepad (default: button 4 = LB)
+    await loadViaInput(makeRom(), 'rewind-pad.gb');
+    env.frames(20);
+    env.gamepads[0] = padWith(4);
+    env.frames(2);
+    assert.equal(gb.rewinding, true, 'pad button starts rewinding');
+    env.gamepads[0] = null;
+    env.frames(2);
+    assert.equal(gb.rewinding, false);
+    env.frames(2);
+});
+
+test('keys: rebinding changes which key reaches the joypad, persists, and the legend follows', async () => {
+    resetSettings();
+    await loadViaInput(makeRom(), 'bind.gb');
+    env.frames(4);
+    assert.equal(env.el('legend-ba').textContent, 'Z / X');
+    assert.equal(env.el('legend-dpad').textContent, 'ARROWS');
+
+    env.el('btn-settings').dispatch('click');
+    assert.equal(gb.menuOpen, true);
+    assert.equal(env.el('menu-dialog').open, true);
+    assert.equal(gb.running, false, 'the game pauses while the menu is open');
+    assert.equal(gb.io.input.blocked, true);
+    assert.equal(env.el('bind-key-a').textContent, 'X / A');
+
+    // keys do not reach the game while the dialog is open
+    env.keydown('x');
+    assert.equal(gb.io.buttons.a, false);
+    env.keyup('x');
+
+    env.el('bind-key-a').dispatch('click');
+    assert.equal(env.el('bind-key-a').textContent, 'PRESS A KEY...');
+    const ev = env.keydown('k');
+    assert.equal(ev.defaultPrevented, true);
+    assert.deepEqual(gb.settings.bindings.keys.a, ['k']);
+    assert.equal(env.el('bind-key-a').textContent, 'K');
+    assert.equal(env.el('legend-ba').textContent, 'Z / K');
+
+    // Escape cancels a capture and leaves the dialog open
+    env.el('bind-key-b').dispatch('click');
+    const dlg = env.el('menu-dialog');
+    const cancel = dlg.dispatch('cancel');
+    assert.equal(cancel.defaultPrevented, true, 'Escape does not close the dialog while rebinding');
+    env.keydown('Escape');
+    assert.equal(gb.capture, null);
+    assert.deepEqual(gb.settings.bindings.keys.b, ['z', 'y', 's']);
+    assert.equal(dlg.open, true);
+
+    // a key can belong to one action only
+    env.el('bind-key-select').dispatch('click');
+    env.keydown('k');
+    assert.deepEqual(gb.settings.bindings.keys.select, ['k']);
+    assert.deepEqual(gb.settings.bindings.keys.a, [], 'taken away from A');
+    assert.equal(env.el('bind-key-a').textContent, '-');
+    env.el('bind-key-a').dispatch('click');
+    env.keydown('a'); // 'a' was A's old second key: moves back
+    assert.deepEqual(gb.settings.bindings.keys.a, ['a']);
+    env.el('bind-key-turbo').dispatch('click');
+    env.keydown('t');
+    env.el('bind-key-up').dispatch('click');
+    env.keydown('w');
+    assert.equal(env.el('legend-dpad').textContent, 'W LEFT DOWN RIGHT');
+    assert.equal(env.el('legend-turbo').textContent, 'T');
+
+    env.el('menu-close').dispatch('click');
+    assert.equal(gb.menuOpen, false);
+    assert.equal(gb.io.input.blocked, false);
+    assert.equal(gb.running, true, 'the game resumes when the menu closes');
+    assert.equal(env.el('menu-dialog').open, false);
+
+    env.frames(3);
+    assert.equal(env.keydown('x').defaultPrevented, false, 'old key no longer mapped');
+    env.keyup('x');
+    env.keydown('a');
+    env.keydown('w');
+    env.keydown('ArrowUp');
+    env.frames(3);
+    assert.equal(wramByte(0xC002), 0xDF & ~0x01, 'A on the new key');
+    assert.equal(wramByte(0xC000), 0xEF & ~0x04, 'up on W only; ArrowUp does nothing');
+    env.keyup('a'); env.keyup('w'); env.keyup('ArrowUp');
+    env.frames(3);
+    assert.equal(wramByte(0xC000), 0xEF);
+
+    // turbo on the new key (Numpad0 is free now)
+    assert.equal(gb.turboMode, false);
+    env.keydown('t');
+    assert.equal(gb.turboMode, true);
+    env.keyup('t');
+    assert.equal(env.keydown('0', { code: 'Numpad0' }).defaultPrevented, false);
+    assert.equal(gb.turboMode, true);
+    env.keydown('t');
+    assert.equal(gb.turboMode, false);
+
+    // Typing in a text field never reaches the game or the shortcuts
+    const typing = env.keydown('w', { target: { tagName: 'INPUT', type: 'text' } });
+    assert.equal(typing.defaultPrevented, false);
+    assert.equal(gb.io.buttons.up, false);
+    env.keydown('t', { target: { tagName: 'TEXTAREA' } });
+    assert.equal(gb.turboMode, false);
+    // ... while a checkbox / the file input do not count as typing
+    assert.equal(env.keydown('w', { target: { tagName: 'INPUT', type: 'checkbox' } }).defaultPrevented, true);
+    env.keyup('w');
+    // modifier combos (Ctrl+A etc.) belong to the browser
+    assert.equal(env.keydown('a', { ctrlKey: true }).defaultPrevented, false);
+
+    // persisted
+    const saved = JSON.parse(env.localStorage.getItem(SETTINGS_KEY));
+    assert.deepEqual(saved.bindings.keys.a, ['a']);
+    assert.deepEqual(saved.bindings.keys.turbo, ['t']);
+    const fresh = new Settings(env.localStorage);
+    assert.deepEqual(fresh.bindings.toJSON(), gb.settings.bindings.toJSON());
+
+    // reset to defaults
+    env.el('btn-settings').dispatch('click');
+    env.el('btn-bindings-reset').dispatch('click');
+    assert.deepEqual(gb.settings.bindings.keys.a, ['x', 'a']);
+    assert.equal(env.el('legend-ba').textContent, 'Z / X');
+    assert.equal(env.el('legend-dpad').textContent, 'ARROWS');
+    assert.deepEqual(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).bindings.keys.turbo, ['Numpad0']);
+    closeMenuIfOpen();
+    env.frames(2);
+    env.keydown('x');
+    assert.equal(gb.io.buttons.a, true);
+    env.keyup('x');
+});
+
+test('gamepad: buttons can be rebound, including turbo / rewind, and persist', async () => {
+    resetSettings();
+    await loadViaInput(makeRom(), 'padbind.gb');
+    env.frames(4);
+    env.el('btn-menu-mobile').dispatch('click');
+    assert.equal(gb.menuOpen, true);
+    assert.equal(env.el('bind-pad-a').textContent, 'A/CROSS / Y/TRIANGLE');
+    env.gamepads[0] = padWith(7);          // already held when the capture starts: ignored
+    env.el('bind-pad-a').dispatch('click');
+    assert.equal(env.el('bind-pad-a').textContent, 'PRESS A BUTTON...');
+    env.frames(2);
+    assert.ok(gb.capture, 'a held button is not captured');
+    env.gamepads[0] = padWith();
+    env.frames(2);
+    env.gamepads[0] = padWith(6);
+    env.frames(2);
+    assert.equal(gb.capture, null);
+    assert.deepEqual(gb.settings.bindings.pad.a, [6]);
+    assert.equal(env.el('bind-pad-a').textContent, 'LT');
+    // turbo onto pad button 7
+    env.gamepads[0] = padWith();
+    env.el('bind-pad-turbo').dispatch('click');
+    env.gamepads[0] = padWith();
+    env.frames(1);
+    env.gamepads[0] = padWith(7);
+    env.frames(2);
+    assert.deepEqual(gb.settings.bindings.pad.turbo, [7]);
+    env.gamepads[0] = null;
+    assert.deepEqual(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).bindings.pad.a, [6]);
+    closeMenuIfOpen();
+    env.frames(2);
+
+    env.gamepads[0] = padWith(6);
+    env.frames(3);
+    assert.equal(gb.io.buttons.a, true, 'new A button');
+    env.gamepads[0] = padWith(0);
+    env.frames(3);
+    assert.equal(gb.io.buttons.a, false, 'old A button no longer works');
+    env.gamepads[0] = padWith(7);
+    env.frames(3);
+    assert.equal(gb.turboMode, true, 'pad turbo button toggles turbo');
+    env.gamepads[0] = padWith();
+    env.frames(2);
+    env.gamepads[0] = padWith(7);
+    env.frames(3);
+    assert.equal(gb.turboMode, false);
+    env.gamepads[0] = null;
+    env.frames(2);
+    resetSettings();
+});
+
+test('save slots: independent, with preview and time; slot 1 is the legacy slot; shortcuts', async () => {
+    resetSettings();
+    await loadViaInput(makeRom(), 'slots.gb');
+    env.frames(6);
+    assert.equal(gb.slot, 1);
+    const s1 = snapshot();
+    assert.equal(await gb.saveState(1), true);
+    env.frames(9);
+    const s2 = snapshot();
+    assert.equal(await gb.saveState(2), true);
+    env.frames(7);
+    assert.equal(await gb.saveState(3), true);
+
+    // the old key is slot 1; the others have their own keys
+    const rec1 = await gb.stateStore.get('state:slots.gb');
+    assert.ok(rec1 && rec1.cpu && rec1.savedAt > 0);
+    assert.equal(typeof rec1.thumb, 'string');
+    assert.equal(Utils.base64ToBytes(rec1.thumb).length, 80 * 72 * 3);
+    assert.ok(await gb.stateStore.get('state:slots.gb#slot2'));
+    assert.equal(await gb.stateStore.get('state:slots.gb#slot4'), null);
+
+    assert.equal(await gb.loadState(1), true);
+    assert.deepEqual(snapshot(), s1);
+    assert.equal(await gb.loadState(2), true);
+    assert.deepEqual(snapshot(), s2);
+    assert.equal(await gb.loadState(1), true);
+    assert.deepEqual(snapshot(), s1, 'slots do not overwrite each other');
+    assert.equal(await gb.loadState(4), false, 'empty slot');
+
+    // overwriting one slot leaves the others alone
+    env.frames(3);
+    assert.equal(await gb.saveState(2), true);
+    assert.equal(await gb.loadState(1), true);
+    assert.deepEqual(snapshot(), s1);
+
+    // a state written by the single-slot version (no thumbnail) loads as slot 1
+    await loadViaInput(makeRom(), 'legacy-slot.gb');
+    env.frames(5);
+    const before = snapshot();
+    const old = { cpu: gb.cpu.save(), mmu: gb.mmu.save(), ppu: gb.ppu.save(), apu: gb.apu.save(), io: gb.io.save(), savedAt: 1700000000000 };
+    await gb.stateStore.set('state:legacy-slot.gb', old);
+    env.frames(5);
+    assert.equal(await gb.loadState(), true);
+    assert.deepEqual(snapshot(), before);
+
+    // the dialog lists the slots with thumbnail and time
+    await loadViaInput(makeRom(), 'slots.gb');
+    env.frames(2);
+    env.el('btn-states').dispatch('click');
+    await env.settle();
+    assert.equal(env.el('sec-states').scrolledTo !== undefined, true);
+    assert.notEqual(env.el('slot-1-time').textContent, 'EMPTY');
+    assert.equal(env.el('slot-4-time').textContent, 'EMPTY');
+    assert.equal(env.el('slot-1-load').disabled, false);
+    assert.equal(env.el('slot-4-load').disabled, true);
+    assert.ok(env.el('slot-1-thumb').getContext('2d').putImageDataCalls >= 1, 'preview drawn');
+    assert.equal(env.el('slot-1-thumb').getContext('2d').lastImage.data[3], 255);
+    env.el('slot-3-save').dispatch('click');
+    await env.settle();
+    assert.equal(env.el('slot-3-save').textContent, 'SAVED!');
+    assert.equal(gb.slot, 3);
+    assert.ok(env.el('slot-3-row').classList.contains('current'));
+    env.el('slot-4-load').dispatch('click');
+    await env.settle();
+    env.el('slot-2-load').dispatch('click');
+    await env.settle();
+    assert.equal(env.el('slot-2-load').textContent, 'LOADED!');
+    assert.equal(gb.slot, 2);
+    closeMenuIfOpen();
+    env.frames(2);
+
+    // keyboard shortcuts: F8 next slot, F5 quick save, F7 quick load
+    gb.setSlot(1);
+    env.keydown('F8');
+    assert.equal(gb.slot, 2);
+    assert.equal(env.el('btn-slot').textContent, 'SLOT 2');
+    env.keydown('F8'); env.keydown('F8'); env.keydown('F8');
+    assert.equal(gb.slot, 1, 'wraps around');
+    env.el('btn-slot').dispatch('click');
+    assert.equal(gb.slot, 2);
+    gb.setSlot(4);
+    env.frames(4);
+    const q = snapshot();
+    assert.equal(env.keydown('F5').defaultPrevented, true, 'F5 does not reload the page');
+    await env.settle();
+    assert.equal(env.el('status-text').textContent, 'Saved to slot 4');
+    env.frames(6);
+    env.keydown('F7');
+    await env.settle();
+    assert.equal(env.el('status-text').textContent, 'Loaded slot 4');
+    assert.deepEqual(snapshot(), q);
+    gb.setSlot(1);
+});
+
+test('settings: volume, mute, integer scaling, smoothing and fullscreen persist', async () => {
+    resetSettings();
+    await loadViaInput(makeRom(), 'settings.gb');
+    env.frames(2);
+    const gain = () => gb.apu.masterGain.gain.value;
+    assert.equal(gain(), 0.5);
+    env.el('btn-settings').dispatch('click');
+    env.el('volume-slider').value = '40';
+    env.el('volume-slider').dispatch('input');
+    assert.ok(Math.abs(gain() - 0.2) < 1e-9);
+    assert.equal(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).volume, 0.4);
+    env.el('btn-mute').dispatch('click');
+    assert.equal(gain(), 0);
+    assert.equal(env.el('btn-mute').textContent, 'UNMUTE');
+    assert.equal(env.el('btn-mute').getAttribute('aria-pressed'), 'true');
+    env.el('btn-mute').dispatch('click');
+    assert.ok(Math.abs(gain() - 0.2) < 1e-9);
+    // dragging the slider while muted unmutes
+    env.el('btn-mute').dispatch('click');
+    env.el('volume-slider').value = '70';
+    env.el('volume-slider').dispatch('input');
+    assert.equal(gb.settings.get('muted'), false);
+    closeMenuIfOpen();
+    // the mute shortcut
+    env.keydown('m');
+    assert.equal(gain(), 0);
+    env.keydown('m');
+    assert.ok(Math.abs(gain() - 0.35) < 1e-9);
+    // a new ROM keeps the volume (init creates no new context, but the setting is re-applied)
+    await loadViaInput(makeRom(), 'settings2.gb');
+    assert.ok(Math.abs(gain() - 0.35) < 1e-9);
+
+    // integer scaling: whole multiples of 160x144 that fit the column
+    const col = env.el('screen-column'), wrap = env.el('screen-wrapper'), canvas = env.el('screen');
+    col.clientWidth = 900; col.clientHeight = 650;
+    assert.equal(canvas.style.imageRendering, 'pixelated');
+    env.el('btn-settings').dispatch('click');
+    env.el('opt-integer').checked = true;
+    env.el('opt-integer').dispatch('change');
+    assert.equal(wrap.style.width, '640px');   // min(900/160, 650/144) = 4.5 -> 4
+    assert.equal(wrap.style.height, '576px');
+    col.clientWidth = 1600; col.clientHeight = 900;
+    env.winEvent('resize');
+    assert.equal(wrap.style.width, '960px');   // 6x (min(10, 6.25))
+    env.el('opt-smooth').checked = true;
+    env.el('opt-smooth').dispatch('change');
+    assert.equal(canvas.style.imageRendering, 'auto');
+    let saved = JSON.parse(env.localStorage.getItem(SETTINGS_KEY));
+    assert.equal(saved.integerScale, true);
+    assert.equal(saved.smoothing, true);
+    // settings survive a "reload": a fresh Settings object reads them back
+    const fresh = new Settings(env.localStorage);
+    assert.equal(fresh.get('integerScale'), true);
+    assert.equal(fresh.get('smoothing'), true);
+    assert.equal(fresh.get('volume'), 0.7);
+    assert.equal(fresh.get('muted'), false);
+    env.el('opt-integer').checked = false;
+    env.el('opt-integer').dispatch('change');
+    assert.equal(wrap.style.width, '');
+    closeMenuIfOpen();
+
+    // fullscreen toggles on the screen column; unsupported browsers get a message
+    let requested = 0, exited = 0;
+    col.requestFullscreen = () => { requested++; return Promise.resolve(); };
+    env.document.exitFullscreen = () => { exited++; };
+    env.el('btn-fullscreen').dispatch('click');
+    assert.equal(requested, 1);
+    env.document.fullscreenElement = col;
+    env.keydown('f');
+    assert.equal(exited, 1);
+    delete env.document.fullscreenElement;
+    delete env.document.exitFullscreen;
+    delete col.requestFullscreen;
+    env.keydown('f');
+    assert.match(env.el('status-text').textContent, /not supported/);
+    delete col.clientWidth; delete col.clientHeight;
+    resetSettings();
+});
+
+test('settings: damaged or hostile stored values fall back to the defaults', () => {
+    const mk = (raw) => new Settings({ getItem: () => raw, setItem() {} });
+    for (const raw of [null, '', '{not json', '[]', '"x"', '{"volume":7,"muted":"yes","bindings":{"keys":{"a":"x","b":[1,2],"up":["", "q", "q"]},"pad":{"a":[-1,"3",2.5,5]}}}']) {
+        const s = mk(raw);
+        assert.ok(s.get('volume') >= 0 && s.get('volume') <= 1);
+        assert.equal(typeof s.get('muted'), 'boolean');
+        for (const a of ['up', 'down', 'left', 'right', 'a', 'b', 'start', 'select']) assert.ok(Array.isArray(s.bindings.keys[a]));
+    }
+    const s = mk('{"volume":7,"bindings":{"keys":{"a":"x","b":[1,2],"up":["", "q", "q"]},"pad":{"a":[-1,"3",2.5,5]}}}');
+    assert.equal(s.get('volume'), 1);
+    assert.deepEqual(s.bindings.keys.a, ['x', 'a'], 'malformed list -> default');
+    assert.deepEqual(s.bindings.keys.b, [], 'non-string entries dropped');
+    assert.deepEqual(s.bindings.keys.up, ['q']);
+    assert.deepEqual(s.bindings.pad.a, [5]);
+    // duplicates across actions: the first action keeps the key
+    const b = new Bindings({ keys: { a: ['k'], b: ['k', 'j'] } });
+    assert.deepEqual(b.keys.a, ['k']);
+    assert.deepEqual(b.keys.b, ['j']);
+});
+
+test('recent ROMs: only user-loaded files are kept; reopen without the file picker; delete', async () => {
+    resetSettings();
+    for (const e of await gb.recents.list()) await gb.recents.remove(e.name); // earlier tests loaded files too
+    // a ROM fetched from the game list is not stored
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => makeRom().buffer.slice(0) });
+    try {
+        env.el('game-selector').value = 'roms/listed.gb';
+        env.el('game-selector').dispatch('change');
+        await env.settle();
+    } finally {
+        if (realFetch) globalThis.fetch = realFetch; else delete globalThis.fetch;
+    }
+    assert.equal(gb.romName, 'listed.gb');
+    assert.ok(!(await gb.recents.list()).some((e) => e.name === 'listed.gb'));
+
+    const rom = makeRom({ battery: true });
+    await loadViaInput(rom, 'mine.gb');
+    await loadViaInput(makeRom({ cgb: true }), 'second.gbc');
+    await loadViaInput(makeRom(), 'broken-size.gb'); // fine; just a third entry
+    const list = await gb.recents.list();
+    assert.deepEqual(list.map((e) => e.name).slice(0, 3), ['broken-size.gb', 'second.gbc', 'mine.gb']);
+    assert.equal(list.find((e) => e.name === 'mine.gb').size, 0x8000);
+
+    env.el('btn-recent').dispatch('click');
+    await env.settle();
+    assert.equal(env.el('recent-1-row').style.display, 'flex');
+    assert.match(env.el('recent-3-open').textContent, /^mine\.gb \(32 KB\)$/);
+    assert.equal(env.el('recent-4-row').style.display, 'none');
+    assert.equal(env.el('recent-empty').style.display, 'none');
+
+    env.el('recent-3-open').dispatch('click');
+    await env.settle();
+    assert.equal(gb.romName, 'mine.gb');
+    assert.equal(gb.mmu.hasBattery, true, 'the stored bytes are the ROM');
+    assert.equal(gb.menuOpen, false, 'the menu closes');
+    assert.equal(gb.running, true);
+    assert.equal((await gb.recents.list())[0].name, 'mine.gb', 'moved to the front');
+
+    env.el('btn-recent').dispatch('click');
+    await env.settle();
+    env.el('recent-3-del').dispatch('click'); // order is now: mine, broken-size, second
+    await env.settle();
+    const after = (await gb.recents.list()).map((e) => e.name);
+    assert.equal(after.length, 2);
+    assert.ok(!after.includes('second.gbc'), 'the deleted entry is gone');
+    assert.equal(await gb.stateStore.get('rom:second.gbc'), null, 'the ROM bytes are deleted too');
+    for (const name of [...after]) await gb.recents.remove(name);
+    await gb.renderRecents();
+    assert.equal(env.el('recent-empty').style.display, 'block');
+    assert.equal(env.el('recent-1-row').style.display, 'none');
+    closeMenuIfOpen();
+    await loadViaInput(makeRom(), 'after-recent.gb');
+});
+
+test('service worker is registered over http(s) only', () => {
+    const calls = [];
+    const nav = globalThis.navigator;
+    nav.serviceWorker = { register: (url) => { calls.push(url); return Promise.resolve({}); } };
+    try {
+        env.location.protocol = 'file:';
+        assert.equal(gb.registerServiceWorker(), null);
+        assert.equal(calls.length, 0);
+        env.location.protocol = 'http:';
+        assert.ok(gb.registerServiceWorker());
+        assert.deepEqual(calls, ['sw.js']);
+        // a failing registration is swallowed
+        nav.serviceWorker = { register: () => Promise.reject(new Error('nope')) };
+        return gb.registerServiceWorker();
+    } finally {
+        delete nav.serviceWorker;
+        env.location.protocol = 'http:';
+    }
+});
+test('MBC7 cart: tilt keys and device orientation reach mmu.setTilt; other carts ignore them', async () => {
+    const rom = makeRom();
+    rom[0x147] = 0x22; // MBC7+SENSOR+RUMBLE+RAM+BATTERY
+    await loadViaInput(rom, 'tilt.gb');
+    const calls = [];
+    const real = gb.mmu.setTilt;
+    gb.mmu.setTilt = (x, y) => { calls.push([x, y]); };
+    try {
+        env.keydown('l', { code: 'KeyL' });
+        assert.deepEqual(calls.pop(), [0.6, 0]);
+        env.keydown('i', { code: 'KeyI' });
+        assert.deepEqual(calls.pop(), [0.6, -0.6]);
+        env.keyup('l', { code: 'KeyL' });
+        env.keyup('i', { code: 'KeyI' });
+        assert.deepEqual(calls.pop(), [0, 0]);
+        env.winEvent('deviceorientation', { gamma: 45, beta: 30 });
+        assert.deepEqual(calls.pop(), [1, 0]);
+
+        calls.length = 0;
+        await loadViaInput(makeRom(), 'plain.gb');
+        gb.mmu.setTilt = (x, y) => { calls.push([x, y]); };
+        env.keydown('l', { code: 'KeyL' });
+        env.winEvent('deviceorientation', { gamma: 45, beta: 30 });
+        assert.equal(calls.length, 0);
+        assert.equal(gb.mmu.cameraSource, null);
+    } finally {
+        gb.mmu.setTilt = real;
+    }
 });

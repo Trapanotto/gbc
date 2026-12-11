@@ -37,6 +37,7 @@ class FakeElement {
         this.textContent = '';
         this.value = '';
         this.files = [];
+        if (tag.toLowerCase() === 'dialog') this.open = false;
         this._classes = new Set();
         this._listeners = new Listeners();
         const classes = this._classes;
@@ -52,6 +53,14 @@ class FakeElement {
     listenerCount(type) { return this._listeners.count(type); }
     getBoundingClientRect() { return { left: 0, top: 0, right: 10, bottom: 10, width: 10, height: 10 }; }
     select() {}
+    // attributes, <dialog>, canvas thumbnails (used by the menu dialog)
+    setAttribute(name, value) { (this._attrs ||= new Map()).set(name, String(value)); }
+    getAttribute(name) { return this._attrs && this._attrs.has(name) ? this._attrs.get(name) : null; }
+    removeAttribute(name) { if (this._attrs) this._attrs.delete(name); }
+    showModal() { this.open = true; }
+    close() { if (this.open) { this.open = false; this.dispatch('close'); } }
+    scrollIntoView(opts) { this.scrolledTo = opts || true; }
+    getContext(kind) { return kind === '2d' ? (this._ctx ||= new FakeCanvasContext()) : null; }
 }
 
 export function parseIndexIds(htmlPath) {

@@ -50,6 +50,290 @@ class Utils {
 return { Utils };
 })();
 
+// ---- js/settings.js ----
+__modules["settings"] = (function () {
+// Persisted user settings and input bindings. No DOM access (only localStorage, guarded),
+// so it can be imported by io.js (key/gamepad mapping) and main.js (everything else).
+
+// Joypad buttons (handled by IO.setButton) and extra emulator actions (handled by main.js).
+const BUTTON_ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start', 'select'];
+const EXTRA_ACTIONS = ['turbo', 'rewind', 'pause', 'quicksave', 'quickload', 'nextslot', 'fullscreen', 'mute'];
+const ACTIONS = [...BUTTON_ACTIONS, ...EXTRA_ACTIONS];
+// Actions that can also be bound to a gamepad button.
+const PAD_ACTIONS = [...BUTTON_ACTIONS, 'turbo', 'rewind', 'pause'];
+
+const DEFAULT_KEYS = {
+    up: ['ArrowUp'], down: ['ArrowDown'], left: ['ArrowLeft'], right: ['ArrowRight'],
+    a: ['x', 'a'], b: ['z', 'y', 's'], start: ['Enter'], select: ['Shift'],
+    turbo: ['Numpad0'], rewind: ['Backspace'], pause: ['p'],
+    quicksave: ['F5'], quickload: ['F7'], nextslot: ['F8'], fullscreen: ['f'], mute: ['m'],
+};
+
+// Standard-mapping gamepad button indices.
+const DEFAULT_PAD = {
+    up: [12], down: [13], left: [14], right: [15],
+    a: [0, 3], b: [1, 2], start: [9], select: [8],
+    turbo: [5], rewind: [4], pause: [],
+};
+
+const ACTION_LABELS = {
+    up: 'D-PAD UP', down: 'D-PAD DOWN', left: 'D-PAD LEFT', right: 'D-PAD RIGHT',
+    a: 'A', b: 'B', start: 'START', select: 'SELECT',
+    turbo: 'TURBO', rewind: 'REWIND (HOLD)', pause: 'PAUSE', quicksave: 'QUICK SAVE',
+    quickload: 'QUICK LOAD', nextslot: 'NEXT SLOT', fullscreen: 'FULLSCREEN', mute: 'MUTE',
+};
+
+// Identifies a physical key press by a short string: keypad keys by e.code ("Numpad0"),
+// single characters by their lower-case character, everything else by e.key ("ArrowUp").
+function keyToken(e) {
+    if (!e) return '';
+    if (typeof e.code === 'string' && e.code.startsWith('Numpad')) return e.code;
+    const k = e.key;
+    if (typeof k !== 'string' || k === '' || k === 'Dead' || k === 'Unidentified') return '';
+    if (k === ' ') return 'Space';
+    return k.length === 1 ? k.toLowerCase() : k;
+}
+
+function keyLabel(token) {
+    if (!token) return '-';
+    if (token.startsWith('Arrow')) return token.slice(5).toUpperCase();
+    if (/^Numpad\d$/.test(token)) return 'NUM ' + token.slice(6);
+    if (token.startsWith('Numpad')) return 'NUM ' + token.slice(6).toUpperCase();
+    if (token === 'Backspace') return 'BKSP';
+    if (token === 'Escape') return 'ESC';
+    return token.toUpperCase();
+}
+
+const PAD_NAMES = { 0: 'A/CROSS', 1: 'B/CIRCLE', 2: 'X/SQUARE', 3: 'Y/TRIANGLE', 4: 'LB', 5: 'RB', 6: 'LT', 7: 'RT',
+    8: 'SELECT', 9: 'START', 10: 'L3', 11: 'R3', 12: 'PAD UP', 13: 'PAD DOWN', 14: 'PAD LEFT', 15: 'PAD RIGHT', 16: 'HOME' };
+function padLabel(idx) {
+    return PAD_NAMES[idx] || 'BTN ' + idx;
+}
+
+function cleanList(list, valid) {
+    const out = [];
+    if (Array.isArray(list)) {
+        for (const v of list) if (valid(v) && !out.includes(v)) out.push(v);
+    }
+    return out.slice(0, 4);
+}
+
+class Bindings {
+    constructor(data) {
+        this.keys = {};
+        this.pad = {};
+        this._keyMap = new Map();
+        this.set(data);
+    }
+
+    // Replaces all bindings with `data` ({keys, pad}); missing or malformed actions get their defaults.
+    // A key / pad button can only belong to one action (the first one in ACTIONS order wins).
+    set(data) {
+        const k = data && typeof data.keys === 'object' && data.keys ? data.keys : {};
+        const p = data && typeof data.pad === 'object' && data.pad ? data.pad : {};
+        const usedKeys = new Set();
+        const usedPad = new Set();
+        this.keys = {};
+        this.pad = {};
+        for (const a of ACTIONS) {
+            const src = Array.isArray(k[a]) ? k[a] : DEFAULT_KEYS[a];
+            this.keys[a] = cleanList(src, (v) => typeof v === 'string' && v.length > 0 && v.length < 24 && !usedKeys.has(v));
+            this.keys[a].forEach((v) => usedKeys.add(v));
+        }
+        for (const a of PAD_ACTIONS) {
+            const src = Array.isArray(p[a]) ? p[a] : DEFAULT_PAD[a];
+            this.pad[a] = cleanList(src, (v) => Number.isInteger(v) && v >= 0 && v < 64 && !usedPad.has(v));
+            this.pad[a].forEach((v) => usedPad.add(v));
+        }
+        this._rebuild();
+    }
+
+    reset() { this.set(null); }
+
+    _rebuild() {
+        this._keyMap = new Map();
+        for (const a of ACTIONS) for (const t of this.keys[a]) this._keyMap.set(t, a);
+    }
+
+    actionForKey(token) { return this._keyMap.get(token); }
+
+    // The key becomes the only key of `action` and is taken away from any other action.
+    bindKey(action, token) {
+        if (!ACTIONS.includes(action) || !token) return false;
+        for (const a of ACTIONS) this.keys[a] = this.keys[a].filter((t) => t !== token);
+        this.keys[action] = [token];
+        this._rebuild();
+        return true;
+    }
+
+    bindPad(action, index) {
+        if (!PAD_ACTIONS.includes(action) || !Number.isInteger(index) || index < 0) return false;
+        for (const a of PAD_ACTIONS) this.pad[a] = this.pad[a].filter((i) => i !== index);
+        this.pad[action] = [index];
+        return true;
+    }
+
+    clearKey(action) { if (this.keys[action]) { this.keys[action] = []; this._rebuild(); } }
+    clearPad(action) { if (this.pad[action]) this.pad[action] = []; }
+
+    padPressed(action, buttons) {
+        const list = this.pad[action];
+        if (!list || !buttons) return false;
+        for (const i of list) {
+            const b = buttons[i];
+            if (b !== undefined && b !== null && (b.pressed === true || b === true)) return true;
+        }
+        return false;
+    }
+
+    // Short caption for the on-page legend, e.g. "X" or "Z / Y".
+    keysText(action) {
+        const l = this.keys[action];
+        return l && l.length ? l.map(keyLabel).join(' / ') : '-';
+    }
+
+    toJSON() { return { keys: this.keys, pad: this.pad }; }
+}
+
+const SETTINGS_KEY = 'gbc_settings_v1';
+
+const DEFAULT_SETTINGS = {
+    volume: 1,          // 0..1
+    muted: false,
+    integerScale: false,
+    smoothing: false,
+    rewind: true,
+    bindings: null,
+};
+
+// Small persisted settings object. `values` holds the plain settings, `bindings` the input map.
+class Settings {
+    constructor(storage = (typeof localStorage !== 'undefined' ? localStorage : null)) {
+        this.storage = storage;
+        this.values = { ...DEFAULT_SETTINGS };
+        this.bindings = new Bindings();
+        this.onChange = null;
+        this.load();
+    }
+
+    load() {
+        let data = null;
+        try {
+            const raw = this.storage && this.storage.getItem(SETTINGS_KEY);
+            if (raw) data = JSON.parse(raw);
+        } catch (e) {
+            data = null;
+        }
+        const v = { ...DEFAULT_SETTINGS };
+        if (data && typeof data === 'object') {
+            if (typeof data.volume === 'number' && data.volume >= 0 && data.volume <= 1) v.volume = data.volume;
+            for (const k of ['muted', 'integerScale', 'smoothing', 'rewind']) if (typeof data[k] === 'boolean') v[k] = data[k];
+        }
+        this.values = v;
+        this.bindings.set(data && data.bindings);
+    }
+
+    get(name) { return this.values[name]; }
+
+    set(name, value) {
+        if (!(name in DEFAULT_SETTINGS) || name === 'bindings') return;
+        this.values[name] = value;
+        this.save();
+    }
+
+    save() {
+        try {
+            if (this.storage) {
+                this.storage.setItem(SETTINGS_KEY, JSON.stringify({ ...this.values, bindings: this.bindings.toJSON() }));
+            }
+        } catch (e) {
+            // private mode / quota: settings just won't persist
+        }
+        if (this.onChange) this.onChange();
+    }
+
+    resetBindings() {
+        this.bindings.reset();
+        this.save();
+    }
+}
+
+return { BUTTON_ACTIONS, EXTRA_ACTIONS, ACTIONS, PAD_ACTIONS, DEFAULT_KEYS, DEFAULT_PAD, ACTION_LABELS, keyToken, keyLabel, padLabel, Bindings, SETTINGS_KEY, DEFAULT_SETTINGS, Settings };
+})();
+
+// ---- js/rewind.js ----
+__modules["rewind"] = (function () {
+// In-memory ring buffer of emulator snapshots for the rewind feature.
+//
+// A snapshot is whatever the per-component save() functions return, e.g.
+// { cpu, mmu, ppu, apu, io }. Nothing is JSON-stringified: the objects are kept as they
+// are. Big string fields (the base64 RAM images in the MMU state) that are identical to
+// the same field of the previous snapshot are replaced by a reference to that string, so
+// unchanged VRAM / cartridge RAM / OAM are stored once.
+//
+// The buffer is bounded by a snapshot count and by an estimated byte budget; the oldest
+// snapshots are dropped first.
+
+const SHARE_MIN_LENGTH = 256;   // only strings at least this long are worth deduplicating
+const OVERHEAD_BYTES = 4096;    // rough cost of the small numeric fields of one snapshot
+
+class RewindBuffer {
+    constructor({ maxSnapshots = 600, maxBytes = 64 * 1024 * 1024 } = {}) {
+        this.maxSnapshots = maxSnapshots;
+        this.maxBytes = maxBytes;
+        this.items = [];   // { snap, bytes }
+        this.bytes = 0;
+    }
+
+    get length() { return this.items.length; }
+
+    clear() {
+        this.items = [];
+        this.bytes = 0;
+    }
+
+    push(snap) {
+        const prev = this.items.length ? this.items[this.items.length - 1].snap : null;
+        let bytes = OVERHEAD_BYTES;
+        for (const part of Object.keys(snap)) {
+            const obj = snap[part];
+            if (!obj || typeof obj !== 'object') continue;
+            const before = prev && prev[part];
+            for (const key of Object.keys(obj)) {
+                const v = obj[key];
+                if (typeof v === 'string') {
+                    if (v.length < SHARE_MIN_LENGTH) continue;
+                    if (before && before[key] === v) obj[key] = before[key]; // share the old string
+                    else bytes += v.length;
+                } else if (ArrayBuffer.isView(v)) {
+                    bytes += v.byteLength;
+                }
+            }
+        }
+        this.items.push({ snap, bytes });
+        this.bytes += bytes;
+        while (this.items.length > 1 && (this.items.length > this.maxSnapshots || this.bytes > this.maxBytes)) {
+            this.bytes -= this.items.shift().bytes;
+        }
+    }
+
+    // The newest snapshot without removing it (null when empty).
+    peek() {
+        return this.items.length ? this.items[this.items.length - 1].snap : null;
+    }
+
+    // Removes and returns the newest snapshot (null when empty).
+    pop() {
+        const it = this.items.pop();
+        if (!it) return null;
+        this.bytes -= it.bytes;
+        return it.snap;
+    }
+}
+
+return { RewindBuffer };
+})();
+
 // ---- js/storage.js ----
 __modules["storage"] = (function () {
 // Promise-based key/value store for savestates, backed by IndexedDB.
@@ -126,6 +410,98 @@ class StateStore {
 }
 
 return { StateStore };
+})();
+
+// ---- js/recent.js ----
+__modules["recent"] = (function () {
+// "Recent ROMs": ROM files the user picked or dropped, kept in IndexedDB (through a
+// StateStore) so they can be reopened without the file picker. ROMs fetched from the
+// game list are never stored. Bounded by entry count, size per ROM and total size.
+
+const RECENT_LIMITS = {
+    maxEntries: 6,
+    maxRomBytes: 8 * 1024 * 1024,     // the largest Game Boy cartridges are 8 MiB
+    maxTotalBytes: 24 * 1024 * 1024,
+};
+
+const INDEX_KEY = 'recent:index';
+const romKey = (name) => 'rom:' + name;
+
+class RecentRoms {
+    constructor(store, limits = {}) {
+        this.store = store;
+        this.limits = { ...RECENT_LIMITS, ...limits };
+        this._chain = Promise.resolve();
+    }
+
+    // Operations are queued so concurrent add / remove calls cannot corrupt the index.
+    _run(fn) {
+        const p = this._chain.then(fn);
+        this._chain = p.catch(() => {});
+        return p;
+    }
+
+    async _index() {
+        const v = await this.store.get(INDEX_KEY);
+        return Array.isArray(v) ? v.filter((e) => e && typeof e.name === 'string') : [];
+    }
+
+    // [{ name, size, time }], most recently used first.
+    list() {
+        return this._run(() => this._index());
+    }
+
+    // Stores `bytes` under `name`. Resolves false (and stores nothing) if the ROM is too big.
+    add(name, bytes) {
+        return this._run(async () => {
+            if (!name || !bytes || bytes.length === 0 || bytes.length > this.limits.maxRomBytes) return false;
+            let entries = (await this._index()).filter((e) => e.name !== name);
+            entries.unshift({ name, size: bytes.length, time: Date.now() });
+            const dropped = [];
+            let total = entries.reduce((s, e) => s + e.size, 0);
+            while (entries.length > 1 && (entries.length > this.limits.maxEntries || total > this.limits.maxTotalBytes)) {
+                const old = entries.pop();
+                total -= old.size;
+                dropped.push(old);
+            }
+            await this.store.set(romKey(name), new Uint8Array(bytes));
+            await this.store.set(INDEX_KEY, entries);
+            for (const e of dropped) await this.store.delete(romKey(e.name));
+            return true;
+        });
+    }
+
+    // The stored bytes, or null.
+    get(name) {
+        return this._run(async () => {
+            const v = await this.store.get(romKey(name));
+            return v instanceof Uint8Array ? v : (v ? new Uint8Array(v) : null);
+        });
+    }
+
+    // Moves an entry to the front of the list.
+    touch(name) {
+        return this._run(async () => {
+            const entries = await this._index();
+            const i = entries.findIndex((e) => e.name === name);
+            if (i <= 0) return;
+            const [e] = entries.splice(i, 1);
+            e.time = Date.now();
+            entries.unshift(e);
+            await this.store.set(INDEX_KEY, entries);
+        });
+    }
+
+    remove(name) {
+        return this._run(async () => {
+            const entries = (await this._index()).filter((e) => e.name !== name);
+            await this.store.set(INDEX_KEY, entries);
+            await this.store.delete(romKey(name));
+        });
+    }
+}
+
+return { RECENT_LIMITS, RecentRoms };
 })();
 
 // ---- js/cpu.js ----
@@ -346,7 +722,7 @@ class CPU {
         this.pend += 4;
         if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
             this.sync();
-            if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+            if ((addr >= 0xFF10 && addr < 0xFF40) || addr === 0xFF76 || addr === 0xFF77) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
         }
         return this.mmu.readByte(addr);
@@ -429,15 +805,20 @@ class CPU {
         }
 
         if (this.ime && pending !== 0) {
+            // EI; HALT with an interrupt pending: the HALT bug meets the dispatch, which
+            // pushes the address of the HALT itself (it runs again after RETI).
+            if (this.special & S_HALT_BUG) {
+                this.special &= ~S_HALT_BUG;
+                this.pc = (this.pc - 1) & 0xFFFF;
+            }
             this.dispatch();
             return this.endStep();
         }
 
-        // EI enables interrupts only after the instruction following it.
-        if (this.special & S_EI) {
-            this.special &= ~S_EI;
-            this.ime = true;
-        }
+        // EI enables interrupts only after the instruction following it (that
+        // instruction still runs with IME=0, which matters for HALT; a DI wins).
+        const ei = (this.special & S_EI) !== 0;
+        if (ei) this.special &= ~S_EI;
 
         const pc = this.pc;
         const opcode = this.rd(pc);
@@ -447,6 +828,7 @@ class CPU {
             this.pc = (pc + 1) & 0xFFFF;
         }
         this.execute(opcode);
+        if (ei && opcode !== 0xF3) this.ime = true;
         return this.endStep();
     }
 
@@ -1150,8 +1532,9 @@ return { CPU };
 
 // ---- js/mmu.js ----
 __modules["mmu"] = (function () {
-// Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3/MBC5),
-// VRAM/WRAM banking, IO dispatch, OAM DMA, CGB HDMA, battery saves, savestates.
+// Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3/MBC5 in the MMU; MBC7, HuC1,
+// HuC-3, Pocket Camera and MMM01 as mapper objects at the end of this file), VRAM/WRAM
+// banking, IO dispatch, OAM DMA, CGB HDMA, battery saves, savestates.
 
 // ---- base64 helpers (work in browsers and Node, no Buffer) ----
 function u8ToB64(u8) {
@@ -1182,7 +1565,7 @@ function copyInto(dst, src) {
     dst.set(src.length > dst.length ? src.subarray(0, dst.length) : src);
 }
 
-const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0x1E, 0xFF]);
+const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0x1E, 0x22, 0xFC, 0xFE, 0xFF]);
 const RAM_SIZES = [0, 2048, 8192, 32768, 131072, 65536];
 const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp
 
@@ -1207,7 +1590,11 @@ class MMU {
         this.romBankOffset = -0x4000; // byte offset for 0x4000-0x7FFF, minus 0x4000
 
         // MBC state
-        this.mbcType = 0; // 0=None, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5
+        this.mbcType = 0; // 0=None, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5, others: see MAPPER_MBC_TYPE
+        this.mapper = null; // mapper object for MBC7 / HuC1 / HuC-3 / Pocket Camera / MMM01 (below)
+        // Host input for the Pocket Camera: a function returning a 128x112 greyscale
+        // Uint8Array (0 = black .. 255 = white, row-major), or such an array; null = test pattern.
+        this.cameraSource = null;
         this.mbc1Shift = 5; // 4 on MBC1M multicart boards
         this.hasBattery = false;
         this.hasRtc = false;
@@ -1231,7 +1618,8 @@ class MMU {
         this.rtcLatched = new Uint8Array(5);
         this.rtcLatchState = 0xFF;
         this.rtcLast = 0;                    // ms timestamp the live registers correspond to
-        this.now = () => Date.now();         // injectable clock
+        this.rtcSub = 0;                     // ms elapsed in the current RTC second (prescaler)
+        this.now = () => Date.now();         // injectable clock (ms; fractions are honoured)
 
         // VRAM / WRAM
         this.vram = new Uint8Array(16384);
@@ -1262,6 +1650,7 @@ class MMU {
         this.hdma3 = 0; this.hdma4 = 0;
         this.hdma5 = 0xFF;
         this.hdmaActive = false;
+        this.hdmaRun = false;   // a VRAM DMA transfer is due at the end of the current instruction
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
@@ -1288,14 +1677,18 @@ class MMU {
     // ------------------------------------------------------------------
     loadRom(romData) {
         this.rom = romData;
-        this.cgbMode = this.rom[0x143] === 0x80 || this.rom[0x143] === 0xC0;
+        // MMM01 multicarts boot the menu in the last 32 KiB, which carries the real header
+        const hdr = mmm01HeaderBase(romData);
+        this.cgbMode = this.rom[hdr + 0x143] === 0x80 || this.rom[hdr + 0x143] === 0xC0;
         this.cgbHardware = this.cgbMode;
 
-        const type = this.rom[0x147] | 0;
+        const type = this.rom[hdr + 0x147] | 0;
+        this.mapper = createMapper(type, this);
         if (type >= 0x01 && type <= 0x03) this.mbcType = 1;
         else if (type === 0x05 || type === 0x06) this.mbcType = 2;
         else if (type >= 0x0F && type <= 0x13) this.mbcType = 3;
         else if (type >= 0x19 && type <= 0x1E) this.mbcType = 5;
+        else if (this.mapper) this.mbcType = MAPPER_MBC_TYPE[type];
         else this.mbcType = 0;
 
         this.hasBattery = BATTERY_TYPES.has(type);
@@ -1313,11 +1706,13 @@ class MMU {
         let ramSize;
         if (this.mbcType === 2) ramSize = 512;
         else {
-            const code = this.rom[0x149] | 0;
+            const code = this.rom[hdr + 0x149] | 0;
             ramSize = code < RAM_SIZES.length ? RAM_SIZES[code] : 32768;
         }
+        if (this.mapper) ramSize = this.mapper.ramSize(ramSize);
         this.ramSizeExpected = ramSize;
         this.eram = new Uint8Array(ramSize);
+        if (this.mapper) this.mapper.reset();
 
         // Banking state
         this.ramEnabled = false;
@@ -1332,6 +1727,7 @@ class MMU {
         this.rtcLatched.fill(0);
         this.rtcLatchState = 0xFF;
         this.rtcLast = this.now();
+        this.rtcSub = 0;
         this.ramDirty = false;
 
         // Clear memory to prevent artifacts from previous games
@@ -1354,6 +1750,7 @@ class MMU {
         this.hdma3 = 0; this.hdma4 = 0;
         this.hdma5 = 0xFF;
         this.hdmaActive = false;
+        this.hdmaRun = false;
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
@@ -1391,7 +1788,10 @@ class MMU {
             }
             case 2: this.romBank = this.mbc2Bank || 1; break;
             case 0: this.romBank = 1; break;
-            default: break; // MBC3/MBC5: romBank set directly by register writes
+            case 3: case 5: break; // MBC3/MBC5: romBank set directly by register writes
+            default:
+                if (this.mapper !== null) { bank0 = this.mapper.bank0(); this.romBank = this.mapper.romBank(); }
+                break;
         }
         this.romBank0Offset = this.wrapRomBank(bank0) * 16384;
         this.romBankOffset = this.wrapRomBank(this.romBank) * 16384 - 0x4000;
@@ -1455,6 +1855,7 @@ class MMU {
     }
 
     readExtRam(addr) {
+        if (this.mapper !== null) return this.mapper.readRam(addr);
         if (!this.ramEnabled) return 0xFF;
         if (this.rtcReg >= 0) return this.rtcLatched[this.rtcReg];
         const v = this.eram[this.ramOffset + (addr & this.ramAddrMask)];
@@ -1499,7 +1900,9 @@ class MMU {
             case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
             case 0xFF74: return this.cgbMode ? this.io[0x74] : 0xFF; // only accessible in CGB mode
             case 0xFF75: return this.cgbHardware ? (this.io[0x75] | 0x8F) : 0xFF;
-            case 0xFF76: case 0xFF77: return this.cgbHardware ? 0x00 : 0xFF; // PCM amplitudes: silent
+            case 0xFF76: case 0xFF77: // PCM12/PCM34: channel digital outputs (read-only, CGB hardware)
+                if (!this.cgbHardware) return 0xFF;
+                return this.apu ? this.apu.readPcm(addr) : 0x00;
         }
         if ((addr >= 0xFF08 && addr <= 0xFF0E) ||
             (addr >= 0xFF57 && addr <= 0xFF67) ||
@@ -1538,6 +1941,7 @@ class MMU {
     }
 
     writeExtRam(addr, val) {
+        if (this.mapper !== null) { this.mapper.writeRam(addr, val); return; }
         if (!this.ramEnabled) return;
         if (this.rtcReg >= 0) {
             this.writeRtc(this.rtcReg, val);
@@ -1570,10 +1974,7 @@ class MMU {
                 case 0xFF6C: if (!this.cgbMode) return; break; // OPRI is locked in compatibility mode
             }
             switch (addr) {
-                case 0xFF51: this.hdma1 = val; return;
-                case 0xFF52: this.hdma2 = val; return;
-                case 0xFF53: this.hdma3 = val; return;
-                case 0xFF54: this.hdma4 = val; return;
+                case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: this.writeHdmaReg(addr, val); return;
                 case 0xFF55: this.startHDMA(val); return;
                 case 0xFF6C: this.opri = val & 1; return;
             }
@@ -1582,6 +1983,7 @@ class MMU {
         if (addr === 0xFF0F) { this.io[0x0F] = val; return; }
 
         if ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) {
+            if (addr === 0xFF40 && !(val & 0x80) && this.hdmaActive) this.hdmaLcdOff();
             if (this.ppu) { this.ppu.writeByte(addr, val); return; }
         } else if (addr >= 0xFF10 && addr <= 0xFF3F) {
             if (this.apu) { this.apu.writeByte(addr, val); return; }
@@ -1656,31 +2058,70 @@ class MMU {
                 }
                 break;
 
-            default: break; // ROM only: ignore
+            default: // ROM only: ignore; mapper objects handle their own registers
+                if (this.mapper !== null) this.mapper.writeRom(addr, val);
+                break;
         }
+    }
+
+    /**
+     * MBC7 accelerometer input (host side, not saved): x -1 (tilted left) .. +1 (right),
+     * y -1 (tilted up / away) .. +1 (down / towards the player), in units of 1 g.
+     * Ignored for other cartridges. The game sees the value at its next latch.
+     */
+    setTilt(x, y) {
+        if (this.mapper !== null && typeof this.mapper.setTilt === 'function') this.mapper.setTilt(x, y);
     }
 
     // ------------------------------------------------------------------
     // MBC3 real time clock
     // ------------------------------------------------------------------
+    // The registers are plain counters of their bit width (S/M 6 bits, H 5 bits, day 9 bits):
+    // values written out of the normal range are kept and count on; a register carries into
+    // the next one only when it reaches 60/60/24, and wraps to 0 without a carry when it
+    // overflows its bit width. `rtcSub` is the sub-second prescaler (ms into the current
+    // second): it is cleared by writes to the seconds register and frozen while halted.
+
     /** Advance the live RTC registers to the current time. */
     rtcSync() {
         const now = this.now();
-        const rtc = this.rtc;
-        if (rtc[4] & 0x40) { this.rtcLast = now; return; } // halted
-        let elapsed = Math.floor((now - this.rtcLast) / 1000);
-        if (elapsed <= 0) return;
-        this.rtcLast += elapsed * 1000;
-        const day = rtc[3] | ((rtc[4] & 1) << 8);
-        let total = rtc[0] + rtc[1] * 60 + rtc[2] * 3600 + day * 86400 + elapsed;
+        const dt = now - this.rtcLast;
+        this.rtcLast = now;
+        if (!(dt > 0) || (this.rtc[4] & 0x40)) return; // clock went back / halted: nothing counts
+        const sub = this.rtcSub + dt;
+        if (sub < 1000) { this.rtcSub = sub; return; }
+        const ticks = Math.floor(sub / 1000);
+        this.rtcSub = sub - ticks * 1000;
+        this.rtcAdvance(ticks);
+    }
+
+    /** One RTC tick (one second). */
+    rtcTick() {
+        const r = this.rtc;
+        r[0] = (r[0] + 1) & 63; if (r[0] !== 60) return; r[0] = 0;
+        r[1] = (r[1] + 1) & 63; if (r[1] !== 60) return; r[1] = 0;
+        r[2] = (r[2] + 1) & 31; if (r[2] !== 24) return; r[2] = 0;
+        let day = (r[3] | ((r[4] & 1) << 8)) + 1;
+        if (day > 511) { day = 0; r[4] |= 0x80; }
+        r[3] = day & 0xFF;
+        r[4] = (r[4] & 0xFE) | (day >> 8);
+    }
+
+    /** Advance by `n` seconds (tick by tick while a register is out of range, then arithmetic). */
+    rtcAdvance(n) {
+        const r = this.rtc;
+        while (n > 0 && (r[0] >= 60 || r[1] >= 60 || r[2] >= 24)) { this.rtcTick(); n--; }
+        if (n <= 0) return;
+        const day = r[3] | ((r[4] & 1) << 8);
+        let total = r[0] + r[1] * 60 + r[2] * 3600 + day * 86400 + n;
         const s = total % 60; total = (total - s) / 60;
         const m = total % 60; total = (total - m) / 60;
         const h = total % 24; total = (total - h) / 24;
-        let carry = rtc[4] & 0x80;
+        let carry = r[4] & 0x80;
         let d = total;
-        if (d > 511) { carry = 0x80; d &= 511; }
-        rtc[0] = s; rtc[1] = m; rtc[2] = h; rtc[3] = d & 0xFF;
-        rtc[4] = (rtc[4] & 0x40) | carry | ((d >> 8) & 1);
+        if (d > 511) { carry = 0x80; d %= 512; }
+        r[0] = s; r[1] = m; r[2] = h; r[3] = d & 0xFF;
+        r[4] = (r[4] & 0x40) | carry | ((d >> 8) & 1);
     }
 
     latchRtc() {
@@ -1688,17 +2129,16 @@ class MMU {
         this.rtcLatched.set(this.rtc);
     }
 
+    // Writes go to the live counters only; the game sees them after the next latch.
     writeRtc(reg, val) {
         this.rtcSync();
         switch (reg) {
-            case 0: this.rtc[0] = val & 63; this.rtcLast = this.now(); break;
+            case 0: this.rtc[0] = val & 63; this.rtcSub = 0; break;
             case 1: this.rtc[1] = val & 63; break;
             case 2: this.rtc[2] = val & 31; break;
             case 3: this.rtc[3] = val & 0xFF; break;
             case 4: this.rtc[4] = val & 0xC1; break;
         }
-        // Writes take effect on the latched view too (what the game reads back)
-        this.rtcLatched[reg] = this.rtc[reg];
     }
 
     // ------------------------------------------------------------------
@@ -1707,14 +2147,18 @@ class MMU {
     exportBatteryRam() {
         if (!this.hasBattery) return null;
         const size = this.eram.length;
-        if (size === 0 && !this.hasRtc) return null;
-        const out = new Uint8Array(size + (this.hasRtc ? RTC_TRAILER : 0));
+        // mapper data kept after the RAM (HuC-3 clock), like the MBC3 RTC trailer
+        const extra = this.mapper !== null && this.mapper.exportExtra ? this.mapper.exportExtra() : null;
+        if (size === 0 && !this.hasRtc && !extra) return null;
+        const out = new Uint8Array(size + (this.hasRtc ? RTC_TRAILER : 0) + (extra ? extra.length : 0));
         out.set(this.eram);
+        if (extra) out.set(extra, size);
         if (this.hasRtc) {
             this.rtcSync();
             out.set(this.rtc, size);
             const dv = new DataView(out.buffer);
-            dv.setFloat64(size + 5, this.rtcLast, true);
+            // the time the current second began, so the prescaler survives (same 13-byte format)
+            dv.setFloat64(size + 5, this.rtcLast - this.rtcSub, true);
         }
         return out;
     }
@@ -1726,12 +2170,14 @@ class MMU {
         const n = Math.min(size, u8.length);
         this.eram.fill(0);
         this.eram.set(u8.subarray(0, n));
+        if (this.mapper !== null && this.mapper.importExtra && u8.length > size) this.mapper.importExtra(u8.subarray(size));
         if (this.hasRtc && u8.length >= size + RTC_TRAILER) {
             this.rtc.set(u8.subarray(size, size + 5));
             this.rtc[0] &= 63; this.rtc[1] &= 63; this.rtc[2] &= 31; this.rtc[4] &= 0xC1;
             const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
             const ts = dv.getFloat64(size + 5, true);
             this.rtcLast = Number.isFinite(ts) && ts > 0 && ts <= this.now() ? ts : this.now();
+            this.rtcSub = 0;
             this.rtcSync();
             this.rtcLatched.set(this.rtc);
         }
@@ -1764,8 +2210,14 @@ class MMU {
         this.dmaIndex = 0;
     }
 
-    /** Advance OAM DMA by `mcycles` M-cycles (CPU clock). */
+    /** Advance OAM DMA by `mcycles` M-cycles (CPU clock). Also runs a pending VRAM DMA. */
     stepDma(mcycles) {
+        if (this.hdmaRun) {
+            // A VRAM DMA waits for the end of the current instruction (see hdmaRequest()).
+            const cpu = this.ioHandler && this.ioHandler.cpu;
+            if (!cpu || cpu.pend < 0) this.runHdma();
+            if (this.dmaStart === 0 && !this.dmaActive) { this.dmaState = this.hdmaRun ? 1 : 0; return; }
+        }
         while (mcycles-- > 0 && this.dmaState !== 0) {
             if (this.dmaStart > 0 && --this.dmaStart === 0) {
                 this.dmaSrc = this.dmaPendingSrc;
@@ -1781,7 +2233,7 @@ class MMU {
                 this.dmaIndex = i + 1;
             } else {
                 this.dmaActive = false; // released one M-cycle after the last byte
-                if (this.dmaStart === 0) this.dmaState = 0;
+                if (this.dmaStart === 0 && !this.hdmaRun) this.dmaState = 0;
             }
         }
     }
@@ -1789,55 +2241,105 @@ class MMU {
     // ------------------------------------------------------------------
     // CGB HDMA
     // ------------------------------------------------------------------
-    startHDMA(val) {
-        // Bit7=0 while an HBlank transfer is running: cancel it.
-        if (this.hdmaActive && !(val & 0x80)) {
-            this.hdmaActive = false;
-            this.hdma5 = 0x80 | ((this.hdmaLength - 1) & 0x7F);
-            return;
-        }
+    // Model (after SameBoy / SameSuite): HDMA1-4 write straight into the running source and
+    // destination counters, which keep counting across transfers (a new transfer continues
+    // where the last one stopped unless they are rewritten). The low 4 bits are ignored.
+    // `hdmaLength` = blocks left; FF55 reads bit 7 = idle, bits 0-6 = blocks left - 1.
+    // `hdmaActive` = HBlank mode armed; `hdmaRun` = a transfer is due at the end of the
+    // current CPU instruction (GDMA: all blocks; HBlank: one block). Writing FF55 always
+    // loads the length; with bit 7 clear during an HBlank transfer it only stops it.
+    // An HBlank transfer started in mode 0 (or with the LCD off) copies one block at once,
+    // turning the LCD off during one copies a block too, and no block is copied for an
+    // HBlank that starts while the CPU is halted. The CPU is stalled while bytes move.
 
-        const src = ((this.hdma1 << 8) | (this.hdma2 & 0xF0)) & 0xFFF0;
-        const dest = 0x8000 | (((this.hdma3 & 0x1F) << 8) | (this.hdma4 & 0xF0));
-        const blocks = (val & 0x7F) + 1;
-
-        if (!(val & 0x80)) {
-            // General purpose DMA: copy everything now.
-            const base = this.vramBank * 8192;
-            const off = dest & 0x1FFF;
-            const len = blocks * 16;
-            for (let i = 0; i < len; i++) {
-                this.vram[base + ((off + i) & 0x1FFF)] = this.readByte((src + i) & 0xFFFF);
-            }
-            this.hdmaActive = false;
-            this.hdmaLength = 0;
-            this.hdma5 = 0xFF;
-        } else {
-            this.hdmaSource = src;
-            this.hdmaDest = dest;
-            this.hdmaLength = blocks;
-            this.hdmaActive = true;
-            this.hdma5 = (blocks - 1) & 0x7F;
+    writeHdmaReg(addr, val) {
+        switch (addr) {
+            case 0xFF51:
+                this.hdma1 = val;
+                this.hdmaSource = (this.hdmaSource & 0xF0) | (val << 8);
+                if (this.hdmaSource >= 0xE000) this.hdmaSource |= 0xF000;
+                break;
+            case 0xFF52: this.hdma2 = val; this.hdmaSource = (this.hdmaSource & 0xFF00) | (val & 0xF0); break;
+            case 0xFF53: this.hdma3 = val; this.hdmaDest = (this.hdmaDest & 0xF0) | (val << 8); break;
+            case 0xFF54: this.hdma4 = val; this.hdmaDest = (this.hdmaDest & 0xFF00) | (val & 0xF0); break;
         }
     }
 
-    /** Copy one 16-byte block; the PPU calls this once per HBlank. */
+    updateHdma5() {
+        this.hdma5 = (this.hdmaActive || this.hdmaRun ? 0 : 0x80) | ((this.hdmaLength - 1) & 0x7F);
+    }
+
+    startHDMA(val) {
+        this.hdmaLength = (val & 0x7F) + 1;
+        if (!(val & 0x80) && this.hdmaActive) { // stop the HBlank transfer
+            this.hdmaActive = false;
+            this.hdmaRun = false;
+            this.updateHdma5();
+            return;
+        }
+        this.hdmaActive = (val & 0x80) !== 0;
+        if (!this.hdmaActive || this.ppuInMode0()) this.hdmaRequest();
+        else this.hdmaRun = false;
+        this.updateHdma5();
+    }
+
+    /** STAT mode 0 (HBlank) or LCD off, as far as starting an HBlank transfer is concerned. */
+    ppuInMode0() {
+        const p = this.ppu;
+        if (!p || typeof p.mode !== 'number') return false;
+        return !(p.lcdc & 0x80) || p.mode === 0;
+    }
+
+    /** The PPU calls this when an HBlank (mode 0) begins on lines 0-143. */
     stepHDMA() {
         if (!this.hdmaActive) return;
+        const cpu = this.ioHandler && this.ioHandler.cpu;
+        if (cpu && cpu.halted) return; // no transfer for an HBlank that starts during HALT
+        this.hdmaRequest();
+    }
+
+    /** LCDC write hook: turning the LCD off outside mode 0 copies one pending HBlank block. */
+    hdmaLcdOff() {
+        if (this.hdmaActive && !this.hdmaRun && this.ppu && (this.ppu.lcdc & 0x80) && this.ppu.mode !== 0) this.hdmaRequest();
+    }
+
+    // Schedule the transfer: it runs at the end of the current CPU instruction, when the
+    // CPU (between instructions: pend < 0) steps OAM DMA - or right now without a CPU.
+    hdmaRequest() {
+        this.hdmaRun = true;
+        const cpu = this.ioHandler && this.ioHandler.cpu;
+        if (!cpu || typeof cpu.pend !== 'number' || !cpu.bus) { this.runHdma(); return; }
+        if (cpu.pend < 0) { this.runHdma(); return; }
+        this.dmaState = 1; // makes the CPU call stepDma() on its next advance
+    }
+
+    /** Perform the due transfer and stall the CPU for its duration. */
+    runHdma() {
+        if (!this.hdmaRun) return;
+        this.hdmaRun = false;
         const base = this.vramBank * 8192;
-        const off = this.hdmaDest & 0x1FFF;
-        for (let i = 0; i < 16; i++) {
-            this.vram[base + ((off + i) & 0x1FFF)] = this.readByte((this.hdmaSource + i) & 0xFFFF);
-        }
-        this.hdmaDest = 0x8000 | ((off + 16) & 0x1FFF);
-        this.hdmaSource = (this.hdmaSource + 16) & 0xFFFF;
-        this.hdmaLength--;
-        if (this.hdmaLength <= 0) {
-            this.hdmaActive = false;
-            this.hdmaLength = 0;
-            this.hdma5 = 0xFF;
-        } else {
-            this.hdma5 = (this.hdmaLength - 1) & 0x7F;
+        let blocks = 0;
+        do {
+            for (let i = 0; i < 16; i++) {
+                const s = this.hdmaSource;
+                // only ROM, cartridge RAM and WRAM are readable by the DMA
+                const v = (s < 0x8000 || (s >= 0xA000 && s < 0xE000)) ? this.readByte(s) : 0xFF;
+                this.vram[base + (this.hdmaDest & 0x1FFF)] = v;
+                this.hdmaSource = (s + 1) & 0xFFFF;
+                this.hdmaDest = (this.hdmaDest + 1) & 0xFFFF;
+            }
+            blocks++;
+            if (--this.hdmaLength === 0 || this.hdmaDest === 0) {
+                this.hdmaActive = false;
+                break;
+            }
+        } while (!this.hdmaActive);
+        this.updateHdma5();
+        const cpu = this.ioHandler && this.ioHandler.cpu;
+        if (cpu && typeof cpu.pend === 'number' && cpu.bus) {
+            // 2 bytes per microsecond, plus one M-cycle (single speed) of setup
+            const ds = !!this.ioHandler.doubleSpeed;
+            cpu.pend += ds ? 4 + 64 * blocks : 4 + 32 * blocks;
         }
     }
 
@@ -1850,6 +2352,7 @@ class MMU {
             version: 2,
             romBank: this.romBank,
             mbcType: this.mbcType,
+            mapper: this.mapper !== null ? this.mapper.save() : null,
             ramEnabled: this.ramEnabled,
             ramBank: this.ramBank,
             bankingMode: this.bankingMode,
@@ -1860,6 +2363,7 @@ class MMU {
             rtc: Array.from(this.rtc),
             rtcLatched: Array.from(this.rtcLatched),
             rtcLast: this.rtcLast,
+            rtcSub: this.rtcSub,
             eram: u8ToB64(this.eram),
             vram: u8ToB64(this.vram),
             vramBank: this.vramBank,
@@ -1880,6 +2384,7 @@ class MMU {
             hdma4: this.hdma4,
             hdma5: this.hdma5,
             hdmaActive: this.hdmaActive,
+            hdmaRun: this.hdmaRun,
             hdmaSource: this.hdmaSource,
             hdmaDest: this.hdmaDest,
             hdmaLength: this.hdmaLength,
@@ -1909,12 +2414,16 @@ class MMU {
             this.mbc1High = this.bankingMode ? (this.ramBank & 3) : ((this.romBank >> 5) & 3);
         }
         this.mbc2Bank = d(data.mbc2Bank, this.romBank & 0x0F) || 1;
+        // mapper object registers (absent in older states: power-on values)
+        if (this.mapper !== null) this.mapper.load(data.mapper || undefined);
 
         // RTC
         this.rtcLatchState = d(data.rtcLatchState, 0xFF);
         if (data.rtc) this.rtc.set(data.rtc.slice(0, 5));
         if (data.rtcLatched) this.rtcLatched.set(data.rtcLatched.slice(0, 5));
         this.rtcLast = d(data.rtcLast, this.now());
+        // older states kept the prescaler implicitly in now - rtcLast: 0 resumes them exactly
+        this.rtcSub = Math.min(999.999, Math.max(0, +d(data.rtcSub, 0) || 0));
 
         // External RAM (new name `eram`, old name `erom`)
         let eram = decodeBytes(data.eram !== undefined ? data.eram : data.erom);
@@ -1946,9 +2455,16 @@ class MMU {
         this.hdma4 = d(data.hdma4, 0);
         this.hdma5 = d(data.hdma5, 0xFF);
         this.hdmaActive = !!data.hdmaActive;
-        this.hdmaSource = d(data.hdmaSource, 0);
-        this.hdmaDest = 0x8000 | (d(data.hdmaDest, 0x8000) & 0x1FFF);
+        this.hdmaRun = !!data.hdmaRun;
+        this.hdmaSource = d(data.hdmaSource, 0) & 0xFFFF;
+        this.hdmaDest = d(data.hdmaDest, 0x8000) & 0xFFFF;
         this.hdmaLength = d(data.hdmaLength, 0);
+        if (data.hdmaRun === undefined && !this.hdmaActive) {
+            // older states latched HDMA1-4 only when a transfer started: rebuild the counters
+            this.hdmaSource = ((this.hdma1 << 8) | (this.hdma2 & 0xF0)) & 0xFFFF;
+            if (this.hdmaSource >= 0xE000) this.hdmaSource |= 0xF000;
+            this.hdmaDest = 0x8000 | ((this.hdma3 & 0x1F) << 8) | (this.hdma4 & 0xF0);
+        }
 
         // OAM DMA in flight (absent in older states: none)
         this.dmaStart = d(data.dmaStart, 0) & 3;
@@ -1956,13 +2472,757 @@ class MMU {
         this.dmaActive = !!data.dmaActive;
         this.dmaSrc = d(data.dmaSrc, 0) & 0xFF00;
         this.dmaIndex = Math.min(160, Math.max(0, d(data.dmaIndex, 0) | 0));
-        this.dmaState = (this.dmaStart > 0 || this.dmaActive) ? 1 : 0;
+        this.dmaState = (this.dmaStart > 0 || this.dmaActive || this.hdmaRun) ? 1 : 0;
 
         this.updateBanks();
     }
 }
 
-return { MMU };
+// ============================================================================
+// Additional cartridge mappers: MBC7 (accelerometer + 93LC56 EEPROM), HuC1 (IR), HuC-3
+// (RTC MCU, IR), Pocket Camera (M64282FP sensor) and MMM01 (multicart).
+//
+// A mapper object is owned by the MMU (mmu.mapper) and implements:
+//   ramSize(headerSize)  bytes of mmu.eram to allocate (persisted as battery RAM)
+//   reset()              power-on state (mmu.eram is already allocated)
+//   bank0() / romBank()  ROM banks mapped at 0000-3FFF / 4000-7FFF (the MMU wraps them)
+//   writeRom(addr, val)  register writes to 0000-7FFF
+//   readRam(addr) / writeRam(addr, val)   accesses to A000-BFFF
+//   save() / load(obj)   savestate (plain JSON); load(undefined) = power-on defaults
+//   exportExtra() / importExtra(u8)   optional battery data stored after eram (HuC-3 clock)
+// Battery data and dirtiness go through the MMU (mmu.eram, mmu.ramDirty).
+// ============================================================================
+
+const clamp = (lo, v, hi) => (v < lo ? lo : v > hi ? hi : v);
+const num = (v, def) => (typeof v === 'number' && Number.isFinite(v) ? v : def);
+
+/** Banked access helper: offset of `addr` (A000-BFFF) in eram for `bank`, or -1. */
+function ramIndex(eram, bank, addr) {
+    const size = eram.length;
+    if (size === 0) return -1;
+    if (size < 8192) return addr & (size - 1);
+    const banks = size >> 13;
+    return (bank % banks) * 8192 + (addr & 0x1FFF);
+}
+
+// ----------------------------------------------------------------------------
+// MBC7: ROM banking like MBC5 (8 bit), two RAM enables, registers at A000-AFFF
+// addressed by address bits 4-7: accelerometer latch (A00x/A01x), X (A02x/A03x),
+// Y (A04x/A05x), A06x = 00, A07x = FF, EEPROM pins (A08x: DO bit 0, DI bit 1, CLK bit 6,
+// CS bit 7). The 256-byte EEPROM lives in mmu.eram as 128 little-endian 16-bit words.
+// ----------------------------------------------------------------------------
+class MBC7 {
+    constructor(mmu) {
+        this.mmu = mmu;
+        this.tiltX = 0; // host input (not saved): -1..1 = -1g..+1g
+        this.tiltY = 0;
+        this.load(undefined);
+    }
+
+    ramSize() { return 256; }
+    reset() { this.mmu.eram.fill(0xFF); this.load(undefined); } // blank EEPROM reads FFFF
+
+    bank0() { return 0; }
+    romBank() { return this.bank; }
+
+    /** x: -1 (left) .. +1 (right), y: -1 (up) .. +1 (down), in units of 1 g. */
+    setTilt(x, y) {
+        this.tiltX = clamp(-1, num(x, 0), 1);
+        this.tiltY = clamp(-1, num(y, 0), 1);
+    }
+
+    writeRom(addr, val) {
+        if (addr < 0x2000) this.ramEn1 = val === 0x0A;
+        else if (addr < 0x4000) { this.bank = val; this.mmu.updateBanks(); }
+        else if (addr < 0x6000) this.ramEn2 = val === 0x40;
+    }
+
+    readRam(addr) {
+        if (!this.ramEn1 || !this.ramEn2 || addr >= 0xB000) return 0xFF;
+        switch ((addr >> 4) & 0xF) {
+            case 2: return this.xLatch & 0xFF;
+            case 3: return this.xLatch >> 8;
+            case 4: return this.yLatch & 0xFF;
+            case 5: return this.yLatch >> 8;
+            case 6: return 0x00;
+            case 8: return this.eDo | (this.eDi << 1) | (this.eClk << 6) | (this.eCs << 7);
+            default: return 0xFF;
+        }
+    }
+
+    writeRam(addr, val) {
+        if (!this.ramEn1 || !this.ramEn2 || addr >= 0xB000) return;
+        switch ((addr >> 4) & 0xF) {
+            case 0: // erase the latch
+                if (val === 0x55) { this.latchReady = true; this.xLatch = this.yLatch = 0x8000; }
+                break;
+            case 1: // latch the accelerometer (only after an erase)
+                if (val === 0xAA && this.latchReady) {
+                    this.latchReady = false;
+                    // Pan Docs: lower X towards the right, lower Y towards the bottom; 1 g ~ 0x70
+                    this.xLatch = (0x81D0 - Math.round(0x70 * this.tiltX)) & 0xFFFF;
+                    this.yLatch = (0x81D0 - Math.round(0x70 * this.tiltY)) & 0xFFFF;
+                }
+                break;
+            case 8: this.eepromPins(val); break;
+        }
+    }
+
+    word(i) { const e = this.mmu.eram; return e[2 * i] | (e[2 * i + 1] << 8); }
+    setWord(i, v) { const e = this.mmu.eram; e[2 * i] = v & 0xFF; e[2 * i + 1] = (v >> 8) & 0xFF; this.mmu.ramDirty = true; }
+
+    // 93LC56 in x16 organisation. Commands (after a start bit 1, MSB first, 10 bits):
+    // READ 10xAAAAAAA, WRITE 01xAAAAAAA + 16 bits, ERASE 11xAAAAAAA, EWEN 0011xxxxxx,
+    // EWDS 0000xxxxxx, ERAL 0010xxxxxx, WRAL 0001xxxxxx + 16 bits. DI is sampled and DO
+    // updated on each rising CLK edge while CS is high. After a programming command DO
+    // reads 0 (busy) for two clocks, then 1 (ready).
+    eepromPins(val) {
+        const cs = (val >> 7) & 1, clk = (val >> 6) & 1;
+        this.eDi = (val >> 1) & 1;
+        if (!cs && this.eCs) { this.eCmd = 0; this.eArgBits = 0; } // deselect aborts a command
+        this.eCs = cs;
+        if (cs && clk && !this.eClk) this.eepromClock();
+        this.eClk = clk;
+    }
+
+    eepromClock() {
+        this.eDo = (this.eRead >> 15) & 1;
+        this.eRead = ((this.eRead << 1) | 1) & 0xFFFF;
+        if (this.eArgBits === 0) {
+            this.eCmd = ((this.eCmd << 1) | this.eDi) & 0x7FF;
+            if (!(this.eCmd & 0x400)) return; // start bit not yet at the top: still shifting in
+            const a = this.eCmd & 0x7F;
+            switch ((this.eCmd >> 6) & 0xF) {
+                case 0x8: case 0x9: case 0xA: case 0xB: // READ
+                    this.eRead = this.word(a);
+                    this.eCmd = 0;
+                    break;
+                case 0x3: this.eWrite = true; this.eCmd = 0; break;  // EWEN
+                case 0x0: this.eWrite = false; this.eCmd = 0; break; // EWDS
+                case 0x4: case 0x5: case 0x6: case 0x7: // WRITE: 16 data bits follow
+                    this.eArg = 0;
+                    this.eArgBits = 16;
+                    break;
+                case 0xC: case 0xD: case 0xE: case 0xF: // ERASE
+                    if (this.eWrite) { this.setWord(a, 0xFFFF); this.eRead = 0x3FFF; }
+                    this.eCmd = 0;
+                    break;
+                case 0x2: // ERAL
+                    if (this.eWrite) { for (let i = 0; i < 128; i++) this.setWord(i, 0xFFFF); this.eRead = 0x3FFF; }
+                    this.eCmd = 0;
+                    break;
+                case 0x1: // WRAL: 16 data bits follow
+                    this.eArg = 0;
+                    this.eArgBits = 16;
+                    break;
+            }
+            return;
+        }
+        // shifting in the data of WRITE / WRAL
+        this.eDo = 1;
+        this.eArg = ((this.eArg << 1) | this.eDi) & 0xFFFF;
+        if (--this.eArgBits > 0) return;
+        if (this.eWrite) {
+            if (this.eCmd & 0x100) this.setWord(this.eCmd & 0x7F, this.eArg); // WRITE
+            else for (let i = 0; i < 128; i++) this.setWord(i, this.eArg);      // WRAL
+            this.eRead = 0x3FFF;
+        }
+        this.eCmd = 0;
+    }
+
+    save() {
+        return {
+            ramEn1: this.ramEn1, ramEn2: this.ramEn2, bank: this.bank,
+            latchReady: this.latchReady, xLatch: this.xLatch, yLatch: this.yLatch,
+            eCs: this.eCs, eClk: this.eClk, eDi: this.eDi, eDo: this.eDo,
+            eCmd: this.eCmd, eArg: this.eArg, eArgBits: this.eArgBits, eRead: this.eRead, eWrite: this.eWrite,
+        };
+    }
+
+    load(d) {
+        d = d || {};
+        this.ramEn1 = !!d.ramEn1;
+        this.ramEn2 = !!d.ramEn2;
+        this.bank = num(d.bank, 1) & 0xFF;
+        this.latchReady = d.latchReady === undefined ? true : !!d.latchReady;
+        this.xLatch = num(d.xLatch, 0x8000) & 0xFFFF;
+        this.yLatch = num(d.yLatch, 0x8000) & 0xFFFF;
+        this.eCs = num(d.eCs, 0) & 1;
+        this.eClk = num(d.eClk, 0) & 1;
+        this.eDi = num(d.eDi, 0) & 1;
+        this.eDo = num(d.eDo, 1) & 1;
+        this.eCmd = num(d.eCmd, 0) & 0x7FF;
+        this.eArg = num(d.eArg, 0) & 0xFFFF;
+        this.eArgBits = clamp(0, num(d.eArgBits, 0) | 0, 16);
+        this.eRead = num(d.eRead, 0xFFFF) & 0xFFFF;
+        this.eWrite = !!d.eWrite;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// HuC1: 0000-1FFF selects IR mode ($0E) or RAM mode (anything else; RAM is always
+// accessible, there is no enable). 2000: ROM bank (6 bits, bank 0 allowed),
+// 4000: RAM bank. In IR mode A000-BFFF reads C0 (no light seen); writes drive the LED.
+// ----------------------------------------------------------------------------
+class HuC1 {
+    constructor(mmu) { this.mmu = mmu; this.load(undefined); }
+    ramSize(header) { return header; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.bank; }
+
+    writeRom(addr, val) {
+        if (addr < 0x2000) this.irMode = (val & 0x0F) === 0x0E;
+        else if (addr < 0x4000) { this.bank = val & 0x3F; this.mmu.updateBanks(); }
+        else if (addr < 0x6000) this.ramBank = val & 0x07;
+    }
+
+    readRam(addr) {
+        if (this.irMode) return 0xC0;
+        const i = ramIndex(this.mmu.eram, this.ramBank, addr);
+        return i < 0 ? 0xFF : this.mmu.eram[i];
+    }
+
+    writeRam(addr, val) {
+        if (this.irMode) { this.irLed = val & 1; return; }
+        const i = ramIndex(this.mmu.eram, this.ramBank, addr);
+        if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
+    }
+
+    save() { return { irMode: this.irMode, irLed: this.irLed, bank: this.bank, ramBank: this.ramBank }; }
+    load(d) {
+        d = d || {};
+        this.irMode = !!d.irMode;
+        this.irLed = num(d.irLed, 0) & 1;
+        this.bank = num(d.bank, 1) & 0x3F;
+        this.ramBank = num(d.ramBank, 0) & 0x07;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// HuC-3: 0000-1FFF selects what A000-BFFF accesses: $0 RAM (read only), $A RAM,
+// $B RTC command/argument (write), $C command/result (read), $D semaphore, $E IR.
+// The RTC MCU exposes 256 nybbles; commands: 1 read+inc, 3 write+inc, 4/5 set address
+// low/high nybble, 6 extended (0: copy time to 00-06, 1: set time from 00-06 and move the
+// event time along, 2: status = 1, E: tone). Commands run when the semaphore is written
+// with bit 0 clear; the MCU is always ready again by the next read.
+// Time: locations 10-12 minute of day (0-1439), 13-15 day counter (12 bit), follow
+// mmu.now() (wall time in the browser) and persist with the battery RAM.
+// ----------------------------------------------------------------------------
+const HUC3_EXTRA = 140; // 128 bytes of nybbles + minutes (2) + days (2) + timestamp (8)
+
+class HuC3 {
+    constructor(mmu) { this.mmu = mmu; this.mem = new Uint8Array(256); this.load(undefined); }
+    ramSize(header) { return header; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.bank; }
+
+    writeRom(addr, val) {
+        if (addr < 0x2000) this.mode = val & 0x0F;
+        else if (addr < 0x4000) { this.bank = val & 0x7F; this.mmu.updateBanks(); }
+        else if (addr < 0x6000) this.ramBank = val & 0x0F;
+    }
+
+    readRam(addr) {
+        switch (this.mode) {
+            case 0x0: case 0xA: {
+                const i = ramIndex(this.mmu.eram, this.ramBank, addr);
+                return i < 0 ? 0xFF : this.mmu.eram[i];
+            }
+            case 0xC: return 0x80 | (this.cmd << 4) | this.result; // D7 is not connected (reads high)
+            case 0xD: return 0xFF;                                  // bit 0: ready
+            case 0xE: return 0xC0;                                  // IR: no light
+            default: return 0xFF;
+        }
+    }
+
+    writeRam(addr, val) {
+        switch (this.mode) {
+            case 0xA: {
+                const i = ramIndex(this.mmu.eram, this.ramBank, addr);
+                if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
+                break;
+            }
+            case 0xB: this.cmd = (val >> 4) & 7; this.arg = val & 0x0F; break;
+            case 0xD: if (!(val & 1)) this.execute(); break;
+            case 0xE: this.irLed = val & 1; break;
+        }
+    }
+
+    sync() {
+        const now = this.mmu.now();
+        const dt = now - this.last;
+        this.last = now;
+        if (!(dt > 0)) return;
+        const sub = this.sub + dt;
+        const mins = Math.floor(sub / 60000);
+        this.sub = sub - mins * 60000;
+        if (mins > 0) {
+            const total = this.minutes + mins;
+            this.days = (this.days + Math.floor(total / 1440)) & 0xFFF;
+            this.minutes = total % 1440;
+        }
+    }
+
+    readNybble(a) {
+        if (a >= 0x10 && a <= 0x15) {
+            this.sync();
+            return a < 0x13 ? (this.minutes >> ((a - 0x10) * 4)) & 0xF : (this.days >> ((a - 0x13) * 4)) & 0xF;
+        }
+        return this.mem[a];
+    }
+
+    writeNybble(a, v) {
+        v &= 0xF;
+        if (a >= 0x10 && a <= 0x15) {
+            this.sync();
+            if (a < 0x13) {
+                const sh = (a - 0x10) * 4;
+                this.minutes = ((this.minutes & ~(0xF << sh)) | (v << sh)) & 0xFFF;
+            } else {
+                const sh = (a - 0x13) * 4;
+                this.days = ((this.days & ~(0xF << sh)) | (v << sh)) & 0xFFF;
+            }
+        } else {
+            this.mem[a] = v;
+        }
+        if (a >= 0x07) this.mmu.ramDirty = true;
+    }
+
+    nybbles(base, n) { let v = 0; for (let i = n - 1; i >= 0; i--) v = (v << 4) | this.mem[(base + i) & 0xFF]; return v; }
+    setNybbles(base, n, v) { for (let i = 0; i < n; i++) this.mem[(base + i) & 0xFF] = (v >> (4 * i)) & 0xF; }
+
+    execute() {
+        switch (this.cmd) {
+            case 1: this.result = this.readNybble(this.addr); this.addr = (this.addr + 1) & 0xFF; break;
+            case 3: this.writeNybble(this.addr, this.arg); this.addr = (this.addr + 1) & 0xFF; break;
+            case 4: this.addr = (this.addr & 0xF0) | this.arg; break;
+            case 5: this.addr = (this.addr & 0x0F) | (this.arg << 4); break;
+            case 6:
+                switch (this.arg) {
+                    case 0x0: // current time -> 00-06
+                        this.sync();
+                        this.setNybbles(0x00, 3, this.minutes);
+                        this.setNybbles(0x03, 3, this.days);
+                        this.mem[0x06] = 0;
+                        break;
+                    case 0x1: { // 00-06 -> current time; the event keeps its remaining duration
+                        this.sync();
+                        const old = this.days * 1440 + this.minutes;
+                        this.minutes = this.nybbles(0x00, 3) % 1440;
+                        this.days = this.nybbles(0x03, 3) & 0xFFF;
+                        this.sub = 0;
+                        const delta = this.days * 1440 + this.minutes - old;
+                        let ev = this.nybbles(0x5B, 3) * 1440 + this.nybbles(0x58, 3) + delta;
+                        ev = ((ev % (4096 * 1440)) + 4096 * 1440) % (4096 * 1440);
+                        this.setNybbles(0x58, 3, ev % 1440);
+                        this.setNybbles(0x5B, 3, Math.floor(ev / 1440));
+                        this.mmu.ramDirty = true;
+                        break;
+                    }
+                    case 0x2: this.result = 1; break; // status: ready
+                    default: break;                   // tone generator etc.: not emulated
+                }
+                break;
+            default: break;
+        }
+    }
+
+    exportExtra() {
+        this.sync();
+        const out = new Uint8Array(HUC3_EXTRA);
+        for (let i = 0; i < 128; i++) out[i] = (this.mem[2 * i] & 0xF) | ((this.mem[2 * i + 1] & 0xF) << 4);
+        const dv = new DataView(out.buffer);
+        dv.setUint16(128, this.minutes, true);
+        dv.setUint16(130, this.days, true);
+        dv.setFloat64(132, this.last - this.sub, true); // when the current minute began
+        return out;
+    }
+
+    importExtra(u8) {
+        if (!u8 || u8.length < HUC3_EXTRA) return;
+        for (let i = 0; i < 128; i++) { this.mem[2 * i] = u8[i] & 0xF; this.mem[2 * i + 1] = u8[i] >> 4; }
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        this.minutes = dv.getUint16(128, true) % 1440;
+        this.days = dv.getUint16(130, true) & 0xFFF;
+        const ts = dv.getFloat64(132, true);
+        const now = this.mmu.now();
+        this.last = Number.isFinite(ts) && ts > 0 && ts <= now ? ts : now;
+        this.sub = 0;
+        this.sync();
+    }
+
+    save() {
+        this.sync();
+        return {
+            mode: this.mode, bank: this.bank, ramBank: this.ramBank, cmd: this.cmd, arg: this.arg,
+            result: this.result, addr: this.addr, irLed: this.irLed, mem: Array.from(this.mem),
+            minutes: this.minutes, days: this.days, last: this.last, sub: this.sub,
+        };
+    }
+
+    load(d) {
+        d = d || {};
+        this.mode = num(d.mode, 0) & 0x0F;
+        this.bank = num(d.bank, 1) & 0x7F;
+        this.ramBank = num(d.ramBank, 0) & 0x0F;
+        this.cmd = num(d.cmd, 0) & 7;
+        this.arg = num(d.arg, 0) & 0x0F;
+        this.result = num(d.result, 0) & 0x0F;
+        this.addr = num(d.addr, 0) & 0xFF;
+        this.irLed = num(d.irLed, 0) & 1;
+        this.mem.fill(0);
+        if (Array.isArray(d.mem)) for (let i = 0; i < 256 && i < d.mem.length; i++) this.mem[i] = d.mem[i] & 0xF;
+        this.minutes = clamp(0, num(d.minutes, 0) | 0, 1439);
+        this.days = num(d.days, 0) & 0xFFF;
+        this.last = num(d.last, this.mmu.now());
+        this.sub = clamp(0, num(d.sub, 0), 59999);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pocket Camera: MBC3-like banking (ROM 6 bit incl. bank 0, RAM 16 x 8 KiB; RAM bank
+// values with bit 4 set map the camera registers instead, mirrored every $80 bytes).
+// RAM is always readable (00 while a capture runs) and writable when enabled ($0A).
+// Registers: A000 trigger/status (bits 0-2; bit 0 = busy), A001-A005 sensor settings,
+// A006-A035 4x4 dither/contrast matrix (3 thresholds per cell); the others read 00.
+// A capture takes 32446 + (N ? 0 : 512) + 16 * exposure M-cycles (half the time in
+// double speed); then the 128x112 2-bit image is written as 14x16 tiles to RAM bank 0
+// at A100-AEFF. Image source: mmu.cameraSource (see captureSource()).
+// ----------------------------------------------------------------------------
+const CAMERA_W = 128;
+const CAMERA_H = 112;
+
+/** Deterministic stand-in for the sensor when no image source is set. */
+function cameraTestPattern() {
+    const img = new Uint8Array(CAMERA_W * CAMERA_H);
+    for (let y = 0; y < CAMERA_H; y++) {
+        for (let x = 0; x < CAMERA_W; x++) {
+            let v = Math.floor((x + y) * 255 / (CAMERA_W + CAMERA_H - 2)); // diagonal ramp
+            if (((x >> 4) + (y >> 4)) % 4 === 0) v = 255 - v;                // checker accents
+            img[y * CAMERA_W + x] = v;
+        }
+    }
+    return img;
+}
+
+const EDGE_RATIO = [0.5, 0.75, 1, 1.25, 2, 3, 4, 5];
+
+/**
+ * Process a greyscale image (128x112, 0 = black .. 255 = white) the way the M64282FP
+ * and the cartridge controller do (after the Pan Docs reference implementation) and
+ * return the 0xE00 bytes of tile data the camera writes at A100.
+ */
+function cameraProcess(src, regs) {
+    const W = CAMERA_W, H = CAMERA_H + 8; // the sensor has 4 extra lines above and below
+    let buf = new Int32Array(W * H);
+    const exposure = (regs[2] << 8) | regs[3];
+    const pm = (regs[0] >> 1) & 3;
+    const P = pm === 0 ? 0 : 1;
+    const M = pm === 0 ? 1 : pm === 1 ? 0 : 2;
+    const N = (regs[1] >> 7) & 1, VH = (regs[1] >> 5) & 3;
+    const alpha = EDGE_RATIO[(regs[4] >> 4) & 7];
+    const E3 = (regs[4] >> 7) & 1, I = (regs[4] >> 3) & 1;
+
+    for (let j = 0; j < H; j++) {
+        const sy = clamp(0, j - 4, CAMERA_H - 1);
+        for (let i = 0; i < W; i++) {
+            let v = src[sy * W + i] | 0;
+            v = Math.trunc((v * exposure) / 0x300);
+            v = 128 + Math.trunc((v - 128) / 8);
+            v = clamp(0, v, 255);
+            if (I) v = 255 - v;
+            buf[j * W + i] = v - 128;
+        }
+    }
+    const at = (b, i, j) => b[clamp(0, j, H - 1) * W + clamp(0, i, W - 1)];
+    const combine = (t) => {
+        const out = new Int32Array(W * H);
+        for (let j = 0; j < H; j++) {
+            for (let i = 0; i < W; i++) {
+                const px = at(t, i, j), ms = at(t, i, j + 1);
+                let v = 0;
+                if (P & 1) v += px;
+                if (P & 2) v += ms;
+                if (M & 1) v -= px;
+                if (M & 2) v -= ms;
+                out[j * W + i] = clamp(-128, v, 127);
+            }
+        }
+        return out;
+    };
+    switch ((N << 3) | (VH << 1) | E3) {
+        case 0x0: buf = combine(buf); break; // 1-D filtering
+        case 0x2: { // 1-D filtering + horizontal enhancement
+            const t = new Int32Array(W * H);
+            for (let j = 0; j < H; j++) {
+                for (let i = 0; i < W; i++) {
+                    const px = at(buf, i, j);
+                    t[j * W + i] = clamp(0, Math.trunc(px + (2 * px - at(buf, i - 1, j) - at(buf, i + 1, j)) * alpha), 255);
+                }
+            }
+            buf = combine(t);
+            break;
+        }
+        case 0xE: { // 2-D enhancement
+            const t = new Int32Array(W * H);
+            for (let j = 0; j < H; j++) {
+                for (let i = 0; i < W; i++) {
+                    const px = at(buf, i, j);
+                    const e = 4 * px - at(buf, i - 1, j) - at(buf, i + 1, j) - at(buf, i, j - 1) - at(buf, i, j + 1);
+                    t[j * W + i] = clamp(-128, Math.trunc(px + e * alpha), 127);
+                }
+            }
+            buf = t;
+            break;
+        }
+        case 0x1: buf.fill(0); break;
+        default: break; // other modes: no filtering
+    }
+
+    const out = new Uint8Array(0xE00);
+    for (let y = 0; y < CAMERA_H; y++) {
+        for (let x = 0; x < W; x++) {
+            const v = buf[(y + 4) * W + x] + 128;
+            const base = 6 + ((y & 3) * 4 + (x & 3)) * 3;
+            const c = v < regs[base] ? 0 : v < regs[base + 1] ? 1 : v < regs[base + 2] ? 2 : 3;
+            const color = 3 - c; // brighter = lower colour number
+            const o = ((y >> 3) * 16 + (x >> 3)) * 16 + (y & 7) * 2;
+            const bit = 0x80 >> (x & 7);
+            if (color & 1) out[o] |= bit;
+            if (color & 2) out[o + 1] |= bit;
+        }
+    }
+    return out;
+}
+
+class PocketCamera {
+    constructor(mmu) { this.mmu = mmu; this.regs = new Uint8Array(0x36); this.capRegs = new Uint8Array(0x36); this.load(undefined); }
+    ramSize(header) { return header || 131072; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.bank; }
+
+    writeRom(addr, val) {
+        if (addr < 0x2000) this.ramEnabled = (val & 0x0F) === 0x0A;
+        else if (addr < 0x4000) { this.bank = val & 0x3F; this.mmu.updateBanks(); }
+        else if (addr < 0x6000) {
+            this.regsMapped = (val & 0x10) !== 0;
+            if (!this.regsMapped) this.ramBank = val & 0x0F;
+        }
+    }
+
+    busy() { this.poll(); return (this.regs[0] & 1) !== 0; }
+
+    readRam(addr) {
+        if (this.regsMapped) {
+            if ((addr & 0x7F) !== 0) return 0x00; // write-only registers
+            this.poll();
+            return this.regs[0];
+        }
+        if (this.busy()) return 0x00;
+        const i = ramIndex(this.mmu.eram, this.ramBank, addr);
+        return i < 0 ? 0xFF : this.mmu.eram[i];
+    }
+
+    writeRam(addr, val) {
+        if (this.regsMapped) {
+            const r = addr & 0x7F;
+            if (r === 0) this.writeTrigger(val & 7);
+            else if (r < 0x36) this.regs[r] = val;
+            return;
+        }
+        if (!this.ramEnabled || this.busy()) return;
+        const i = ramIndex(this.mmu.eram, this.ramBank, addr);
+        if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
+    }
+
+    writeTrigger(v) {
+        const wasBusy = this.busy();
+        if ((v & 1) && !wasBusy) {
+            this.capRegs.set(this.regs);
+            this.capRegs[0] = v;
+            const exposure = (this.regs[2] << 8) | this.regs[3];
+            const mcycles = 32446 + ((this.regs[1] & 0x80) ? 0 : 512) + 16 * exposure;
+            const ds = this.mmu.ioHandler && this.mmu.ioHandler.doubleSpeed;
+            this.busyUntil = this.mmu.now() + mcycles * 1000 / 1048576 / (ds ? 2 : 1);
+        }
+        // writing 0 to bit 0 stops a running capture (the image is not written)
+        this.regs[0] = v;
+    }
+
+    /** Finish a capture whose time is up: write the picture to RAM bank 0. */
+    poll() {
+        if (!(this.regs[0] & 1) || this.mmu.now() < this.busyUntil) return;
+        const img = cameraProcess(this.captureSource(), this.capRegs);
+        const e = this.mmu.eram;
+        if (e.length >= 0x100 + img.length) { e.set(img, 0x100); this.mmu.ramDirty = true; }
+        this.regs[0] &= ~1;
+    }
+
+    /**
+     * mmu.cameraSource: a function returning a 128x112 greyscale Uint8Array (row-major,
+     * 0 = black .. 255 = white), or such an array itself. Missing/invalid: test pattern.
+     */
+    captureSource() {
+        let s = this.mmu.cameraSource;
+        try { if (typeof s === 'function') s = s(); } catch (e) { s = null; }
+        if (s && s.length >= CAMERA_W * CAMERA_H) return s;
+        return cameraTestPattern();
+    }
+
+    save() {
+        const left = (this.regs[0] & 1) ? Math.max(0, this.busyUntil - this.mmu.now()) : 0;
+        return {
+            ramEnabled: this.ramEnabled, bank: this.bank, ramBank: this.ramBank, regsMapped: this.regsMapped,
+            regs: Array.from(this.regs), capRegs: Array.from(this.capRegs), busyLeft: left,
+        };
+    }
+
+    load(d) {
+        d = d || {};
+        this.ramEnabled = !!d.ramEnabled;
+        this.bank = num(d.bank, 1) & 0x3F;
+        this.ramBank = num(d.ramBank, 0) & 0x0F;
+        this.regsMapped = !!d.regsMapped;
+        this.regs.fill(0); this.capRegs.fill(0);
+        if (Array.isArray(d.regs)) for (let i = 0; i < 0x36 && i < d.regs.length; i++) this.regs[i] = d.regs[i];
+        if (Array.isArray(d.capRegs)) for (let i = 0; i < 0x36 && i < d.capRegs.length; i++) this.capRegs[i] = d.capRegs[i];
+        this.regs[0] &= 7;
+        this.busyUntil = this.mmu.now() + Math.max(0, num(d.busyLeft, 0));
+    }
+}
+
+// ----------------------------------------------------------------------------
+// MMM01 (Pan Docs): starts "unmapped" with the last 32 KiB of the ROM (the menu) at
+// 0000-7FFF. Registers extend the MBC1 ones; the extra bits can only be written until
+// bit 6 of 0000 ("mapping enable") is set, after which the selected game sees an MBC1.
+//  0000: RAM enable (0-3), RAM bank mask (4-5), map (6)
+//  2000: ROM bank low (0-4, bits set in the ROM bank mask are write-protected; bit 0 never),
+//        ROM bank mid (5-6)
+//  4000: RAM bank low (0-1, protected by the RAM bank mask), RAM bank high (2-3),
+//        ROM bank high (4-5), MBC1 mode write disable (6)
+//  6000: MBC1 mode (0), ROM bank mask (2-5 = mask of bank bits 1-4), multiplex (6)
+// ----------------------------------------------------------------------------
+class MMM01 {
+    constructor(mmu) { this.mmu = mmu; this.load(undefined); }
+    ramSize(header) { return header; }
+    reset() { this.load(undefined); }
+
+    lowEff() { // bank 0 of the game (unmasked bits all 0) maps bank 1, like MBC1
+        return (this.romLow & ~this.romMask & 0x1F) === 0 ? this.romLow | 1 : this.romLow;
+    }
+
+    bank0() {
+        if (!this.mapped) return Math.max(0, this.mmu.romBankCount - 2);
+        const mid = this.multiplex ? (this.mode ? this.ramLow : this.ramLow & this.ramMask) : this.romMid;
+        return (this.romLow & this.romMask) | (mid << 5) | (this.romHigh << 7);
+    }
+
+    romBank() {
+        if (!this.mapped) return this.mmu.romBankCount - 1;
+        const mid = this.multiplex ? this.ramLow : this.romMid;
+        return this.lowEff() | (mid << 5) | (this.romHigh << 7);
+    }
+
+    ramBankNum() {
+        if (this.multiplex) return this.romMid | (this.ramHigh << 2);
+        const low = this.mode ? this.ramLow : this.ramLow & this.ramMask;
+        return low | (this.ramHigh << 2);
+    }
+
+    writeRom(addr, val) {
+        if (addr < 0x2000) {
+            this.ramEnabled = (val & 0x0F) === 0x0A;
+            if (!this.mapped) {
+                this.ramMask = (val >> 4) & 3;
+                this.mapped = (val & 0x40) !== 0;
+            }
+        } else if (addr < 0x4000) {
+            this.romLow = (this.romLow & this.romMask) | (val & 0x1F & ~this.romMask);
+            if (!this.mapped) this.romMid = (val >> 5) & 3;
+        } else if (addr < 0x6000) {
+            this.ramLow = (this.ramLow & this.ramMask) | (val & 3 & ~this.ramMask);
+            if (!this.mapped) {
+                this.ramHigh = (val >> 2) & 3;
+                this.romHigh = (val >> 4) & 3;
+                this.modeLock = (val & 0x40) !== 0;
+            }
+        } else {
+            if (!this.modeLock) this.mode = val & 1;
+            if (!this.mapped) {
+                this.romMask = ((val >> 2) & 0x0F) << 1;
+                this.multiplex = (val & 0x40) !== 0;
+            }
+        }
+        this.mmu.updateBanks();
+    }
+
+    readRam(addr) {
+        if (!this.ramEnabled) return 0xFF;
+        const i = ramIndex(this.mmu.eram, this.ramBankNum(), addr);
+        return i < 0 ? 0xFF : this.mmu.eram[i];
+    }
+
+    writeRam(addr, val) {
+        if (!this.ramEnabled) return;
+        const i = ramIndex(this.mmu.eram, this.ramBankNum(), addr);
+        if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
+    }
+
+    save() {
+        return {
+            mapped: this.mapped, ramEnabled: this.ramEnabled, romLow: this.romLow, romMid: this.romMid,
+            romHigh: this.romHigh, romMask: this.romMask, ramLow: this.ramLow, ramHigh: this.ramHigh,
+            ramMask: this.ramMask, mode: this.mode, modeLock: this.modeLock, multiplex: this.multiplex,
+        };
+    }
+
+    load(d) {
+        d = d || {};
+        this.mapped = !!d.mapped;
+        this.ramEnabled = !!d.ramEnabled;
+        this.romLow = num(d.romLow, 0) & 0x1F;
+        this.romMid = num(d.romMid, 0) & 3;
+        this.romHigh = num(d.romHigh, 0) & 3;
+        this.romMask = num(d.romMask, 0) & 0x1E;
+        this.ramLow = num(d.ramLow, 0) & 3;
+        this.ramHigh = num(d.ramHigh, 0) & 3;
+        this.ramMask = num(d.ramMask, 0) & 3;
+        this.mode = num(d.mode, 0) & 1;
+        this.modeLock = !!d.modeLock;
+        this.multiplex = !!d.multiplex;
+    }
+}
+
+/** MMM01 ROMs carry the real header in the last 32 KiB: its offset, or 0. */
+function mmm01HeaderBase(rom) {
+    const n = rom.length;
+    if (n <= 0x8000) return 0;
+    const base = n - 0x8000;
+    const t = rom[base + 0x147];
+    if (t < 0x0B || t > 0x0D) return 0;
+    for (let i = 0x104; i < 0x134; i++) if (rom[base + i] !== rom[i]) return 0; // same logo
+    return base;
+}
+
+/** Mapper object for cartridge type byte `type`, or null (handled by the MMU itself). */
+function createMapper(type, mmu) {
+    switch (type) {
+        case 0x22: return new MBC7(mmu);
+        case 0xFF: return new HuC1(mmu);
+        case 0xFE: return new HuC3(mmu);
+        case 0xFC: return new PocketCamera(mmu);
+        case 0x0B: case 0x0C: case 0x0D: return new MMM01(mmu);
+        default: return null;
+    }
+}
+
+/** mmu.mbcType values for the mappers above (for logs and savestates). */
+const MAPPER_MBC_TYPE = { 0x22: 7, 0xFF: 0xC1, 0xFE: 0xC3, 0xFC: 0xCA, 0x0B: 0x0B, 0x0C: 0x0B, 0x0D: 0x0B };
+
+return { MMU, MBC7, HuC1, HuC3, CAMERA_W, CAMERA_H, cameraTestPattern, cameraProcess, PocketCamera, MMM01, mmm01HeaderBase, createMapper, MAPPER_MBC_TYPE };
 })();
 
 // ---- js/ppu.js ----
@@ -1997,6 +3257,11 @@ const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREE
 // Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
 // Mode 3 length follows Pan Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn
 // on the line + the per-OBJ penalty (6..11 dots, see computeMode3Len), capped at 289.
+// That formula and a whole-line render are the fast path. The first pixel-affecting register
+// write during a line's pixel transfer switches that line to a dot-by-dot pixel FIFO/fetcher
+// model (beginSlow/runLine), which replays the line from its first dot and then follows the
+// writes, so mid-line changes land on the right pixels; LCDC/SCX/WX writes re-derive the mode-3
+// length from the model. Both paths agree exactly when nothing changes (see tests/ppu.test.mjs).
 // Set to false to get the old fixed 172/204 split (e.g. to bisect a timing regression).
 const VARIABLE_MODE3 = true;
 const LINE_DOTS = 456;
@@ -2011,10 +3276,68 @@ const LY153_DOTS = 4;
 const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
 // LY reads the next line number this many dots before the end of HBlank.
 const LY_EARLY_DOTS = 4;
-// Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
-// the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
-// OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
-const PIXEL_DOT_OFFSET = 12;
+// Line 0 (after VBlank): the mode 2 STAT request comes this many dots into the line rather
+// than at its start as on lines 1-143, while its time relative to VBlank stays the same
+// (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
+const LINE0_EARLY = 4;
+// ---- Mode 3 dot model (see runLine) ----------------------------------------
+// Lines on which no pixel-affecting register changes during mode 3 are drawn in one go when
+// mode 3 ends (fast path, renderRange). The first such write in mode 3 switches the line to
+// a dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
+// output, run lazily up to the dot of each write. Both give the same picture and the same
+// mode 3 length for a line without writes. Dot numbers below are in units of this.cycles
+// during mode 3 (a CPU write is seen at the end of its M-cycle).
+// First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
+// PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
+// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0.
+const PX0 = 15;
+const END_LAG = PX0 + 160 - MODE3_MIN;
+// The line is completed (drawn, window line counter advanced) this many dots into mode 0, so
+// writes during the last pixels (up to END_LAG + 3 dots after mode 0 started) still count.
+const LINE_TAIL = 8;
+// BG fetcher: tile map read, tile data low and high read this many dots after the FIFO
+// was (re)filled; the fetched tile can be pushed FETCH_DOTS dots after the fetch started.
+const F_MAP = 0, F_LO = 2, F_HI = 4, FETCH_DOTS = 6;
+const CGB_DATA_LATE = 1; // CGB: tile data reads one dot later
+// Object fetch: tile data low/high read when this many stall dots are left.
+const OBJ_LO_AT = 2, OBJ_HI_AT = 0;
+// Write latencies (dots after the write's M-cycle end at which the new value is first used).
+const LAT_LCDC = 0, LAT_SCROLL = 0, LAT_PAL = 0, LAT_WIN = 1;
+const CGB_LAT_EXTRA = 2; // CGB: LCDC/scroll/window register writes reach the PPU later
+// Bit-reversed bytes (horizontal flip of a tile row)
+const REV8 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+    let r = 0;
+    for (let b = 0; b < 8; b++) if (i & (1 << b)) r |= 0x80 >> b;
+    REV8[i] = r;
+}
+
+function newLineModel() {
+    return {
+        slow: false,   // current line rendered by the dot model
+        dot: 0,        // next dot to simulate
+        lx: 0,         // X of the next pixel popped from the BG FIFO (< 0: discarded)
+        fifoN: 0,      // pixels left in the BG FIFO (one tile)
+        p: 0,          // dot at which the FIFO was last (re)filled / the fetcher restarted
+        stage: 0,      // fetcher: 0 = map read due, 1 = low, 2 = high, 3 = tile ready
+        lo: 0, hi: 0, attr: 0,                  // tile in the FIFO
+        fTile: 0, fAttr: 0, fLo: 0, fHi: 0, fRow: 0, fWin: false, // tile being fetched
+        stall: 0,      // dots left of an object fetch stall
+        sprPend: -1,   // object being fetched
+        oLo: 0, oHi: 0, // its tile data
+        sprIdx: 0,     // next object in X order
+        tileUsed: false, x0Used: false, drawn: false,
+        outLcdc: 0,    // LCDC as seen by the pixel mixer (one dot late)
+        win: false,    // fetcher in window mode
+        winX: 0, bgX: 0, winCount: 0,
+        winLx: 0,      // X at which the window was last activated
+        end: -1,       // dot after the last pixel
+        ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
+        oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
+        oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
+        oIdx: new Uint8Array(176),   // OAM offset (CGB priority)
+    };
+}
 // OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
 // The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
 // cycles 0..3 -> row 1 (row 0 is never corrupted); blargg oam_bug 4/5 pin this down.
@@ -2060,6 +3383,7 @@ class PPU {
         this.frameComplete = false;
         this.statLine = false; // STAT interrupt line (for rising-edge detection)
         this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
+        this.hblankExtra = 0;     // line 0: HBlank is LINE0_EARLY dots longer
 
         // DMG shades -> RGB (single place to change the look)
         this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
@@ -2085,9 +3409,10 @@ class PPU {
         this.penOrder = new Uint8Array(10);   // scratch for computeMode3Len
         this.penSeen = new Int16Array(10);
 
-        // Incremental line state
-        this.lineX = 0;            // pixels of the current line already drawn (0..160)
+        // Line state
         this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
+        this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
+        this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
         this.mode3Len = MODE3_MIN; // length of the current line's mode 3
         this.winTriggered = false; // window drawn on the current line
         this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
@@ -2148,8 +3473,9 @@ class PPU {
         this.cycles = 0;
         this.mode = 2;
         this.mode3Len = MODE3_MIN;
-        this.lineX = 0;
         this.lineScx7 = 0;
+        this.lm.slow = false;
+        this.linePending = false;
         this.winTriggered = false;
         this.lyWrapped = false;
         this.lcdOnLine = false;
@@ -2157,14 +3483,37 @@ class PPU {
         this.stat = 0x80 | 2;       // writable bits clear, mode 2
         this.statLine = false;
         this.earlyOamIrq = false;
+        this.hblankExtra = 0;
         this.updateLycFlag();
         this.updateStatLine(false);
 
         this.rebuildAllPalettes();
+        this.bootVram();
 
         // Blank screen (light shade of the DMG palette)
         this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
         if (this.ctx) this.renderFrame();
+    }
+
+    // VRAM as the boot ROM leaves it (the boot ROM itself is not run): the ® tile ($8190,
+    // tile $19; on DMG and CGB) and, on DMG, the logo decompressed from the cartridge header
+    // into tiles 1-24 plus its tile map. Only done for a cartridge that carries the logo.
+    bootVram() {
+        const rom = this.mmu.rom, vram = this.mmu.vram;
+        if (!rom || rom.length < 0x150 || rom[0x104] !== 0xCE || rom[0x105] !== 0xED || !vram) return;
+        const reg = [0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C];
+        for (let r = 0; r < 8; r++) { vram[0x190 + r * 2] = reg[r]; vram[0x191 + r * 2] = 0; }
+        if (this.mmu.cgbHardware) return;
+        const dbl = (n) => { let v = 0; for (let b = 0; b < 4; b++) if (n & (1 << b)) v |= 3 << (b * 2); return v; };
+        let a = 0x10;
+        for (let i = 0; i < 48; i++) {
+            const v = rom[0x104 + i];
+            for (const n of [v >> 4, v & 15]) {
+                for (let k = 0; k < 2; k++) { vram[a] = dbl(n); vram[a + 1] = 0; a += 2; }
+            }
+        }
+        for (let i = 0; i < 12; i++) { vram[0x1904 + i] = i + 1; vram[0x1924 + i] = i + 13; }
+        vram[0x1910] = 0x19;
     }
 
     // ---- Palette caches ------------------------------------------------
@@ -2239,7 +3588,7 @@ class PPU {
     // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
     inLyEarly() {
         return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
-            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len - LY_EARLY_DOTS;
+            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra - LY_EARLY_DOTS;
     }
 
     // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
@@ -2280,7 +3629,8 @@ class PPU {
     // kind: 0 = write, 1 = read, 2 = read during increment/decrement.
     oamBug(kind) {
         if (this.mode !== 2 || !(this.lcdc & 0x80) || this.mmu.cgbMode || this.mmu.cgbHardware) return;
-        const row = (this.cycles >> 2) + OAM_BUG_ROW_OFFSET;
+        // (line 0: the scan keeps its timing relative to the STAT request, see LINE0_EARLY)
+        const row = ((this.cycles - this.hblankExtra) >> 2) + OAM_BUG_ROW_OFFSET;
         if (row < 1 || row > 19) return; // row 0 (objects 0 and 1) is never corrupted
         const oam = this.mmu.oam;
         const r = row << 3, p = r - 8;
@@ -2311,8 +3661,8 @@ class PPU {
         for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
     }
 
-    // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
-    // part of the current line up to "now" is drawn with the old value.
+    // Registers that affect pixels call m3Sync() (via inPx()) BEFORE the new value is applied
+    // during pixel transfer, so the dot model has drawn the line up to "now" with the old value.
     //
     // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU to the end
     // of the M-cycle doing the access before every VRAM/OAM/IO access, so `this.cycles` is
@@ -2321,11 +3671,15 @@ class PPU {
     writeByte(addr, val) {
         switch (addr) {
             case 0xFF40: {
-                if (this.mode === 3) this.catchUp();
+                const m3 = this.inPx() && val !== this.lcdc && (this.lcdc & 0x80) !== 0;
+                if (m3) this.m3Sync(LAT_LCDC);
+                if (this.linePending && !(val & 0x80)) this.flushLine(); // LCD off: complete the line
                 const wasOn = (this.lcdc & 0x80) !== 0;
                 this.lcdc = val;
                 const isOn = (val & 0x80) !== 0;
+                if (m3 && isOn) this.m3Retime();
                 if (wasOn && !isOn) {
+                    this.lm.slow = false; // the partly drawn line stays as it is
                     // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
                     // flag keeps its last value (no comparisons while off; mooneye
                     // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
@@ -2337,6 +3691,7 @@ class PPU {
                     this.windowEnableLatch = false;
                     this.updateStatLine(false);
                     this.earlyOamIrq = false;
+                    this.hblankExtra = 0;
                     this.lyWrapped = false;
                     this.lcdOnLine = false;
                 } else if (!wasOn && isOn) {
@@ -2348,6 +3703,7 @@ class PPU {
                     this.lyWrapped = false;
                     this.lcdOnLine = true;
                     this.mode3Len = MODE3_MIN;
+                    this.lm.slow = false;
                     this.enter(0, 0);
                 }
                 break;
@@ -2356,8 +3712,15 @@ class PPU {
                 this.stat = (this.stat & 0x07) | (val & 0x78);
                 this.updateStatLine(true);
                 break;
-            case 0xFF42: if (this.mode === 3) this.catchUp(); this.scy = val; break;
-            case 0xFF43: if (this.mode === 3) this.catchUp(); this.scx = val; break;
+            case 0xFF42: if (this.inPx() && val !== this.scy) this.m3Sync(LAT_SCROLL); this.scy = val; break;
+            case 0xFF43:
+                if (this.inPx() && val !== this.scx) {
+                    this.m3Sync(LAT_SCROLL);
+                    this.scx = val;
+                    if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
+                }
+                this.scx = val;
+                break;
             case 0xFF44: break;
             case 0xFF45:
                 this.lyc = val;
@@ -2366,15 +3729,28 @@ class PPU {
                     this.updateStatLine(true);
                 }
                 break;
-            case 0xFF47: if (this.mode === 3) this.catchUp(); this.bgp = val; this.updateDmgPalette(0); break;
-            case 0xFF48: if (this.mode === 3) this.catchUp(); this.obp0 = val; this.updateDmgPalette(1); break;
-            case 0xFF49: if (this.mode === 3) this.catchUp(); this.obp1 = val; this.updateDmgPalette(2); break;
-            case 0xFF4A: if (this.mode === 3) this.catchUp(); this.wy = val; break;
-            case 0xFF4B: if (this.mode === 3) this.catchUp(); this.wx = val; break;
+            case 0xFF47:
+                if (this.inPx() && val !== this.bgp) this.m3PalWrite(0, val);
+                this.bgp = val; this.updateDmgPalette(0); break;
+            case 0xFF48:
+                if (this.inPx() && val !== this.obp0) this.m3PalWrite(1, val);
+                this.obp0 = val; this.updateDmgPalette(1); break;
+            case 0xFF49:
+                if (this.inPx() && val !== this.obp1) this.m3PalWrite(2, val);
+                this.obp1 = val; this.updateDmgPalette(2); break;
+            case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(LAT_WIN); this.wy = val; break;
+            case 0xFF4B:
+                if (this.inPx() && val !== this.wx) {
+                    this.m3Sync(LAT_WIN);
+                    this.wx = val;
+                    this.m3Retime();
+                }
+                this.wx = val;
+                break;
 
             case 0xFF68: this.bgpi = val; break;
             case 0xFF69: {
-                if (this.mode === 3) this.catchUp();
+                if (this.inPx()) this.m3Sync(LAT_PAL, false);
                 const i = this.bgpi & 0x3F;
                 this.cgbBgPal[i] = val;
                 this.updateCgbEntry(false, i);
@@ -2383,7 +3759,7 @@ class PPU {
             }
             case 0xFF6A: this.obpi = val; break;
             case 0xFF6B: {
-                if (this.mode === 3) this.catchUp();
+                if (this.inPx()) this.m3Sync(LAT_PAL, false);
                 const i = this.obpi & 0x3F;
                 this.cgbObjPal[i] = val;
                 this.updateCgbEntry(true, i);
@@ -2472,6 +3848,10 @@ class PPU {
                     if (this.mmu.cgbMode) this.mmu.stepHDMA(); // HBlank DMA
                     break;
                 case 0: { // HBlank (376 - mode3Len cycles)
+                    if (this.linePending) {
+                        if (this.cycles < LINE_TAIL) return;
+                        this.flushLine();
+                    }
                     if (this.lcdOnLine) { // first line after LCD on: no OAM scan
                         if (this.cycles < LCD_ON_MODE0_DOTS) return;
                         this.cycles -= LCD_ON_MODE0_DOTS;
@@ -2479,7 +3859,7 @@ class PPU {
                         this.startMode3();
                         break;
                     }
-                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len;
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
                     if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
                         // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
                         this.earlyOamIrq = true;
@@ -2487,6 +3867,7 @@ class PPU {
                     }
                     if (this.cycles < len) return;
                     this.cycles -= len;
+                    this.hblankExtra = 0;
                     const ly = this.ly + 1;
                     if (ly >= 144) {
                         // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
@@ -2520,6 +3901,10 @@ class PPU {
                         this.lyWrapped = false;
                         this.windowLine = 0;
                         this.windowEnableLatch = (this.wy === 0);
+                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+                        // HBlank is longer by as much, so line 1 starts on time.
+                        this.cycles += LINE0_EARLY;
+                        this.hblankExtra = LINE0_EARLY;
                         this.enter(0, 2);
                     } else {
                         this.enter(this.ly + 1, 1);
@@ -2543,7 +3928,7 @@ class PPU {
             case 2: r = MODE2_DOTS - this.cycles; break;
             case 3: r = this.mode3Len - this.cycles; break;
             case 0:
-                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles;
+                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
                 if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
                 break;
             default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
@@ -2554,28 +3939,291 @@ class PPU {
     // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
     startMode3() {
         this.setMode(3);
-        this.lineX = 0;
+        this.lm.slow = false;
         this.lineScx7 = this.scx & 7;
         this.winTriggered = false;
         this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
     }
 
-    // Draw the current line up to the pixel the beam has reached ("now" = this.cycles).
-    catchUp() {
-        if (this.mode !== 3) return;
-        let x = this.cycles - PIXEL_DOT_OFFSET - this.lineScx7;
-        if (x <= this.lineX) return;
-        if (x > 160) x = 160;
-        this.renderRange(this.lineX, x);
-        this.lineX = x;
+    // End of mode 3: the line is completed LINE_TAIL dots later (flushLine).
+    finishLine() {
+        this.linePending = true;
     }
 
-    // End of mode 3: draw the rest of the line, advance the window line counter.
-    finishLine() {
-        if (this.lineX < 160) this.renderRange(this.lineX, 160);
-        this.lineX = 160;
+    // Draw the line (fast path) or the rest of it (dot model), advance the window line counter.
+    flushLine() {
+        this.linePending = false;
+        const m = this.lm;
+        if (m.slow) {
+            this.runLine(0x7FFFFFFF, false);
+            m.slow = false;
+            if (m.winCount) this.windowLine++;
+            return;
+        }
+        this.renderRange(0, 160);
         if (this.winTriggered) this.windowLine++;
+    }
+
+    // ---- Mode 3 dot model -------------------------------------------------
+
+    // Pixel transfer in progress: mode 3, or the start of mode 0 before the line is completed.
+    inPx() {
+        return this.mode === 3 || this.linePending;
+    }
+
+    // A pixel-affecting register is about to change during pixel transfer: switch the line to
+    // the dot model (the registers have not changed since mode 3 started, so it can start
+    // from dot 0) and run it up to the dot at which the new value is first used.
+    m3Sync(lat, fetchReg = true) {
+        if (!(this.lcdc & 0x80)) return;
+        if (!this.lm.slow) this.beginSlow();
+        if (fetchReg && this.mmu.cgbHardware) lat += CGB_LAT_EXTRA;
+        this.runLine((this.mode === 3 ? this.cycles : this.mode3Len + this.cycles) + lat, false);
+    }
+
+    // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
+    // palette reads as old | new.
+    m3PalWrite(which, val) {
+        this.m3Sync(LAT_PAL, false);
+        if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
+        const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
+        if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
+        this.updateDmgPalette(which);
+        this.runLine(this.lm.dot + 1, false);
+    }
+
+    // After an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    m3Retime() {
+        if (!this.lm.slow || this.mode !== 3) return;
+        const m = this.lm;
+        const snap = Object.assign({}, m);
+        this.runLine(0x7FFFFFFF, true);
+        const end = m.end, drawn = m.drawn;
+        Object.assign(m, snap);
+        let len = end - END_LAG - (drawn ? 3 : 0);
+        if (len > MODE3_MAX) len = MODE3_MAX;
+        this.mode3Len = len;
+    }
+
+    beginSlow() {
+        const m = this.lm;
+        m.slow = true;
+        m.dot = 0;
+        m.lx = -8 - this.lineScx7;
+        m.fifoN = 0;
+        m.p = PX0 - 8 - FETCH_DOTS; // dummy tile is pushed at PX0 - 8
+        m.stage = 3;
+        m.lo = m.hi = m.attr = 0;
+        m.fTile = m.fAttr = m.fLo = m.fHi = m.fRow = 0;
+        m.fWin = false;
+        m.stall = 0;
+        m.sprPend = -1;
+        m.sprIdx = 0;
+        m.tileUsed = m.x0Used = m.drawn = false;
+        m.outLcdc = this.lcdc;
+        m.win = false;
+        m.winX = m.bgX = m.winCount = 0;
+        m.end = -1;
+        m.oCol.fill(0);
+        // objects in X order, ties by OAM index (spO is in OAM order)
+        const ord = m.ord, spX = this.spX, n = this.spCount;
+        for (let i = 0; i < n; i++) {
+            let j = i - 1;
+            while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
+            ord[j + 1] = i;
+        }
+    }
+
+    // Run the dot model of the current line for dots [m.dot, until). dry: timing only (no
+    // VRAM reads, no output, windowLine untouched); the caller restores the state.
+    runLine(until, dry) {
+        const m = this.lm;
+        const spX = this.spX, ord = m.ord, count = this.spCount;
+        const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
+        let d = m.dot;
+        for (; d < until && m.lx < 160; d++) {
+            const lcdc = this.lcdc;
+            const outLcdc = mixLag ? m.outLcdc : lcdc;
+            m.outLcdc = lcdc;
+            if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
+                if (m.stage < 3) this.lmFetch(d, dry);
+                const st = --m.stall;
+                if (!dry) {
+                    if (st === OBJ_LO_AT) m.oLo = this.lmObjByte(m.sprPend, 0);
+                    else if (st === OBJ_HI_AT) m.oHi = this.lmObjByte(m.sprPend, 1);
+                    if (st === 0) this.lmObject(m.sprPend);
+                }
+                continue;
+            }
+            // Window: starts when the next pixel is at WX - 7; the fetcher restarts.
+            if (!m.win && (lcdc & 0x20) && this.windowEnableLatch && m.lx === this.wx - 7) {
+                m.win = true;
+                if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
+                m.winLx = m.lx;
+                m.winX = 0;
+                m.fifoN = 0;
+                m.p = d;
+                m.stage = 0;
+            }
+            if (m.fifoN === 0 && m.stage === 3 && d >= m.p + FETCH_DOTS) {
+                if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
+                    m.lx = -8 - (this.scx & 7);
+                    if (!dry) this.lineScx7 = this.scx & 7;
+                }
+                m.lo = m.fLo; m.hi = m.fHi; m.attr = m.fAttr;
+                m.fifoN = 8;
+                m.p = d;
+                m.stage = 0;
+                m.tileUsed = false;
+            }
+            if (m.stage < 3) this.lmFetch(d, dry);
+            if (m.fifoN === 0) continue; // waiting for the fetcher
+            // WX matching again while the window is shown, at the start of a window tile:
+            // one pixel of colour 0 is inserted.
+            if (m.win && m.fifoN === 8 && m.lx === this.wx - 7 && m.lx !== m.winLx && (lcdc & 0x20)) {
+                const x = m.lx++;
+                if (!dry) this.lmPixel(x, -1, outLcdc);
+                if (m.lx === 160) m.end = d + 1;
+                continue;
+            }
+            // Objects starting at this pixel
+            while (m.sprIdx < count && spX[ord[m.sprIdx]] < m.lx) m.sprIdx++;
+            if (m.sprIdx < count && spX[ord[m.sprIdx]] === m.lx) {
+                const s = ord[m.sprIdx++];
+                if (lcdc & 0x02) {
+                    let st;
+                    if (m.lx === -8) { // OAM X = 0
+                        st = m.x0Used ? 6 : 11;
+                        m.x0Used = true;
+                    } else {
+                        const j = 8 - m.fifoN;
+                        st = (m.tileUsed || j >= 5) ? 6 : 11 - j;
+                        m.tileUsed = true;
+                    }
+                    m.stall = st - 1;
+                    m.sprPend = s;
+                    m.drawn = true;
+                    continue;
+                }
+            }
+            // Pop one pixel. The mixer sees LCDC one dot late.
+            const i = 8 - m.fifoN--;
+            const x = m.lx++;
+            if (!dry) this.lmPixel(x, i, outLcdc);
+            if (m.lx === 160) m.end = d + 1;
+        }
+        m.dot = d;
+    }
+
+    // BG/window fetcher steps due at dot d.
+    lmFetch(d, dry) {
+        const m = this.lm;
+        const j = d - m.p;
+        const lcdc = this.lcdc;
+        const mmu = this.mmu;
+        const vram = mmu.vram;
+        if (m.stage === 0) {
+            if (j < F_MAP) return;
+            m.stage = 1;
+            if (m.win && !(lcdc & 0x20)) m.win = false; // window switched off: back to BG
+            m.fWin = m.win;
+            if (dry) return;
+            let a;
+            if (m.win) {
+                const wl = this.windowLine;
+                a = ((lcdc & 0x40) ? 0x1C00 : 0x1800) + (((wl >> 3) & 0x1F) << 5) + (m.winX++ & 0x1F);
+                m.fRow = wl & 7;
+            } else {
+                const y = (this.ly + this.scy) & 0xFF;
+                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (((this.scx >> 3) + m.bgX++) & 0x1F);
+                m.fRow = y & 7;
+            }
+            m.fTile = vram[a];
+            m.fAttr = mmu.cgbMode ? vram[a + 0x2000] : 0;
+        }
+        if (m.stage === 1 || m.stage === 2) {
+            const hiStep = m.stage === 2;
+            if (j < (hiStep ? F_HI : F_LO) + (mmu.cgbHardware ? CGB_DATA_LATE : 0)) return;
+            m.stage++;
+            if (dry) return;
+            let row = m.fRow;
+            if (!m.fWin && !mmu.cgbHardware) row = (this.ly + this.scy) & 7; // DMG: SCY read per step
+            const attr = m.fAttr;
+            if (attr & 0x40) row = 7 - row;
+            const t = m.fTile;
+            let a = (lcdc & 0x10) ? (t << 4) : (0x1000 + (((t ^ 0x80) - 0x80) << 4));
+            a += (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0);
+            let v = vram[a];
+            if (attr & 0x20) v = REV8[v];
+            if (hiStep) m.fHi = v; else m.fLo = v;
+            if (hiStep) return;
+            if (j >= F_HI) this.lmFetch(d, dry);
+        }
+    }
+
+    // Object tile data read (hi: 0 = low bitplane, 1 = high), with the OBJ size as of now.
+    lmObjByte(s, hi) {
+        const mmu = this.mmu;
+        const o = this.spO[s];
+        const attr = mmu.oam[o + 3];
+        const h16 = (this.lcdc & 0x04) !== 0;
+        let t = mmu.oam[o + 2];
+        let py = this.spRow[s] & (h16 ? 15 : 7);
+        if (attr & 0x40) py ^= h16 ? 15 : 7;
+        if (h16) t &= 0xFE;
+        const v = mmu.vram[((mmu.cgbMode && (attr & 0x08)) ? 0x2000 : 0) + (t << 4) + (py << 1) + hi];
+        return (attr & 0x20) ? REV8[v] : v;
+    }
+
+    // Object fetch done: merge its row into the object pixels ahead of the beam.
+    lmObject(s) {
+        const m = this.lm;
+        const mmu = this.mmu;
+        const cgb = !!mmu.cgbMode;
+        const o = this.spO[s];
+        const attr = mmu.oam[o + 3];
+        const b1 = m.oLo, b2 = m.oHi;
+        const a = (cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0)) | (attr & 0x80);
+        const cgbPrio = cgb && !(mmu.opri & 1);
+        const oCol = m.oCol, oAttr = m.oAttr, oIdx = m.oIdx;
+        const min = m.lx + 8;
+        let pos = this.spX[s] + 8;
+        for (let bit = 7; bit >= 0; bit--, pos++) {
+            if (pos < min) continue;
+            const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+            if (col === 0) continue;
+            if (oCol[pos] === 0 || (cgbPrio && o < oIdx[pos])) {
+                oCol[pos] = col; oAttr[pos] = a; oIdx[pos] = o;
+            }
+        }
+    }
+
+    // Output pixel x (< 0: discarded) from FIFO position i (-1: colour 0), mixing in the
+    // object pixel.
+    lmPixel(x, i, lcdc) {
+        const m = this.lm;
+        const oc = x >= -8 ? m.oCol[x + 8] : 0;
+        if (x < 0) { if (oc) m.oCol[x + 8] = 0; return; }
+        const cgb = !!this.mmu.cgbMode;
+        const bit = 7 - i;
+        let col = i < 0 ? 0 : ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
+        let color;
+        if (cgb) color = this.cgbBg32[((m.attr & 7) << 2) + col];
+        else if (lcdc & 0x01) color = this.dmgBg32[col];
+        else { col = 0; color = this.colors32[0]; }
+        if (oc) {
+            m.oCol[x + 8] = 0;
+            const oa = m.oAttr[x + 8];
+            if (!(lcdc & 0x02)) { /* objects switched off: fetched pixels are not shown */ }
+            else if ((cgb && !(lcdc & 0x01)) || col === 0 || !((cgb && (m.attr & 0x80)) || (oa & 0x80))) {
+                color = (cgb ? this.cgbObj32 : this.dmgObj32)[(oa & 0x7F) + oc];
+            }
+        }
+        const mask = this.sgbMask;
+        if (mask === 1) return;
+        if (mask === 2 || mask === 3) color = mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255);
+        this.pix32[this.ly * 160 + x] = color;
     }
 
     // OAM scan: first 10 objects on this line in OAM order, plus priority order.
@@ -2622,7 +4270,7 @@ class PPU {
         let winStart = 999;
         if ((lcdc & 0x20) && this.windowEnableLatch && wx <= 166) {
             len += 6;
-            winStart = wx < 7 ? 0 : wx - 7;
+            winStart = wx - 7; // < 0 for WX < 7: objects left of the screen see window tiles too
         }
         const count = this.spCount;
         if (count && (lcdc & 0x02)) {
@@ -2894,6 +4542,7 @@ class PPU {
             frameComplete: this.frameComplete,
             statLine: this.statLine,
             earlyOamIrq: this.earlyOamIrq,
+            hblankExtra: this.hblankExtra,
             windowLine: this.windowLine,
             windowEnableLatch: this.windowEnableLatch,
             sgbMask: this.sgbMask,
@@ -2904,8 +4553,9 @@ class PPU {
             sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
             // incremental line state (absent in older states)
             mode3Len: this.mode3Len,
-            lineX: this.lineX,
             lineScx7: this.lineScx7,
+            lm: this.lm.slow ? this.saveLineModel() : null,
+            linePending: this.linePending,
             winTriggered: this.winTriggered,
             lyWrapped: this.lyWrapped,
             lcdOnLine: this.lcdOnLine,
@@ -2915,9 +4565,27 @@ class PPU {
             spRow: Array.from(this.spRow.subarray(0, this.spCount)),
             spOrder: Array.from(this.spOrder.subarray(0, this.spCount)),
             // pixels of a partly drawn line (not otherwise part of the state)
-            linePixels: (this.mode === 3 && this.lineX > 0 && this.ly < 144)
-                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + this.lineX)) : null
+            linePixels: (this.lm.slow && this.lm.lx > 0 && this.ly < 144)
+                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + Math.min(160, this.lm.lx))) : null
         };
+    }
+
+    saveLineModel() {
+        const out = {};
+        for (const [k, v] of Object.entries(this.lm)) out[k] = ArrayBuffer.isView(v) ? Array.from(v) : v;
+        return out;
+    }
+
+    loadLineModel(data) {
+        const m = this.lm;
+        m.slow = false;
+        m.oCol.fill(0);
+        if (!data || typeof data !== 'object' || !this.inPx()) return;
+        for (const [k, v] of Object.entries(m)) {
+            if (!(k in data)) continue;
+            if (ArrayBuffer.isView(v)) { if (Array.isArray(data[k])) v.set(data[k].slice(0, v.length)); }
+            else if (typeof data[k] === typeof v) m[k] = data[k];
+        }
     }
 
     load(data) {
@@ -2941,6 +4609,7 @@ class PPU {
         this.cycles = data.cycles ?? 0;
         this.frameComplete = !!data.frameComplete;
         this.earlyOamIrq = !!data.earlyOamIrq; // absent in older states
+        this.hblankExtra = data.hblankExtra === LINE0_EARLY ? LINE0_EARLY : 0; // absent in older states
         this.windowLine = data.windowLine || 0;
         this.windowEnableLatch = !!data.windowEnableLatch;
         this.sgbMask = data.sgbMask || 0;
@@ -2956,9 +4625,10 @@ class PPU {
 
         this.lyWrapped = !!data.lyWrapped;
         this.lcdOnLine = !!data.lcdOnLine;
+        // absent in older states: their lines were completed when mode 3 ended
+        this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;
-            this.lineX = data.lineX || 0;
             this.lineScx7 = data.lineScx7 || 0;
             this.winTriggered = !!data.winTriggered;
             this.spH16 = !!data.spH16;
@@ -2971,13 +4641,17 @@ class PPU {
                 this.spOrder.set(data.spOrder.slice(0, n));
             }
             this.sprDone.fill(0);
-            if (this.mode === 3 && this.lineX > 0 && data.linePixels && this.ly < 144) {
-                this.pix32.set(data.linePixels.slice(0, this.lineX), this.ly * 160);
+            // Line model of a line with mid-mode-3 writes (states without it - including
+            // older ones split by the previous renderer - redraw the line when mode 3 ends).
+            this.loadLineModel(data.lm);
+            const drawn = this.lm.slow ? Math.min(160, Math.max(0, this.lm.lx)) : 0;
+            if (drawn > 0 && Array.isArray(data.linePixels) && this.ly < 144) {
+                this.pix32.set(data.linePixels.slice(0, drawn), this.ly * 160);
             }
         } else {
             // Old state: it was timed with the fixed 172/204 split; finish this line that way.
             this.mode3Len = MODE3_MIN;
-            this.lineX = 0;
+            this.lm.slow = false;
             this.lineScx7 = this.scx & 7;
             this.winTriggered = false;
             this.spCount = 0;
@@ -3002,6 +4676,40 @@ const DUTY_TABLE = [
     [1, 0, 0, 0, 0, 1, 1, 1],
     [0, 1, 1, 1, 1, 1, 1, 0]
 ];
+
+// Extra T-cycles before the first duty step after a pulse trigger
+const PULSE_START_DELAY = 8;
+const PULSE_RESTART_DELAY = 4;
+// NRx2 write while the channel is running (CGB-E behaviour, SameSuite channel_*_volume/nrx2_glitch):
+// the volume changes depending on the old and new register values (zombie mode).
+function envelopeWriteGlitch(ch, val) {
+    const oldInc = ch.envDir === 1, newInc = (val & 8) !== 0;
+    const oldPeriod = ch.envPeriod, newPeriod = val & 7;
+    let v = ch.vol;
+    if (newInc) {
+        if (oldPeriod === 0) v += 1; else if (!oldInc) v += 2;
+        if (!oldInc) v = 16 - v;
+    } else {
+        if (oldInc) v = 16 - v;
+        if (oldPeriod === 0 && newPeriod !== 0) v -= 1;
+    }
+    ch.vol = v & 15;
+    if (oldPeriod === 0 && newPeriod !== 0) {
+        // Enabling the envelope reloads its counter and makes the next even DIV-APU event tick it
+        ch.envTimer = newPeriod;
+        ch.envExtra = true;
+    }
+}
+
+// Cycles between a sweep update and the overflow check of the following calculation
+const SWEEP_CHECK_DELAY = 32;
+// Noise: minimum cycles from a trigger to the start of stage 1 (see NoiseChannel.trigger)
+const NOISE_START_LOOKAHEAD = 4;
+const NOISE_START_LOOKAHEAD_FAST = 8;
+const NOISE_RESTART_EXTRA = 8;
+const SWEEP_TRIGGER_CHECK_DELAY = 36;
+const SWEEP_OVERFLOW_DELAY = 4;
+const SWEEP_TRIGGER_LOCK = 12;
 
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
@@ -3045,6 +4753,8 @@ class APU {
         // Frame Sequencer
         this.fsTimer = 0;
         this.fsStep = 0;
+        this.fsSkip = false;
+        this.clk = 0; // cycles since power-on (aligns the noise channel's divider)
 
         // Channels
         this.ch1 = new PulseChannel(1);
@@ -3278,6 +4988,7 @@ class APU {
         const m = this.mmu;
         if (m && typeof m.cgbHardware === 'boolean') this.cgbMode = m.cgbHardware;
         else if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
+        this.ch1.delayedSweepCheck = this.cgbMode;
     }
 
     // Zeroes all NRxx registers, channel state and output routing.
@@ -3310,10 +5021,13 @@ class APU {
         this.clearRegisters();
         this.resetLengths(0, 0);
 
-        // The frame sequencer is clocked by DIV; the DIV counter starts at 0 in
-        // io.reset(), so starting this timer at 0 keeps them in phase.
-        this.fsTimer = 0;
+        // The frame sequencer is clocked by DIV: stay in phase with its counter
+        // (io.reset() sets the same phase when it runs after this).
+        const io = this.mmu && this.mmu.ioHandler;
+        this.fsTimer = io && typeof io.divCounter === 'number' ? io.divCounter & 0x1FFF : 0;
         this.fsStep = 0;
+        this.fsSkip = false;
+        this.clk = 0;
         this.enabled = true;
 
         // Clear buffers, accumulators and rate controller
@@ -3347,29 +5061,39 @@ class APU {
         // a single sample, so a step spanning several output samples would emit one
         // real sample followed by zeros (audible as rattling). 16 cycles is shorter
         // than one output sample at any realistic sample rate.
-        while (cycles > 16) {
-            this.step(16);
-            cycles -= 16;
+        // Chunks also end exactly at frame sequencer events, so every event happens
+        // at its exact cycle relative to channel state (PCM12/PCM34 reads see it).
+        while (cycles > 0) {
+            let n = cycles > 16 ? 16 : cycles;
+            const toFs = 8192 - this.fsTimer;
+            if (n > toFs) n = toFs;
+            const sc = this.ch1.sweepCheckTimer;
+            if (sc > 0 && n > sc) n = sc;
+            cycles -= n;
+            this.stepChunk(n);
         }
+    }
 
+    stepChunk(cycles) {
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
         // phase is preserved across power cycles.
         this.fsTimer += cycles;
         if (this.enabled) {
-            while (this.fsTimer >= 8192) {
-                this.fsTimer -= 8192;
-                this.stepFrameSequencer();
-            }
-
+            this.clk += cycles;
             // Accumulate integrated samples (Band-limited Synthesis)
             this.accum1 += this.ch1.step(cycles);
             this.accum2 += this.ch2.step(cycles);
             this.accum3 += this.ch3.step(cycles);
             this.accum4 += this.ch4.step(cycles);
+            if (this.ch1.sweepCheckTimer > 0) this.ch1.tickSweepCheck(cycles);
+            if (this.fsTimer >= 8192) {
+                this.fsTimer -= 8192;
+                this.stepFrameSequencer();
+            }
         } else {
             // Powered off: no sequencer clocks or channel stepping, output silence
-            if (this.fsTimer >= 8192) this.fsTimer %= 8192;
+            if (this.fsTimer >= 8192) this.fsTimer -= 8192;
             this.accum1 = 0; this.accum2 = 0; this.accum3 = 0; this.accum4 = 0;
         }
         this.accumCount += cycles;
@@ -3385,6 +5109,13 @@ class APU {
         }
     }
 
+    // DIV was written (or STOP executed): the divider counter restarts at 0, which is a
+    // falling edge of the DIV-APU bit if it was set (second half of the 8192-cycle period).
+    divReset() {
+        if (this.enabled && this.fsTimer >= 4096) this.stepFrameSequencer();
+        this.fsTimer = 0;
+    }
+
     stepFrameSequencer() {
         // Step 0: Length
         // Step 1: -
@@ -3394,6 +5125,9 @@ class APU {
         // Step 5: -
         // Step 6: Length, Sweep
         // Step 7: Vol Env
+
+        // Powered on while the DIV bit was set: the first event is skipped.
+        if (this.fsSkip) { this.fsSkip = false; return; }
 
         // fsStep is the step about to run (used by the NRx4 extra-clocking rules).
         const step = this.fsStep;
@@ -3416,6 +5150,13 @@ class APU {
         }
 
         this.fsStep = (this.fsStep + 1) % 8;
+
+        // Enabling an envelope on a running channel (NRx2 write) arms one extra tick on the next even event
+        if ((this.fsStep & 1) === 0) {
+            this.ch1.extraTickEnvelope();
+            this.ch2.extraTickEnvelope();
+            this.ch4.extraTickEnvelope();
+        }
     }
 
     queueSample() {
@@ -3611,13 +5352,19 @@ class APU {
         return 0xFF;
     }
 
+    // PCM12 (FF76) / PCM34 (FF77): current digital output (0-15) of the channels.
+    readPcm(addr) {
+        if (addr === 0xFF76) return this.ch1.getOutput() | (this.ch2.getOutput() << 4);
+        return this.ch3.getOutput() | (this.ch4.getOutput() << 4);
+    }
+
     // NRx4 length-enable / trigger bookkeeping shared by all channels.
     // Returns true when the channel should be triggered.
     // Extra length clocking: if the next frame sequencer step doesn't clock
     // length, enabling length (0 -> 1) clocks it once now, and a trigger that
     // reloads an expired counter with length enabled loads max - 1.
     writeLenTrigger(ch, val, maxLen) {
-        const extra = (this.fsStep & 1) !== 0;
+        const extra = (this.fsStep & 1) !== 0 || this.fsSkip;
         const wasEnabled = ch.lenEnabled;
         ch.lenEnabled = (val & 0x40) !== 0;
         if (extra && !wasEnabled && ch.lenEnabled && ch.len > 0) {
@@ -3650,19 +5397,19 @@ class APU {
             case 0xFF10: this.nr10 = val; this.ch1.updateSweep(val); break;
             case 0xFF11: this.nr11 = val; this.ch1.len = 64 - (val & 0x3F); this.ch1.duty = (val >> 6) & 3; break;
             case 0xFF12: this.nr12 = val; this.ch1.updateEnvelope(val); break;
-            case 0xFF13: this.nr13 = val; this.ch1.freq = (this.ch1.freq & 0x700) | val; break;
+            case 0xFF13: this.nr13 = val; this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
             case 0xFF14:
                 this.nr14 = val;
-                this.ch1.freq = (this.ch1.freq & 0x0FF) | ((val & 7) << 8);
+                this.ch1.setFreq((this.ch1.freq & 0x0FF) | ((val & 7) << 8));
                 if (this.writeLenTrigger(this.ch1, val, 64)) this.ch1.trigger(this.fsStep);
                 break;
 
             case 0xFF16: this.nr21 = val; this.ch2.len = 64 - (val & 0x3F); this.ch2.duty = (val >> 6) & 3; break;
             case 0xFF17: this.nr22 = val; this.ch2.updateEnvelope(val); break;
-            case 0xFF18: this.nr23 = val; this.ch2.freq = (this.ch2.freq & 0x700) | val; break;
+            case 0xFF18: this.nr23 = val; this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
             case 0xFF19:
                 this.nr24 = val;
-                this.ch2.freq = (this.ch2.freq & 0x0FF) | ((val & 7) << 8);
+                this.ch2.setFreq((this.ch2.freq & 0x0FF) | ((val & 7) << 8));
                 if (this.writeLenTrigger(this.ch2, val, 64)) this.ch2.trigger(this.fsStep);
                 break;
 
@@ -3683,7 +5430,7 @@ class APU {
             case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val); break;
             case 0xFF23:
                 this.nr44 = val;
-                if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep);
+                if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.clk);
                 break;
 
             case 0xFF24: this.nr50 = val; break;
@@ -3705,8 +5452,10 @@ class APU {
                     }
                 } else if (!this.enabled) { // Power on
                     this.enabled = true;
+                    this.clk = 0;
                     this.clearRegisters(); // duty positions and wave sample buffer start at 0
-                    this.fsStep = 0;       // next DIV-APU event is step 0
+                    this.fsStep = 0;       // next DIV-APU event is step 0 (but see fsSkip)
+                    this.fsSkip = this.fsTimer >= 4096; // DIV bit already set: the first event is skipped
                 }
                 this.nr52 = val & 0x80;
                 break;
@@ -3733,6 +5482,8 @@ class APU {
             rightEn: [...this.rightEn],
             fsTimer: this.fsTimer,
             fsStep: this.fsStep,
+            fsSkip: this.fsSkip,
+            clk: this.clk,
             ch1: this.ch1.save(),
             ch2: this.ch2.save(),
             ch3: this.ch3.save(),
@@ -3762,6 +5513,8 @@ class APU {
         this.updateMasks();
         this.fsTimer = data.fsTimer;
         this.fsStep = data.fsStep;
+        this.fsSkip = !!data.fsSkip;
+        this.clk = data.clk | 0;
         this.flush();
         if (data.ch1) this.ch1.load(data.ch1);
         if (data.ch2) this.ch2.load(data.ch2);
@@ -3787,6 +5540,9 @@ class PulseChannel {
 
         this.timer = 0;
         this.dutyPos = 0;
+        this.since = 1000;  // cycles since the last frequency timer reload (capped)
+        this.dutyLatch = 0; // duty in effect for the current sample: NRx1 changes apply at the next duty step
+        this.suppressed = false; // first sample after a trigger from off is silent until the first duty step
 
         this.vol = 0;
         this.envVol = 0;
@@ -3794,6 +5550,7 @@ class PulseChannel {
         this.envPeriod = 0;
         this.envTimer = 0;
         this.envRunning = false; // stops once the volume hits 0 or 15
+        this.envExtra = false;   // extra envelope tick pending (see envelopeWriteGlitch)
 
         this.sweepPeriod = 0;
         this.sweepDir = 0;
@@ -3802,6 +5559,10 @@ class PulseChannel {
         this.shadowFreq = 0;
         this.sweepEnabled = false;
         this.sweepNegUsed = false; // a negate-mode calculation happened since the last trigger
+        this.delayedSweepCheck = true; // CGB: the overflow checks come a few cycles after the update/trigger
+        this.sweepForce = false;   // the pending check is an overflow stop, not a recalculation
+        this.trigAge = 1000;       // cycles since the last trigger (capped)
+        this.sweepCheckTimer = 0;  // cycles until the overflow check that follows a sweep update (0 = none)
 
         this.muted = false;
         this.dacEnabled = false;
@@ -3812,15 +5573,16 @@ class PulseChannel {
     reset() {
         this.enabled = false;
         this.freq = 0; this.duty = 0; this.lenEnabled = false;
-        this.timer = 0; this.dutyPos = 0;
+        this.timer = 0; this.dutyPos = 0; this.suppressed = false; this.dutyLatch = 0;
         this.vol = 0; this.envTimer = 0; this.envRunning = false;
         this.updateEnvelope(0);
         this.updateSweep(0);
         this.sweepTimer = 0; this.shadowFreq = 0;
-        this.sweepEnabled = false; this.sweepNegUsed = false;
+        this.sweepEnabled = false; this.sweepNegUsed = false; this.sweepCheckTimer = 0; this.sweepForce = false; this.trigAge = 1000;
     }
 
     updateEnvelope(val) {
+        if (this.enabled) envelopeWriteGlitch(this, val);
         this.envVol = (val >> 4) & 0xF;
         this.envDir = (val & 8) ? 1 : -1;
         this.envPeriod = (val & 7);
@@ -3836,22 +5598,42 @@ class PulseChannel {
         this.sweepShift = val & 7;
     }
 
+    // Frequency write. The reload at a timer expiry samples the frequency a few
+    // cycles late: a write within 3 cycles after the expiry still applies to it.
+    setFreq(f) {
+        if (this.enabled && this.since < 4) this.timer += (this.freq - f) * 4;
+        this.freq = f;
+    }
+
     // fsStep: the frame sequencer step that will run next.
     trigger(fsStep) {
+        const wasEnabled = this.enabled;
         this.enabled = true;
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
-        // The low two bits of the frequency timer are not modified
-        this.timer = (this.timer & 3) + (2048 - this.freq) * 4;
+        this.envExtra = false;
+        // The frequency timer counts in 1 MHz ticks aligned to the APU's power-on; its
+        // low two bits are that phase and are not modified. The first duty step comes
+        // a little later than a plain period (shorter when restarting a running channel).
+        this.dutyLatch = this.duty;
+        this.since = 1000;
+        if (!wasEnabled) this.suppressed = true;
+        this.timer = (this.timer & 3) + (2048 - this.freq) * 4 + (wasEnabled ? PULSE_RESTART_DELAY : PULSE_START_DELAY);
 
         if (this.id === 1) {
             this.shadowFreq = this.freq;
             this.sweepNegUsed = false;
+            this.sweepCheckTimer = 0;
+            this.sweepForce = false;
+            this.trigAge = 0;
             this.sweepTimer = this.sweepPeriod || 8;
             this.sweepEnabled = (this.sweepPeriod > 0 || this.sweepShift > 0);
-            if (this.sweepShift > 0) this.calcSweep(false); // overflow check only
+            if (this.sweepShift > 0) { // overflow check only
+                if (this.delayedSweepCheck) this.sweepCheckTimer = SWEEP_TRIGGER_CHECK_DELAY;
+                else this.calcSweep(false);
+            }
         }
         if (!this.dacEnabled) this.enabled = false;
     }
@@ -3866,7 +5648,13 @@ class PulseChannel {
         }
         const newFreq = this.shadowFreq + delta;
         if (newFreq > 2047) {
-            this.enabled = false;
+            if (update && this.delayedSweepCheck) {
+                // CGB: the channel stops a few cycles after the overflowing update
+                this.sweepCheckTimer = SWEEP_OVERFLOW_DELAY;
+                this.sweepForce = true;
+            } else {
+                this.enabled = false;
+            }
         } else if (update && this.sweepShift > 0) {
             this.shadowFreq = newFreq;
             this.freq = newFreq;
@@ -3874,15 +5662,24 @@ class PulseChannel {
     }
 
     step(cycles) {
-        if (!this.enabled) return 0;
+        if (this.trigAge < 1000) this.trigAge += cycles;
+        if (!this.enabled) {
+            // Duty position and countdown stay frozen, but the 1 MHz phase keeps running
+            this.timer = (this.timer - cycles) & 3;
+            return 0;
+        }
 
         // Quick exit if output is silence (optimization)
         if (this.muted || this.vol === 0) {
             // Fast forward timer
             this.timer -= cycles;
+            this.since += cycles;
             while (this.timer <= 0) {
+                this.since = -this.timer;
                 this.timer += (2048 - this.freq) * 4;
                 this.dutyPos = (this.dutyPos + 1) & 7;
+                this.dutyLatch = this.duty;
+                this.suppressed = false;
             }
             return 0; // Integrated silence is 0
         }
@@ -3892,11 +5689,12 @@ class PulseChannel {
 
         while (remaining > 0) {
             // Current Output
-            const currentOut = DUTY_TABLE[this.duty][this.dutyPos] * this.vol;
+            const currentOut = this.suppressed ? 0 : DUTY_TABLE[this.dutyLatch][this.dutyPos] * this.vol;
 
             if (remaining < this.timer) {
                 total += currentOut * remaining;
                 this.timer -= remaining;
+                this.since += remaining;
                 remaining = 0;
             } else {
                 const run = this.timer;
@@ -3905,7 +5703,10 @@ class PulseChannel {
 
                 // Update State
                 this.timer = (2048 - this.freq) * 4;
+                this.since = 0;
                 this.dutyPos = (this.dutyPos + 1) & 7;
+                this.dutyLatch = this.duty;
+                this.suppressed = false;
             }
         }
         return total;
@@ -3916,6 +5717,15 @@ class PulseChannel {
             this.len--;
             if (this.len === 0) this.enabled = false;
         }
+    }
+
+    // Armed by enabling the envelope (NRx2 period 0 -> nonzero) on a running channel.
+    extraTickEnvelope() {
+        if (!this.envExtra) return;
+        this.envExtra = false;
+        if (!this.enabled) return;
+        const newVol = this.vol + this.envDir;
+        if (newVol >= 0 && newVol <= 15) this.vol = newVol;
     }
 
     // Period 0 counts as 8 for the timer but never changes the volume.
@@ -3930,19 +5740,36 @@ class PulseChannel {
 
     // Period 0 counts as 8 for the timer; calculations need period > 0.
     tickSweep() {
+        // A trigger just before the tick is still reloading the sweep unit: the tick is lost
+        if (this.delayedSweepCheck && this.trigAge < SWEEP_TRIGGER_LOCK) return;
         if (--this.sweepTimer > 0) return;
         this.sweepTimer = this.sweepPeriod || 8;
         if (this.sweepEnabled && this.sweepPeriod > 0) {
             this.calcSweep(true);
-            this.calcSweep(false);
+            // The overflow check for the next update comes a little later (hardware quirk);
+            // a retrigger, or clearing the shift, cancels it.
+            if (this.enabled && this.sweepShift > 0) {
+                if (this.delayedSweepCheck) this.sweepCheckTimer = SWEEP_CHECK_DELAY;
+                else this.calcSweep(false);
+            }
+        }
+    }
+
+    // Advance the delayed overflow check bycycles (the APU never steps past its expiry).
+    tickSweepCheck(cycles) {
+        this.sweepCheckTimer -= cycles;
+        if (this.sweepCheckTimer <= 0) {
+            this.sweepCheckTimer = 0;
+            if (this.sweepForce) { this.sweepForce = false; this.enabled = false; }
+            else if (this.enabled && this.sweepShift > 0) this.calcSweep(false);
         }
     }
 
     getOutput() {
         if (!this.enabled || this.muted || !this.dacEnabled) return 0;
 
-        const val = DUTY_TABLE[this.duty][this.dutyPos];
-        return val * this.vol; // 0-15
+        if (this.suppressed) return 0;
+        return DUTY_TABLE[this.dutyLatch][this.dutyPos] * this.vol; // 0-15
     }
 
     save() {
@@ -3953,13 +5780,17 @@ class PulseChannel {
             len: this.len,
             lenEnabled: this.lenEnabled,
             timer: this.timer,
+            since: this.since,
             dutyPos: this.dutyPos,
+            suppressed: this.suppressed,
+            dutyLatch: this.dutyLatch,
             vol: this.vol,
             envVol: this.envVol,
             envDir: this.envDir,
             envPeriod: this.envPeriod,
             envTimer: this.envTimer,
             envRunning: this.envRunning,
+            envExtra: this.envExtra,
             sweepPeriod: this.sweepPeriod,
             sweepDir: this.sweepDir,
             sweepShift: this.sweepShift,
@@ -3967,6 +5798,9 @@ class PulseChannel {
             shadowFreq: this.shadowFreq,
             sweepEnabled: this.sweepEnabled,
             sweepNegUsed: this.sweepNegUsed,
+            sweepCheckTimer: this.sweepCheckTimer,
+            sweepForce: this.sweepForce,
+            trigAge: this.trigAge,
             dacEnabled: this.dacEnabled
         };
     }
@@ -3978,13 +5812,17 @@ class PulseChannel {
         this.len = data.len;
         this.lenEnabled = data.lenEnabled;
         this.timer = data.timer;
+        this.since = data.since ?? 1000;
         this.dutyPos = data.dutyPos;
+        this.suppressed = !!data.suppressed;
+        this.dutyLatch = data.dutyLatch ?? data.duty;
         this.vol = data.vol;
         this.envVol = data.envVol;
         this.envDir = data.envDir;
         this.envPeriod = data.envPeriod;
         this.envTimer = data.envTimer;
         this.envRunning = data.envRunning ?? true;
+        this.envExtra = !!data.envExtra;
         this.sweepPeriod = data.sweepPeriod;
         this.sweepDir = data.sweepDir;
         this.sweepShift = data.sweepShift;
@@ -3992,6 +5830,9 @@ class PulseChannel {
         this.shadowFreq = data.shadowFreq;
         this.sweepEnabled = data.sweepEnabled;
         this.sweepNegUsed = !!data.sweepNegUsed;
+        this.sweepCheckTimer = data.sweepCheckTimer | 0;
+        this.sweepForce = !!data.sweepForce;
+        this.trigAge = data.trigAge ?? 1000;
         this.dacEnabled = data.dacEnabled;
     }
 }
@@ -4153,6 +5994,7 @@ class NoiseChannel {
         this.envPeriod = 0;
         this.envTimer = 0;
         this.envRunning = false;
+        this.envExtra = false;
         this.muted = false;
         this.dacEnabled = false;
 
@@ -4160,7 +6002,14 @@ class NoiseChannel {
         this.lfsrWidth = 0;
         this.divisorCode = 0;
 
-        this.timer = 0;
+        // The LFSR is clocked by a free-running 14-bit counter: stage 1 increments it every
+        // 8*divisor cycles (4 for divisor 0), the LFSR steps on a rising edge of counter bit
+        // clockShift. A trigger clears the counter, and starts stage 1 on a grid.
+        this.running = false; // stage 1 started (the trigger's start delay elapsed)
+        this.armTimer = 0;    // cycles until stage 1 starts
+        this.timer = 0;       // cycles until the next counter increment
+        this.counter = 0;
+        this.prevBit = 0;     // selected counter bit after the last increment
         this.lfsr = 0x7FFF;
     }
 
@@ -4170,11 +6019,12 @@ class NoiseChannel {
         this.vol = 0; this.envTimer = 0; this.envRunning = false;
         this.updateEnvelope(0);
         this.updateFreq(0);
-        this.timer = 0;
+        this.running = false; this.armTimer = 0; this.timer = 0; this.counter = 0; this.prevBit = 0;
         this.lfsr = 0x7FFF;
     }
 
     updateEnvelope(val) {
+        if (this.enabled) envelopeWriteGlitch(this, val);
         this.envVol = (val >> 4) & 0xF;
         this.envDir = (val & 8) ? 1 : -1;
         this.envPeriod = (val & 7);
@@ -4186,11 +6036,19 @@ class NoiseChannel {
         this.clockShift = (val >> 4) & 0xF;
         this.lfsrWidth = (val & 8) ? 1 : 0; // 0=15, 1=7
         this.divisorCode = val & 7;
+        if (this.running) this.checkEdge(); // a different selected bit can produce an edge at once
     }
 
-    getPeriod() {
-        const base = this.divisorCode === 0 ? 8 : this.divisorCode * 16;
-        return base << this.clockShift;
+    // Cycles between counter increments
+    getStage1() {
+        return this.divisorCode === 0 ? 4 : this.divisorCode * 8;
+    }
+
+    // Clock the LFSR on a rising edge of the selected counter bit.
+    checkEdge() {
+        const bit = (this.counter >> this.clockShift) & 1;
+        if (bit && !this.prevBit) this.clockLfsr();
+        this.prevBit = bit;
     }
 
     clockLfsr() {
@@ -4203,46 +6061,54 @@ class NoiseChannel {
         }
     }
 
-    trigger(fsStep) {
+    // clk: APU cycles since power-on (stage 1 starts on a grid anchored there).
+    trigger(fsStep, clk) {
+        const wasRunning = this.enabled && this.running;
         this.enabled = this.dacEnabled;
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
+        this.envExtra = false;
         this.lfsr = 0x7FFF;
-        this.timer = this.getPeriod();
+        this.counter = 0;
+        this.prevBit = 0;
+        this.running = false;
+        // Stage 1 starts at the first tick of an 8-cycle grid (4-cycle for divisor 0)
+        // at least NOISE_START_LOOKAHEAD cycles after the trigger.
+        const q = this.getStage1();
+        const grid = q === 4 ? 4 : 8, phase = q === 4 ? 0 : 4;
+        const target = clk + (q <= 8 ? NOISE_START_LOOKAHEAD_FAST : NOISE_START_LOOKAHEAD) + (wasRunning ? NOISE_RESTART_EXTRA : 0);
+        const tick = phase + Math.ceil((target - phase) / grid) * grid;
+        this.armTimer = tick - clk;
     }
 
     step(cycles) {
         if (!this.enabled) return 0;
 
-        if (this.muted || this.vol === 0) {
-            this.timer -= cycles;
-            while (this.timer <= 0) {
-                this.timer += this.getPeriod();
-                this.clockLfsr();
-            }
-            return 0;
-        }
-
         let total = 0;
         let remaining = cycles;
+        const audible = !this.muted && this.vol !== 0;
 
         while (remaining > 0) {
-            const currentOut = ((this.lfsr & 1) ^ 1) * this.vol; // Bit 0 inverted
+            const next = this.running ? this.timer : this.armTimer;
+            const out = audible ? ((this.lfsr & 1) ^ 1) * this.vol : 0; // Bit 0 inverted
 
-            if (remaining < this.timer) {
-                total += currentOut * remaining;
-                this.timer -= remaining;
+            if (remaining < next) {
+                total += out * remaining;
+                if (this.running) this.timer -= remaining; else this.armTimer -= remaining;
                 remaining = 0;
             } else {
-                const run = this.timer;
-                total += currentOut * run;
-                remaining -= run;
-
-                // Update State
-                this.timer = this.getPeriod();
-                this.clockLfsr();
+                total += out * next;
+                remaining -= next;
+                if (!this.running) {
+                    this.running = true;
+                    this.timer = this.getStage1();
+                } else {
+                    this.timer = this.getStage1();
+                    this.counter = (this.counter + 1) & 0x3FFF;
+                    this.checkEdge();
+                }
             }
         }
         return total;
@@ -4253,6 +6119,15 @@ class NoiseChannel {
             this.len--;
             if (this.len === 0) this.enabled = false;
         }
+    }
+
+    // Armed by enabling the envelope (NRx2 period 0 -> nonzero) on a running channel.
+    extraTickEnvelope() {
+        if (!this.envExtra) return;
+        this.envExtra = false;
+        if (!this.enabled) return;
+        const newVol = this.vol + this.envDir;
+        if (newVol >= 0 && newVol <= 15) this.vol = newVol;
     }
 
     // Period 0 counts as 8 for the timer but never changes the volume.
@@ -4281,10 +6156,15 @@ class NoiseChannel {
             envPeriod: this.envPeriod,
             envTimer: this.envTimer,
             envRunning: this.envRunning,
+            envExtra: this.envExtra,
             clockShift: this.clockShift,
             lfsrWidth: this.lfsrWidth,
             divisorCode: this.divisorCode,
             timer: this.timer,
+            running: this.running,
+            armTimer: this.armTimer,
+            counter: this.counter,
+            prevBit: this.prevBit,
             lfsr: this.lfsr,
             dacEnabled: this.dacEnabled
         };
@@ -4300,10 +6180,15 @@ class NoiseChannel {
         this.envPeriod = data.envPeriod;
         this.envTimer = data.envTimer;
         this.envRunning = data.envRunning ?? true;
+        this.envExtra = !!data.envExtra;
         this.clockShift = data.clockShift;
         this.lfsrWidth = data.lfsrWidth;
         this.divisorCode = data.divisorCode;
         this.timer = data.timer;
+        this.running = data.running ?? this.enabled;
+        this.armTimer = data.armTimer | 0;
+        this.counter = data.counter | 0;
+        this.prevBit = data.prevBit | 0;
         this.lfsr = data.lfsr;
         this.dacEnabled = data.dacEnabled;
     }
@@ -4316,6 +6201,7 @@ return { APU };
 __modules["io"] = (function () {
 // Joypad (FF00), serial port (FF01/FF02), timer (FF04-FF07), gamepad polling
 // and CGB speed switch (FF4D).
+const { Bindings, BUTTON_ACTIONS, keyToken } = __modules["settings"];
 
 // TIMA is clocked by the falling edge of one bit of the internal 16-bit
 // divider counter, selected by TAC bits 0-1 (00: 4096 Hz, 01: 262144 Hz,
@@ -4333,12 +6219,18 @@ const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-c
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
 
-const KEY_MAP = {
-    'ArrowRight': 'right', 'ArrowLeft': 'left', 'ArrowUp': 'up', 'ArrowDown': 'down',
-    'z': 'b', 'Z': 'b', 'y': 'b', 'Y': 'b', 's': 'b', 'S': 'b',
-    'x': 'a', 'X': 'a', 'a': 'a', 'A': 'a',
-    'Enter': 'start', 'Shift': 'select'
-};
+// Keyboard / gamepad -> button bindings live in js/settings.js (Bindings) and are
+// reachable as io.input.bindings; this file only applies them.
+const BUTTON_SET = new Set(BUTTON_ACTIONS);
+const PAD_EXTRAS = ['turbo', 'rewind', 'pause']; // padMask bits 8..10: emulator actions, not joypad buttons
+
+// Typing in a text field must never reach the game.
+function isTypingTarget(t) {
+    if (!t || !t.tagName) return false;
+    if (t.isContentEditable || t.tagName === 'TEXTAREA') return true;
+    if (t.tagName !== 'INPUT') return false;
+    return !/^(checkbox|radio|range|button|file|submit|reset|color|image)$/i.test(t.type || 'text');
+}
 
 class IO {
     constructor(cpu, mmu, sgb) {
@@ -4375,7 +6267,16 @@ class IO {
         // Joypad sources: which sources (keys, touch, gamepad) hold each button.
         this.holders = {};
         for (const n of BUTTON_NAMES) this.holders[n] = new Set();
-        this.padMask = 0; // last polled gamepad state, bit i = BUTTON_NAMES[i]
+        this.padMask = 0; // last polled gamepad state, bit i = BUTTON_NAMES[i] (bits 8..10: turbo, rewind, pause)
+
+        // Host-side input configuration. Not enumerable: it is not machine state.
+        //   bindings  key / gamepad bindings (see settings.js)
+        //   blocked   true while a dialog is open or a key is being rebound: keys are ignored
+        //   onAction  (action, pressed) => void for the non-joypad actions (turbo, rewind, pause, ...)
+        Object.defineProperty(this, 'input', {
+            value: { bindings: new Bindings(), blocked: false, onAction: null, heldExtras: new Set() },
+            enumerable: false, writable: true, configurable: true,
+        });
 
         // CGB Speed (KEY1)
         this.prepareSpeedSwitch = false;
@@ -4419,17 +6320,19 @@ class IO {
         let mask = 0;
         if (pad) {
             const b = pad.buttons, ax = pad.axes;
-            const on = (k) => { const x = b[k]; return x !== undefined && x !== null && (x.pressed === true || x === true); };
+            const bind = this.input.bindings;
+            const on = (name) => bind.padPressed(name, b);
             const x = ax && ax.length > 0 ? ax[0] : 0;
             const y = ax && ax.length > 1 ? ax[1] : 0;
-            if (on(15) || x > 0.5) mask |= 1;   // right
-            if (on(14) || x < -0.5) mask |= 2;  // left
-            if (on(12) || y < -0.5) mask |= 4;  // up
-            if (on(13) || y > 0.5) mask |= 8;   // down
-            if (on(0) || on(3)) mask |= 16;     // a
-            if (on(1) || on(2)) mask |= 32;     // b
-            if (on(8)) mask |= 64;              // select
-            if (on(9)) mask |= 128;             // start
+            if (on('right') || x > 0.5) mask |= 1;
+            if (on('left') || x < -0.5) mask |= 2;
+            if (on('up') || y < -0.5) mask |= 4;
+            if (on('down') || y > 0.5) mask |= 8;
+            if (on('a')) mask |= 16;
+            if (on('b')) mask |= 32;
+            if (on('select')) mask |= 64;
+            if (on('start')) mask |= 128;
+            for (let i = 0; i < PAD_EXTRAS.length; i++) if (on(PAD_EXTRAS[i])) mask |= 256 << i;
         }
         const diff = mask ^ this.padMask;
         if (diff === 0) return;
@@ -4437,24 +6340,55 @@ class IO {
         for (let i = 0; i < 8; i++) {
             if (diff & (1 << i)) this.setButton(BUTTON_NAMES[i], (mask & (1 << i)) !== 0, 'gamepad');
         }
+        for (let i = 0; i < PAD_EXTRAS.length; i++) {
+            const bit = 256 << i;
+            if ((diff & bit) && this.input.onAction) this.input.onAction(PAD_EXTRAS[i], (mask & bit) !== 0, 'gamepad');
+        }
+    }
+
+    // Releases every keyboard-held button and held extra action (window blur, dialog opened).
+    releaseKeys() {
+        const inp = this.input;
+        for (const name of BUTTON_NAMES) {
+            for (const src of [...this.holders[name]]) if (src.startsWith('key:')) this.setButton(name, false, src);
+        }
+        const held = [...inp.heldExtras];
+        inp.heldExtras.clear();
+        if (inp.onAction) for (const a of held) inp.onAction(a, false, 'key');
     }
 
     bindEvents() {
         document.addEventListener('keydown', (e) => {
-            const key = KEY_MAP[e.key];
-            if (key) {
-                e.preventDefault(); // Prevent scrolling
-                this.setButton(key, true, 'key:' + e.key);
+            const inp = this.input;
+            if (inp.blocked || isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+            const token = keyToken(e);
+            const action = inp.bindings.actionForKey(token);
+            if (!action) return;
+            e.preventDefault(); // Prevent scrolling / browser shortcuts (F5, Backspace)
+            if (BUTTON_SET.has(action)) {
+                this.setButton(action, true, 'key:' + token);
+            } else if (!e.repeat) {
+                inp.heldExtras.add(action);
+                if (inp.onAction) inp.onAction(action, true, 'key');
             }
         });
 
         document.addEventListener('keyup', (e) => {
-            const key = KEY_MAP[e.key];
-            if (key) {
-                e.preventDefault();
-                this.setButton(key, false, 'key:' + e.key);
+            const inp = this.input;
+            const token = keyToken(e);
+            const action = inp.bindings.actionForKey(token);
+            if (!action) return;
+            if (BUTTON_SET.has(action)) {
+                this.setButton(action, false, 'key:' + token); // always release, even while blocked
+            } else if (inp.heldExtras.delete(action) && inp.onAction) {
+                inp.onAction(action, false, 'key');
             }
+            if (!inp.blocked && !isTypingTarget(e.target)) e.preventDefault();
         });
+
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            window.addEventListener('blur', () => this.releaseKeys());
+        }
 
         // Touch bindings for mobile gamepad
         // Non-Directional Buttons (Click/Tap style)
@@ -4530,6 +6464,7 @@ class IO {
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
         this.divCounter = this.cgbHardware ? CGB_BOOT_DIV : DMG_BOOT_DIV;
+        if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;
         this.tma = 0;
         this.tac = 0;
@@ -4620,6 +6555,9 @@ class IO {
     resetDiv() {
         if (this.timerSignal()) this.incrementTima();
         this.divCounter = 0;
+        // The APU frame sequencer is clocked by a falling edge of a DIV bit
+        const cpu = this.cpu;
+        if (cpu && cpu.apu) { cpu.flushApu(); cpu.apu.divReset(); }
     }
 
     writeTac(val) {
@@ -4948,6 +6886,20 @@ const { IO } = __modules["io"];
 const { SGB } = __modules["sgb"];
 const { Utils } = __modules["utils"];
 const { StateStore } = __modules["storage"];
+const { RecentRoms } = __modules["recent"];
+const { RewindBuffer } = __modules["rewind"];
+const { Settings, ACTIONS, PAD_ACTIONS, ACTION_LABELS, keyToken, keyLabel, padLabel } = __modules["settings"];
+
+const SLOT_COUNT = 4;
+const THUMB_W = 80;
+const THUMB_H = 72;
+const REWIND_INTERVAL = 4;       // emulated frames between rewind snapshots (~15 per second)
+const REWIND_MAX_SNAPSHOTS = 600; // ~40 s of history
+const REWIND_EVERY = 2;          // one snapshot restored per 2 display frames: ~2x real time backwards
+const FRAME_SECONDS = 70224 / 4194304;
+const IGNORED_BIND_KEYS = new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
+
+const $ = (id) => document.getElementById(id);
 
 class Gameboy {
     constructor() {
@@ -4975,6 +6927,29 @@ class Gameboy {
         this.sramFrames = 0;  // completed frames since the last battery flush
         this.lastFrameTime = 0; // timestamp of the last completed frame (LCD-off safety)
         this.stateStore = new StateStore();
+        this.recents = new RecentRoms(this.stateStore);
+
+        // Persisted preferences and input bindings (shared with the IO key / gamepad mapping)
+        this.settings = new Settings();
+        this.io.input.bindings = this.settings.bindings;
+        this.io.input.onAction = (action, pressed, source) => this.handleAction(action, pressed, source);
+
+        // Savestate slots (1..SLOT_COUNT); slot 1 is the legacy single slot
+        this.slot = 1;
+
+        // Rewind: a ring of recent snapshots, filled from the frame loop
+        this.rewindBuf = new RewindBuffer({ maxSnapshots: REWIND_MAX_SNAPSHOTS });
+        this.rewindOn = this.settings.get('rewind');
+        this.rewinding = false;
+        this.rewindSources = new Set();
+        this.rewindFrames = 0;
+        this.rewindTick = 0;
+        this.rewindStats = { captures: 0, totalMs: 0, maxMs: 0 };
+
+        // Menu dialog / key rebinding state
+        this.menuOpen = false;
+        this.menuResume = false;
+        this.capture = null;
 
         this.debugMode = false;
 
@@ -4985,6 +6960,8 @@ class Gameboy {
         this.lastFpsTime = 0;
 
         this.bindUI();
+        this.bindExtraUI();
+        this.applySettings();
     }
 
     bindUI() {
@@ -5026,13 +7003,7 @@ class Gameboy {
             });
         }
 
-        document.addEventListener('keydown', (e) => {
-            // Numpad 0 (key: "0" or code: "Numpad0")
-            if (e.code === 'Numpad0') {
-                e.preventDefault();
-                this.toggleTurbo();
-            }
-        });
+        // Turbo / rewind / pause / quick save keys come from the bindings (io.input.onAction)
 
         const gameSelector = document.getElementById('game-selector');
         if (gameSelector) {
@@ -5142,12 +7113,91 @@ class Gameboy {
         this.flushBatteryRam();          // save the previous game, if any
         this.romName = name;
         this.mmu.loadRom(romData);
+        this.setupCartSensors();
         this.restoreBatteryRam();
         this.apu.init();
+        this.applyVolume();
         this.romLoaded = true;
         this.reset();                    // resets components and starts the loop
         if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.turboMode ? 3 : 1);
         document.getElementById('status-text').textContent = "Running: " + name;
+    }
+
+    // ---- Cartridge sensors (MBC7 tilt, Pocket Camera) -------------------------
+
+    // Called after every ROM load: connects the host's sensors to carts that have one.
+    setupCartSensors() {
+        const type = this.mmu.rom ? this.mmu.rom[0x147] : 0;
+        this.tiltCart = type === 0x22;
+        this.tiltKeys = { left: false, right: false, up: false, down: false };
+        this.stopCamera();
+        if (type === 0xFC) this.startCamera();
+        if (this.tiltCart && !this.tiltBound) {
+            this.tiltBound = true;
+            // Phone / tablet: tilt the device. 45 degrees = 1 g.
+            window.addEventListener('deviceorientation', (e) => {
+                if (!this.tiltCart || e.gamma == null || e.beta == null) return;
+                this.mmu.setTilt(e.gamma / 45, (e.beta - 30) / 45); // held at ~30 degrees is "level"
+            });
+            // Keyboard: I/J/K/L tilt while held.
+            const key = (e, down) => {
+                if (!this.tiltCart || this.capture || e.ctrlKey || e.altKey || e.metaKey) return;
+                const t = e.target;
+                if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+                const dir = { KeyJ: 'left', KeyL: 'right', KeyI: 'up', KeyK: 'down' }[e.code];
+                if (!dir) return;
+                this.tiltKeys[dir] = down;
+                const k = this.tiltKeys;
+                this.mmu.setTilt((k.right ? 0.6 : 0) - (k.left ? 0.6 : 0), (k.down ? 0.6 : 0) - (k.up ? 0.6 : 0));
+            };
+            document.addEventListener('keydown', (e) => key(e, true));
+            document.addEventListener('keyup', (e) => key(e, false));
+        }
+    }
+
+    // Pocket Camera: feed the webcam (if the user allows it) to the cartridge as a 128x112
+    // greyscale picture. Without a camera the cartridge falls back to its test pattern.
+    startCamera() {
+        const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : null;
+        if (!md || typeof md.getUserMedia !== 'function') return;
+        const W = 128, H = 112;
+        md.getUserMedia({ video: { width: 320, height: 240, facingMode: 'user' }, audio: false }).then((stream) => {
+            if (!this.mmu.rom || this.mmu.rom[0x147] !== 0xFC) { // another game was loaded meanwhile
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
+            const video = document.createElement('video');
+            video.muted = true;
+            video.playsInline = true;
+            video.srcObject = stream;
+            const played = video.play();
+            if (played && typeof played.catch === 'function') played.catch(() => {});
+            const canvas = document.createElement('canvas');
+            canvas.width = W; canvas.height = H;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            const grey = new Uint8Array(W * H);
+            this.camera = { stream, video };
+            this.mmu.cameraSource = () => {
+                const vw = video.videoWidth, vh = video.videoHeight;
+                if (!vw || !vh) return null; // no frame yet: test pattern
+                // Centre-crop to the sensor's 8:7 shape.
+                const sw = Math.min(vw, vh * W / H), sh = sw * H / W;
+                ctx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, W, H);
+                const px = ctx.getImageData(0, 0, W, H).data;
+                for (let i = 0, j = 0; i < grey.length; i++, j += 4) {
+                    grey[i] = (px[j] * 77 + px[j + 1] * 150 + px[j + 2] * 29) >> 8;
+                }
+                return grey;
+            };
+        }).catch((e) => console.warn('Camera not available, using the test pattern:', e && e.name));
+    }
+
+    stopCamera() {
+        this.mmu.cameraSource = null;
+        if (this.camera) {
+            this.camera.stream.getTracks().forEach((t) => t.stop());
+            this.camera = null;
+        }
     }
 
     async loadROMFromUrl(url) {
@@ -5175,6 +7225,7 @@ class Gameboy {
             const arrayBuffer = await file.arrayBuffer();
             const romData = new Uint8Array(arrayBuffer);
             this.bootRom(romData, file.name);
+            this.rememberRom(file.name, romData); // only files the user picked / dropped
         } catch (e) {
             console.error("Failed to load ROM:", e);
             document.getElementById('status-text').textContent = "Load Failed: " + file.name;
@@ -5214,6 +7265,9 @@ class Gameboy {
     // ---- Controls ----------------------------------------------------------
 
     reset() {
+        this.cancelRewind();
+        this.rewindBuf.clear();
+        this.rewindFrames = 0;
         this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode);
         this.ppu.reset();
         this.apu.reset();
@@ -5395,25 +7449,71 @@ class Gameboy {
 
     // Returns true if the state was stored, false otherwise.
     // Primary store is IndexedDB; falls back to localStorage (legacy location).
-    async saveState() {
-        if (!this.romLoaded || !this.romName) return false;
-        const state = {
+    // `slot` is 1..SLOT_COUNT; slot 1 uses the original single-slot keys, so states saved by
+    // older versions load as slot 1.
+    slotKey(slot) {
+        return slot === 1 ? 'state:' + this.romName : 'state:' + this.romName + '#slot' + slot;
+    }
+
+    slotLegacyKey(slot) {
+        return slot === 1 ? 'gb_savestate_' + this.romName : 'gb_savestate_' + this.romName + '#slot' + slot;
+    }
+
+    // The per-component state objects (what a savestate and a rewind snapshot are made of).
+    captureState() {
+        return {
             cpu: this.cpu.save(),
             mmu: this.mmu.save(),
             ppu: this.ppu.save(),
             apu: this.apu.save(),
-            io: this.io.save(),
-            savedAt: Date.now()
+            io: this.io.save()
         };
+    }
+
+    restoreState(state) {
+        this.cpu.load(state.cpu);
+        this.mmu.load(state.mmu);
+        this.ppu.load(state.ppu);
+        this.apu.load(state.apu);
+        this.io.load(state.io);
+        this.lastTime = 0;   // avoid a time jump on the next frame
+        this.cycleDebt = 0;
+        if (typeof this.apu.flush === 'function') this.apu.flush();
+    }
+
+    // 80x72 RGB preview of the last rendered frame, base64 encoded (undefined if unavailable).
+    makeThumb() {
         try {
-            await this.stateStore.set('state:' + this.romName, state);
+            const fb = this.ppu.frameBuffer;
+            if (!fb || !fb.data || fb.data.length !== 160 * 144 * 4) return undefined;
+            const out = new Uint8Array(THUMB_W * THUMB_H * 3);
+            let o = 0;
+            for (let y = 0; y < THUMB_H; y++) {
+                for (let x = 0; x < THUMB_W; x++) {
+                    const i = ((y * 2) * 160 + x * 2) * 4;
+                    out[o++] = fb.data[i]; out[o++] = fb.data[i + 1]; out[o++] = fb.data[i + 2];
+                }
+            }
+            return Utils.bytesToBase64(out);
+        } catch (e) {
+            return undefined;
+        }
+    }
+
+    async saveState(slot = this.slot) {
+        if (!this.romLoaded || !this.romName) return false;
+        const state = this.captureState();
+        state.savedAt = Date.now();
+        state.thumb = this.makeThumb();
+        try {
+            await this.stateStore.set(this.slotKey(slot), state);
             console.log("State Saved for " + this.romName);
             return true;
         } catch (e) {
             console.warn("IndexedDB save failed, trying localStorage", e);
         }
         try {
-            localStorage.setItem('gb_savestate_' + this.romName, JSON.stringify(state));
+            localStorage.setItem(this.slotLegacyKey(slot), JSON.stringify(state));
             console.log("State Saved for " + this.romName);
             return true;
         } catch (e) {
@@ -5423,31 +7523,35 @@ class Gameboy {
         }
     }
 
-    async loadState() {
+    // Reads a slot's raw record (IndexedDB first, then the legacy localStorage copy); null if empty.
+    async readSlot(slot) {
+        let state = null;
+        try {
+            state = await this.stateStore.get(this.slotKey(slot));
+        } catch (e) {
+            state = null;
+        }
+        if (state === null) {
+            // States written by the previous (localStorage-only) version
+            const json = localStorage.getItem(this.slotLegacyKey(slot));
+            if (!json) return null;
+            state = JSON.parse(json);
+        }
+        return state;
+    }
+
+    async loadState(slot = this.slot) {
         if (!this.romLoaded || !this.romName) return false;
 
         try {
-            let state = null;
-            try {
-                state = await this.stateStore.get('state:' + this.romName);
-            } catch (e) {
-                state = null;
-            }
-            if (state === null) {
-                // States written by the previous (localStorage-only) version
-                const json = localStorage.getItem('gb_savestate_' + this.romName);
-                if (!json) return false;
-                state = JSON.parse(json);
-            }
+            const state = await this.readSlot(slot);
+            if (state === null) return false;
 
-            this.cpu.load(state.cpu);
-            this.mmu.load(state.mmu);
-            this.ppu.load(state.ppu);
-            this.apu.load(state.apu);
-            this.io.load(state.io);
-            this.lastTime = 0;   // avoid a time jump on the next frame
-            this.cycleDebt = 0;
-            if (typeof this.apu.flush === 'function') this.apu.flush();
+            this.cancelRewind();
+            this.restoreState(state);
+            this.afterRestore();
+            this.rewindBuf.clear(); // the old history belongs to a different timeline
+            this.rewindFrames = 0;
             console.log("State Loaded for " + this.romName);
             return true;
         } catch (e) {
@@ -5457,11 +7561,591 @@ class Gameboy {
         }
     }
 
+    // ---- Rewind --------------------------------------------------------------
+
+    // Called from the frame loop every REWIND_INTERVAL emulated frames.
+    captureRewind() {
+        const t0 = performance.now();
+        this.rewindBuf.push(this.captureState());
+        const dt = performance.now() - t0;
+        const st = this.rewindStats;
+        st.captures++;
+        st.totalMs += dt;
+        if (dt > st.maxMs) st.maxMs = dt;
+    }
+
+    // Shared by rewind and savestate loads: cartridge RAM may now differ from what is on disk.
+    afterRestore() {
+        if (this.mmu.hasBattery) this.mmu.ramDirty = true;
+    }
+
+    // Runs the machine until the PPU finishes the next frame (bounded; the LCD may be off).
+    runOneFrame() {
+        const cpu = this.cpu, ppu = this.ppu;
+        ppu.frameComplete = false;
+        let c = 0;
+        while (c < 80000) {
+            c += cpu.step();
+            if (ppu.frameComplete) break;
+        }
+        ppu.frameComplete = false;
+    }
+
+    // One display frame while the rewind input is held: every REWIND_EVERY-th call steps one
+    // snapshot back, shows it and keeps the oldest snapshot as a floor.
+    rewindStep() {
+        const buf = this.rewindBuf;
+        if (this.rewindTick++ % REWIND_EVERY !== 0) return;
+        const snap = buf.length > 1 ? buf.pop() : buf.peek();
+        if (snap) {
+            this.restoreState(snap);
+            this.afterRestore();
+            this.runOneFrame();         // the snapshot has no picture: run one frame to draw it
+            this.ppu.renderFrame();
+        }
+        this.updateRewindIndicator();
+    }
+
+    rewindSeconds() {
+        return this.rewindBuf.length * REWIND_INTERVAL * FRAME_SECONDS;
+    }
+
+    updateRewindIndicator() {
+        const ind = $('rewind-indicator');
+        if (!ind) return;
+        const left = this.rewindSeconds();
+        ind.textContent = left > 0.2 ? '<< REWIND ' + left.toFixed(1) + 's' : '<< REWIND (START)';
+        ind.style.display = 'block';
+    }
+
+    // `source` identifies who holds the rewind input ('key', 'gamepad', 'btn', ...); rewinding
+    // lasts while any source holds it.
+    setRewind(source, on) {
+        if (on) this.rewindSources.add(source); else this.rewindSources.delete(source);
+        const want = this.rewindSources.size > 0;
+        if (want === this.rewinding) return;
+        if (want) this.beginRewind(); else this.endRewind();
+    }
+
+    beginRewind() {
+        if (!this.romLoaded || !this.running || !this.rewindOn || this.menuOpen) return;
+        this.rewinding = true;
+        this.rewindTick = 0;
+        this.applyVolume();      // mutes: the frames replayed to draw each step must not be heard
+        if (typeof this.apu.flush === 'function') this.apu.flush();
+        const wrap = $('screen-wrapper');
+        if (wrap) wrap.classList.add('rewinding');
+        const btn = $('btn-rewind');
+        if (btn) btn.classList.add('active');
+        this.updateRewindIndicator();
+        this.setStatus('Rewinding');
+    }
+
+    endRewind() {
+        if (!this.rewinding) return;
+        this.rewinding = false;
+        this.lastTime = 0;       // resume without a time jump
+        this.cycleDebt = 0;
+        this.rewindFrames = 0;
+        if (typeof this.apu.flush === 'function') this.apu.flush();
+        this.applyVolume();
+        this.flushBatteryRam();  // the restored cartridge RAM is what the player now has
+        const ind = $('rewind-indicator');
+        if (ind) ind.style.display = 'none';
+        const wrap = $('screen-wrapper');
+        if (wrap) wrap.classList.remove('rewinding');
+        const btn = $('btn-rewind');
+        if (btn) btn.classList.remove('active');
+        if (this.running) this.setStatus('Running: ' + this.romName);
+    }
+
+    cancelRewind() {
+        this.rewindSources.clear();
+        this.endRewind();
+    }
+
+    setStatus(text) {
+        const el = $('status-text');
+        if (el) el.textContent = text;
+    }
+
+    // ---- Actions (keys / gamepad / buttons) -----------------------------------
+
+    handleAction(action, pressed, source = 'key') {
+        if (action === 'rewind') { this.setRewind(source, pressed); return; }
+        if (!pressed) return;
+        switch (action) {
+            case 'turbo': this.toggleTurbo(); break;
+            case 'pause': this.togglePause(); break;
+            case 'quicksave': this.quickSave(); break;
+            case 'quickload': this.quickLoad(); break;
+            case 'nextslot': this.cycleSlot(); break;
+            case 'fullscreen': this.toggleFullscreen(); break;
+            case 'mute': this.toggleMute(); break;
+        }
+    }
+
+    // ---- Savestate slots -------------------------------------------------------
+
+    setSlot(n) {
+        this.slot = n;
+        const btn = $('btn-slot');
+        if (btn) btn.textContent = 'SLOT ' + n;
+        for (let i = 1; i <= SLOT_COUNT; i++) {
+            const row = $('slot-' + i + '-row');
+            if (row) { if (i === n) row.classList.add('current'); else row.classList.remove('current'); }
+        }
+    }
+
+    cycleSlot() {
+        this.setSlot(this.slot % SLOT_COUNT + 1);
+        this.setStatus('State slot ' + this.slot);
+    }
+
+    async quickSave() {
+        if (!this.romLoaded) return false;
+        const ok = await this.saveState();
+        this.setStatus(ok ? 'Saved to slot ' + this.slot : 'Save failed');
+        if (this.menuOpen) this.renderSlots();
+        return ok;
+    }
+
+    async quickLoad() {
+        if (!this.romLoaded) return false;
+        const ok = await this.loadState();
+        if (ok) this.setStatus('Loaded slot ' + this.slot);
+        else if (!/failed/i.test($('status-text') ? $('status-text').textContent : '')) this.setStatus('Slot ' + this.slot + ' is empty');
+        return ok;
+    }
+
+    // Fills the slot list of the menu (thumbnail, time, load enabled).
+    async renderSlots() {
+        const token = this.slotsToken = (this.slotsToken || 0) + 1;
+        this.setSlot(this.slot);
+        for (let n = 1; n <= SLOT_COUNT; n++) {
+            let state = null;
+            if (this.romLoaded && this.romName) {
+                try { state = await this.readSlot(n); } catch (e) { state = null; }
+            }
+            if (token !== this.slotsToken) return; // a newer render started
+            const time = $('slot-' + n + '-time');
+            if (time) time.textContent = state && state.savedAt ? new Date(state.savedAt).toLocaleString() : (state ? 'SAVED' : 'EMPTY');
+            const load = $('slot-' + n + '-load');
+            if (load) load.disabled = !state;
+            const canvas = $('slot-' + n + '-thumb');
+            if (canvas && canvas.getContext) {
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    if (state && typeof state.thumb === 'string' && typeof ImageData !== 'undefined') {
+                        const rgb = Utils.base64ToBytes(state.thumb);
+                        const img = new ImageData(THUMB_W, THUMB_H);
+                        for (let i = 0, o = 0; i < THUMB_W * THUMB_H; i++) {
+                            img.data[i * 4] = rgb[o++]; img.data[i * 4 + 1] = rgb[o++]; img.data[i * 4 + 2] = rgb[o++]; img.data[i * 4 + 3] = 255;
+                        }
+                        ctx.putImageData(img, 0, 0);
+                    } else {
+                        ctx.fillStyle = '#000';
+                        ctx.fillRect(0, 0, THUMB_W, THUMB_H);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Settings (volume, scaling, smoothing, rewind) --------------------------
+
+    applyVolume() {
+        const s = this.settings;
+        const v = (s.get('muted') || this.rewinding) ? 0 : s.get('volume'); // silent while going backwards
+        // the APU's own master gain is 0.5 at full volume
+        if (typeof this.apu.setMasterVolume === 'function') this.apu.setMasterVolume(v * 0.5);
+    }
+
+    toggleMute() {
+        this.settings.set('muted', !this.settings.get('muted'));
+        this.applyVolume();
+        this.syncSettingsUI();
+        this.setStatus(this.settings.get('muted') ? 'Sound muted' : 'Sound on');
+    }
+
+    // Size of the canvas wrapper: whole multiples of 160x144 when "integer scaling" is on.
+    applyScale() {
+        const wrap = $('screen-wrapper'), col = $('screen-column'), canvas = $('screen');
+        if (canvas && canvas.style) canvas.style.imageRendering = this.settings.get('smoothing') ? 'auto' : 'pixelated';
+        if (!wrap || !wrap.style) return;
+        let w = '', h = '';
+        if (this.settings.get('integerScale') && col && col.clientWidth) {
+            const mobile = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 600px)').matches
+                && !(typeof document !== 'undefined' && document.fullscreenElement);
+            const availH = mobile ? window.innerHeight * 0.5 : col.clientHeight;
+            const k = Math.floor(Math.min(col.clientWidth / 160, (availH || Infinity) / 144));
+            if (k >= 1) { w = 160 * k + 'px'; h = 144 * k + 'px'; }
+        }
+        wrap.style.width = w;
+        wrap.style.height = h;
+    }
+
+    toggleFullscreen() {
+        if (typeof document === 'undefined') return;
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+            if (exit) exit.call(document);
+            return;
+        }
+        const el = $('screen-column');
+        const req = el && (el.requestFullscreen || el.webkitRequestFullscreen);
+        if (!req) { this.setStatus('Fullscreen is not supported here'); return; }
+        const p = req.call(el);
+        if (p && typeof p.catch === 'function') p.catch(() => this.setStatus('Fullscreen was blocked'));
+    }
+
+    // Applies all persisted settings to the machine and the page.
+    applySettings() {
+        this.rewindOn = !!this.settings.get('rewind');
+        if (!this.rewindOn) { this.cancelRewind(); this.rewindBuf.clear(); }
+        this.applyVolume();
+        this.applyScale();
+        this.syncSettingsUI();
+        this.updateLegend();
+        this.renderBindings();
+    }
+
+    syncSettingsUI() {
+        const s = this.settings;
+        const vol = $('volume-slider');
+        if (vol) vol.value = String(Math.round(s.get('volume') * 100));
+        const mute = $('btn-mute');
+        if (mute) {
+            mute.textContent = s.get('muted') ? 'UNMUTE' : 'MUTE';
+            if (mute.setAttribute) mute.setAttribute('aria-pressed', String(!!s.get('muted')));
+        }
+        const set = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+        set('opt-integer', s.get('integerScale'));
+        set('opt-smooth', s.get('smoothing'));
+        set('opt-rewind', s.get('rewind'));
+    }
+
+    // ---- Menu dialog -------------------------------------------------------------
+
+    openMenu(section) {
+        const dlg = $('menu-dialog');
+        if (!dlg) return;
+        if (!this.menuOpen) {
+            this.cancelRewind();
+            this.menuOpen = true;
+            this.io.input.blocked = true;
+            this.io.releaseKeys();
+            this.menuResume = this.running && !this.debugMode;
+            if (this.menuResume) {
+                this.stop();
+                this.setStatus('Paused (menu)');
+                const bp = $('btn-pause');
+                if (bp) bp.textContent = 'RESUME';
+            }
+            this.syncSettingsUI();
+            this.renderBindings();
+            this.renderSlots();
+            this.renderRecents();
+            if (dlg.showModal) dlg.showModal();
+            else if (dlg.setAttribute) dlg.setAttribute('open', '');
+        }
+        const sec = section && $(section);
+        if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: 'start' });
+    }
+
+    closeMenu() {
+        const dlg = $('menu-dialog');
+        if (dlg && dlg.open !== false && dlg.close) dlg.close(); // fires 'close' -> onMenuClosed
+        else if (dlg && dlg.removeAttribute) dlg.removeAttribute('open');
+        this.onMenuClosed();
+    }
+
+    onMenuClosed() {
+        if (!this.menuOpen) return;
+        this.endCapture();
+        this.menuOpen = false;
+        this.io.input.blocked = false;
+        if (this.menuResume && this.romLoaded && !this.running && !this.debugMode) {
+            this.start();
+            this.setStatus('Running: ' + this.romName);
+        }
+        this.menuResume = false;
+    }
+
+    // ---- Rebinding -----------------------------------------------------------------
+
+    renderBindings() {
+        const b = this.settings.bindings;
+        for (const a of ACTIONS) {
+            const btn = $('bind-key-' + a);
+            if (!btn) continue;
+            const capturing = this.capture && this.capture.kind === 'key' && this.capture.action === a;
+            btn.textContent = capturing ? 'PRESS A KEY...' : b.keysText(a);
+            if (btn.setAttribute) btn.setAttribute('aria-label', 'Keyboard binding for ' + ACTION_LABELS[a] + ': ' + b.keysText(a) + '. Activate to change.');
+        }
+        for (const a of PAD_ACTIONS) {
+            const btn = $('bind-pad-' + a);
+            if (!btn) continue;
+            const capturing = this.capture && this.capture.kind === 'pad' && this.capture.action === a;
+            const text = b.pad[a].length ? b.pad[a].map(padLabel).join(' / ') : '-';
+            btn.textContent = capturing ? 'PRESS A BUTTON...' : text;
+            if (btn.setAttribute) btn.setAttribute('aria-label', 'Gamepad binding for ' + ACTION_LABELS[a] + ': ' + text + '. Activate to change.');
+        }
+    }
+
+    beginCapture(kind, action) {
+        this.capture = { kind, action, baseline: new Set() };
+        if (kind === 'pad') {
+            const pad = this.firstPad();
+            if (pad) pad.buttons.forEach((bt, i) => { if (bt && bt.pressed) this.capture.baseline.add(i); });
+            requestAnimationFrame(() => this.capturePadTick());
+        }
+        this.renderBindings();
+    }
+
+    endCapture() {
+        if (!this.capture) return;
+        this.capture = null;
+        this.renderBindings();
+    }
+
+    firstPad() {
+        const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : null;
+        if (!pads) return null;
+        for (let i = 0; i < pads.length; i++) if (pads[i] && pads[i].connected !== false) return pads[i];
+        return null;
+    }
+
+    capturePadTick() {
+        const cap = this.capture;
+        if (!cap || cap.kind !== 'pad') return;
+        const pad = this.firstPad();
+        if (pad) {
+            for (let i = 0; i < pad.buttons.length; i++) {
+                const down = !!(pad.buttons[i] && pad.buttons[i].pressed);
+                if (!down) cap.baseline.delete(i);
+                else if (!cap.baseline.has(i)) {
+                    this.settings.bindings.bindPad(cap.action, i);
+                    this.settings.save();
+                    this.capture = null;
+                    this.renderBindings();
+                    return;
+                }
+            }
+        }
+        requestAnimationFrame(() => this.capturePadTick());
+    }
+
+    onCaptureKey(e) {
+        const cap = this.capture;
+        if (!cap || cap.kind !== 'key') return false;
+        e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        if (e.key === 'Escape') { this.endCapture(); return true; }
+        const token = keyToken(e);
+        if (!token || IGNORED_BIND_KEYS.has(token)) return true;
+        this.settings.bindings.bindKey(cap.action, token);
+        this.settings.save();
+        this.capture = null;
+        this.renderBindings();
+        this.updateLegend();
+        return true;
+    }
+
+    resetBindings() {
+        this.endCapture();
+        this.settings.resetBindings();
+        this.renderBindings();
+        this.updateLegend();
+    }
+
+    // The on-page control legend follows the current key bindings.
+    updateLegend() {
+        const b = this.settings.bindings;
+        const first = (a) => (b.keys[a].length ? keyLabel(b.keys[a][0]) : '-');
+        const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+        const arrows = b.keys.up[0] === 'ArrowUp' && b.keys.down[0] === 'ArrowDown'
+            && b.keys.left[0] === 'ArrowLeft' && b.keys.right[0] === 'ArrowRight';
+        set('legend-dpad', arrows ? 'ARROWS' : ['up', 'left', 'down', 'right'].map(first).join(' '));
+        set('legend-ba', first('b') + ' / ' + first('a'));
+        set('legend-start', first('start'));
+        set('legend-select', first('select'));
+        set('legend-turbo', first('turbo'));
+        set('legend-rewind', first('rewind'));
+        set('legend-pause', first('pause'));
+    }
+
+    // ---- Recently loaded ROM files ---------------------------------------------------
+
+    async rememberRom(name, bytes) {
+        try {
+            await this.recents.add(name, bytes);
+            if (this.menuOpen) this.renderRecents();
+        } catch (e) {
+            console.warn("Could not remember ROM", e);
+        }
+    }
+
+    async renderRecents() {
+        let list = [];
+        try { list = await this.recents.list(); } catch (e) { list = []; }
+        this.recentList = list;
+        for (let i = 1; i <= 6; i++) {
+            const row = $('recent-' + i + '-row');
+            if (!row) continue;
+            const entry = list[i - 1];
+            row.style.display = entry ? 'flex' : 'none';
+            const open = $('recent-' + i + '-open');
+            const del = $('recent-' + i + '-del');
+            if (entry && open) {
+                open.textContent = entry.name + ' (' + Math.max(1, Math.round(entry.size / 1024)) + ' KB)';
+                if (open.setAttribute) open.setAttribute('aria-label', 'Open ' + entry.name);
+            }
+            if (entry && del && del.setAttribute) del.setAttribute('aria-label', 'Remove ' + entry.name + ' from the list');
+        }
+        const none = $('recent-empty');
+        if (none) none.style.display = list.length ? 'none' : 'block';
+    }
+
+    async openRecent(index) {
+        const entry = this.recentList && this.recentList[index];
+        if (!entry) return false;
+        let bytes = null;
+        try { bytes = await this.recents.get(entry.name); } catch (e) { bytes = null; }
+        if (!bytes) { this.setStatus('Could not read ' + entry.name); await this.renderRecents(); return false; }
+        this.closeMenu();
+        this.bootRom(bytes, entry.name);
+        this.recents.touch(entry.name).catch(() => {});
+        return true;
+    }
+
+    async deleteRecent(index) {
+        const entry = this.recentList && this.recentList[index];
+        if (!entry) return;
+        try { await this.recents.remove(entry.name); } catch (e) { console.warn("Remove failed", e); }
+        await this.renderRecents();
+    }
+
+    // ---- Page wiring for the features above -------------------------------------------
+
+    bindExtraUI() {
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        const flash = (btn, text, back) => {
+            if (!btn) return;
+            btn.textContent = text;
+            setTimeout(() => { btn.textContent = back; }, 1000);
+        };
+
+        // Menu dialog
+        on('btn-states', 'click', () => this.openMenu('sec-states'));
+        on('btn-recent', 'click', () => this.openMenu('sec-recent'));
+        on('btn-settings', 'click', () => this.openMenu('sec-display'));
+        on('btn-menu-mobile', 'click', () => this.openMenu('sec-states'));
+        on('menu-close', 'click', () => this.closeMenu());
+        const dlg = $('menu-dialog');
+        if (dlg) {
+            dlg.addEventListener('close', () => this.onMenuClosed());
+            dlg.addEventListener('cancel', (e) => { if (this.capture) e.preventDefault(); });
+            dlg.addEventListener('click', (e) => { if (e.target === dlg) this.closeMenu(); });
+        }
+        // Key capture runs before everything else (capture phase) so the pressed key is not acted on
+        document.addEventListener('keydown', (e) => { this.onCaptureKey(e); }, true);
+
+        // Rewind: hold the button (pointer or Space)
+        for (const [id, src] of [['btn-rewind', 'btn'], ['btn-rewind-mobile', 'btn-mobile']]) {
+            const btn = $(id);
+            if (!btn) continue;
+            const down = (e) => { if (e && e.preventDefault) e.preventDefault(); this.setRewind(src, true); };
+            const up = () => this.setRewind(src, false);
+            btn.addEventListener('pointerdown', down);
+            btn.addEventListener('pointerup', up);
+            btn.addEventListener('pointercancel', up);
+            btn.addEventListener('pointerleave', up);
+            btn.addEventListener('blur', up);
+            btn.addEventListener('contextmenu', (e) => { if (e && e.preventDefault) e.preventDefault(); });
+            btn.addEventListener('keydown', (e) => {
+                if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); if (!e.repeat) this.setRewind(src, true); }
+            });
+            btn.addEventListener('keyup', (e) => {
+                if (e.key === ' ' || e.key === 'Spacebar') { e.preventDefault(); this.setRewind(src, false); }
+            });
+        }
+
+        // Slots
+        on('btn-slot', 'click', () => this.cycleSlot());
+        for (let n = 1; n <= SLOT_COUNT; n++) {
+            on('slot-' + n + '-save', 'click', async () => {
+                this.setSlot(n);
+                const btn = $('slot-' + n + '-save');
+                const ok = await this.saveState(n);
+                flash(btn, ok ? 'SAVED!' : 'FAILED', 'SAVE');
+                this.renderSlots();
+            });
+            on('slot-' + n + '-load', 'click', async () => {
+                this.setSlot(n);
+                const btn = $('slot-' + n + '-load');
+                const ok = await this.loadState(n);
+                flash(btn, ok ? 'LOADED!' : 'EMPTY', 'LOAD');
+            });
+        }
+
+        // Settings
+        on('volume-slider', 'input', () => {
+            const v = Number($('volume-slider').value) / 100;
+            if (!Number.isFinite(v)) return;
+            this.settings.set('volume', Math.min(1, Math.max(0, v)));
+            if (this.settings.get('muted') && v > 0) this.settings.set('muted', false);
+            this.applyVolume();
+            this.syncSettingsUI();
+        });
+        on('btn-mute', 'click', () => this.toggleMute());
+        on('opt-integer', 'change', () => { this.settings.set('integerScale', !!$('opt-integer').checked); this.applyScale(); });
+        on('opt-smooth', 'change', () => { this.settings.set('smoothing', !!$('opt-smooth').checked); this.applyScale(); });
+        on('opt-rewind', 'change', () => { this.settings.set('rewind', !!$('opt-rewind').checked); this.applySettings(); });
+        on('btn-fullscreen', 'click', () => this.toggleFullscreen());
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('resize', () => this.applyScale());
+        document.addEventListener('fullscreenchange', () => this.applyScale());
+
+        // Bindings
+        for (const a of ACTIONS) on('bind-key-' + a, 'click', () => this.beginCapture('key', a));
+        for (const a of PAD_ACTIONS) on('bind-pad-' + a, 'click', () => this.beginCapture('pad', a));
+        on('btn-bindings-reset', 'click', () => this.resetBindings());
+
+        // Recent ROMs
+        for (let i = 1; i <= 6; i++) {
+            on('recent-' + i + '-open', 'click', () => this.openRecent(i - 1));
+            on('recent-' + i + '-del', 'click', () => this.deleteRecent(i - 1));
+        }
+    }
+
+    // Offline support: only over http(s); file:// has no service workers.
+    registerServiceWorker() {
+        if (typeof navigator === 'undefined' || !navigator.serviceWorker || typeof location === 'undefined'
+            || !/^https?:$/.test(location.protocol)) return null;
+        try {
+            return Promise.resolve(navigator.serviceWorker.register('sw.js')).catch((e) => console.warn("Service worker not registered", e));
+        } catch (e) {
+            return null;
+        }
+    }
+
     // ---- Main loop ---------------------------------------------------------
 
     loop(timestamp) {
         if (!this.running) return;
         if (typeof this.io.pollGamepad === 'function') this.io.pollGamepad();
+
+        if (this.rewinding) {
+            try {
+                this.rewindStep();
+            } catch (e) {
+                console.error("Rewind failed:", e);
+                this.cancelRewind();
+                this.rewindBuf.clear();
+            }
+            this.frameId = requestAnimationFrame((t) => this.loop(t));
+            return;
+        }
 
         if (this.lastTime === 0) this.lastTime = timestamp;
         const elapsed = timestamp - this.lastTime;
@@ -5514,6 +8198,10 @@ class Gameboy {
                     frameReady = true;
                     this.frameCount++;
                     this.sramFrames++;
+                    if (this.rewindOn && ++this.rewindFrames >= REWIND_INTERVAL) {
+                        this.rewindFrames = 0;
+                        this.captureRewind();
+                    }
                 }
             }
 
@@ -5560,6 +8248,9 @@ class Gameboy {
 function initEmulator() {
     const gb = new Gameboy();
     window.gb = gb; // For debugging
+    // Offline support (http/https only); registered after load so it never competes with startup
+    if (document.readyState === 'complete') gb.registerServiceWorker();
+    else window.addEventListener('load', () => gb.registerServiceWorker());
 }
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initEmulator);

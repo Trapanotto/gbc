@@ -483,15 +483,30 @@ test('HALT bug: IME=0 with pending interrupt executes the next byte twice', () =
     assert.equal(cpu.pc, 0x102);
 });
 
-test('HALT with IME=1 and interrupt already pending services it immediately', () => {
-    const { cpu, mmu } = mk([0xFB, 0x76, 0x00]); // EI; HALT (IME becomes 1 before HALT)
+test('EI; HALT with an interrupt already pending: serviced at once, returns to the HALT', () => {
+    // EI's delay makes HALT run with IME=0 (HALT bug); the dispatch then pushes the
+    // address of the HALT itself (SameSuite interrupt/ei_delay_halt, Pan Docs "halt bug").
+    const { cpu, mmu } = mk([0xFB, 0x76, 0x00]);
     mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
     cpu.step();
     cpu.step();
     assert.equal(cpu.halted, false);
+    assert.equal(cpu.ime, true);
     assert.equal(cpu.step(), 20);
     assert.equal(cpu.pc, 0x40);
-    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x102);
+    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x101);
+});
+
+test('HALT with IME=1 and an interrupt already pending services it, returning after the HALT', () => {
+    const { cpu, mmu } = mk([0xFB, 0x00, 0x76, 0x00]); // EI; NOP; HALT
+    cpu.step(); cpu.step(); // IME=1 now
+    mmu.ie = 0x00; mmu.io[0x0F] = 0x01; // requested but masked by IE
+    cpu.step();    // HALT really halts
+    assert.equal(cpu.halted, true);
+    mmu.ie = 0x01; // now pending: wake and dispatch
+    assert.equal(cpu.step(), 20);
+    assert.equal(cpu.pc, 0x40);
+    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x103);
 });
 
 // ---- STOP / CGB speed switch ----

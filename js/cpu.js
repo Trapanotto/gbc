@@ -214,7 +214,7 @@ export class CPU {
         this.pend += 4;
         if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
             this.sync();
-            if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+            if ((addr >= 0xFF10 && addr < 0xFF40) || addr === 0xFF76 || addr === 0xFF77) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
         }
         return this.mmu.readByte(addr);
@@ -297,15 +297,20 @@ export class CPU {
         }
 
         if (this.ime && pending !== 0) {
+            // EI; HALT with an interrupt pending: the HALT bug meets the dispatch, which
+            // pushes the address of the HALT itself (it runs again after RETI).
+            if (this.special & S_HALT_BUG) {
+                this.special &= ~S_HALT_BUG;
+                this.pc = (this.pc - 1) & 0xFFFF;
+            }
             this.dispatch();
             return this.endStep();
         }
 
-        // EI enables interrupts only after the instruction following it.
-        if (this.special & S_EI) {
-            this.special &= ~S_EI;
-            this.ime = true;
-        }
+        // EI enables interrupts only after the instruction following it (that
+        // instruction still runs with IME=0, which matters for HALT; a DI wins).
+        const ei = (this.special & S_EI) !== 0;
+        if (ei) this.special &= ~S_EI;
 
         const pc = this.pc;
         const opcode = this.rd(pc);
@@ -315,6 +320,7 @@ export class CPU {
             this.pc = (pc + 1) & 0xFFFF;
         }
         this.execute(opcode);
+        if (ei && opcode !== 0xF3) this.ime = true;
         return this.endStep();
     }
 

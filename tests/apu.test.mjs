@@ -131,24 +131,41 @@ describe('DAC check on trigger', () => {
 });
 
 describe('noise channel period', () => {
-    test('period for divisor codes 0..7 at clock shift 0 and 3', () => {
+    test('counter increment period for divisor codes 0..7', () => {
         const apu = powerOn();
-        const base = [8, 16, 32, 48, 64, 80, 96, 112];
+        const base = [4, 8, 16, 24, 32, 40, 48, 56];
         for (let code = 0; code < 8; code++) {
             apu.writeByte(0xFF22, code);
-            assert.equal(apu.ch4.getPeriod(), base[code], `shift 0, code ${code}`);
-
-            apu.writeByte(0xFF22, (3 << 4) | code);
-            assert.equal(apu.ch4.getPeriod(), base[code] * 8, `shift 3, code ${code}`);
+            assert.equal(apu.ch4.getStage1(), base[code], `code ${code}`);
         }
     });
 
-    test('trigger loads the timer with the period', () => {
+    test('LFSR clocks every period (8*divisor << shift) once running', () => {
         const apu = powerOn();
         apu.writeByte(0xFF21, 0xF0);
-        apu.writeByte(0xFF22, (2 << 4) | 5);
+        apu.writeByte(0xFF22, (2 << 4) | 5); // 80 << 2 = 320 cycles per LFSR clock
         apu.writeByte(0xFF23, 0x80);
-        assert.equal(apu.ch4.timer, 80 << 2);
+        const ch4 = apu.ch4;
+        ch4.step(64); // start delay and first counter increments
+        let clocks = 0;
+        let last = ch4.lfsr;
+        for (let i = 0; i < 320 * 8; i++) {
+            ch4.step(1);
+            if (ch4.lfsr !== last) { clocks++; last = ch4.lfsr; }
+        }
+        assert.ok(clocks >= 7 && clocks <= 9, `clocks ${clocks}`);
+    });
+
+    test('a trigger resets the LFSR and the counter', () => {
+        const apu = powerOn();
+        apu.writeByte(0xFF21, 0xF0);
+        apu.writeByte(0xFF22, 0x00);
+        apu.writeByte(0xFF23, 0x80);
+        apu.ch4.step(200);
+        assert.notEqual(apu.ch4.lfsr, 0x7FFF);
+        apu.writeByte(0xFF23, 0x80);
+        assert.equal(apu.ch4.lfsr, 0x7FFF);
+        assert.equal(apu.ch4.counter, 0);
     });
 });
 
@@ -159,11 +176,14 @@ describe('noise 7-bit LFSR', () => {
         apu.writeByte(0xFF21, 0xF0);
         apu.writeByte(0xFF23, 0x80);
         const ch4 = apu.ch4;
+        ch4.step(64); // let the start delay pass
         const start = ch4.lfsr & 0x7F;
 
         const repeats = [];
         for (let i = 1; i <= 127; i++) {
-            ch4.step(16); // exactly one LFSR clock
+            // advance until the next LFSR clock
+            const before = ch4.lfsr;
+            for (let n = 0; n < 64 && ch4.lfsr === before; n++) ch4.step(1);
             if ((ch4.lfsr & 0x7F) === start) repeats.push(i);
         }
         assert.deepEqual(repeats, [127]);
@@ -566,8 +586,10 @@ describe('extra length clocking (NRx4)', () => {
 });
 
 describe('sweep', () => {
-    function setup(nr10, freq) {
+    // DMG-style immediate overflow checks; the CGB delays are tested separately below.
+    function setup(nr10, freq, cgb = false) {
         const apu = powerOn();
+        apu.ch1.delayedSweepCheck = cgb;
         apu.writeByte(0xFF12, 0x08);
         apu.writeByte(0xFF10, nr10);
         apu.writeByte(0xFF13, freq & 0xFF);
@@ -579,6 +601,27 @@ describe('sweep', () => {
         assert.equal(setup(0x01, 0x7FF).ch1.enabled, false);
         assert.equal(setup(0x11, 0x7FF).ch1.enabled, false);
         assert.equal(setup(0x10, 0x7FF).ch1.enabled, true); // shift 0: no calculation
+    });
+
+    test('CGB: the trigger overflow check lands 36 cycles after the trigger', () => {
+        const apu = setup(0x01, 0x7FF, true);
+        assert.equal(apu.ch1.enabled, true);
+        apu.step(32);
+        assert.equal(apu.ch1.enabled, true);
+        apu.step(8);
+        assert.equal(apu.ch1.enabled, false);
+    });
+
+    test('CGB: the overflow check after a sweep update is delayed 32 cycles', () => {
+        const apu = setup(0x11, 0x500, true);
+        apu.step(64); // past the trigger lock
+        apu.ch1.tickSweep();
+        assert.equal(apu.ch1.freq, 0x780);
+        assert.equal(apu.ch1.enabled, true);
+        apu.step(16);
+        assert.equal(apu.ch1.enabled, true); // the follow-up check is delayed 32 cycles
+        apu.step(24);
+        assert.equal(apu.ch1.enabled, false);
     });
 
     test('sweep is enabled on trigger if period or shift is non-zero', () => {
@@ -814,6 +857,7 @@ describe('model selection and savestates of the new state', () => {
 
     test('envelope/sweep/wave buffer state round-trips; old savestates still load', () => {
         const a = powerOn();
+        a.ch1.delayedSweepCheck = false;
         a.writeByte(0xFF12, 0x08); a.writeByte(0xFF10, 0x19); a.writeByte(0xFF14, 0x84);
         a.ch3.sampleBuf = 0x5A; a.ch3.readAge = 0;
         const data = JSON.parse(JSON.stringify(a.save()));
@@ -859,4 +903,56 @@ test('large step() calls produce the same samples as many small ones (no zero-fi
     // Sample boundaries fall on 16- instead of 4-cycle steps, so allow a small difference;
     // the zero-filled gaps this guards against differ by the full signal amplitude.
     assert.ok(maxDiff < 0.04, `samples differ by up to ${maxDiff}`);
+});
+
+describe('PCM12 / PCM34 and CGB timing state', () => {
+    test('PCM12/PCM34 expose the current digital outputs of the channels', () => {
+        const apu = powerOn();
+        assert.equal(apu.readPcm(0xFF76), 0);
+        assert.equal(apu.readPcm(0xFF77), 0);
+        apu.ch1.enabled = true; apu.ch1.dacEnabled = true; apu.ch1.vol = 9; apu.ch1.duty = 3; apu.ch1.dutyPos = 2; apu.ch1.suppressed = false; apu.ch1.dutyLatch = 3;
+        apu.ch2.enabled = true; apu.ch2.dacEnabled = true; apu.ch2.vol = 5; apu.ch2.duty = 3; apu.ch2.dutyPos = 2; apu.ch2.suppressed = false; apu.ch2.dutyLatch = 3;
+        // duty 3 (75%) at step 2 is high
+        assert.equal(apu.readPcm(0xFF76), 0x59);
+    });
+
+    test('a DIV reset with DIV-APU bit set produces an extra frame sequencer event', () => {
+        const apu = powerOn();
+        apu.step(4096);
+        const step = apu.fsStep;
+        apu.divReset();
+        assert.equal(apu.fsStep, (step + 1) & 7);
+        assert.equal(apu.fsTimer, 0);
+        apu.divReset(); // bit now clear: no event
+        assert.equal(apu.fsStep, (step + 1) & 7);
+    });
+
+    test('envelope zombie mode: raising the period of a running channel bumps the volume', () => {
+        const apu = powerOn();
+        apu.writeByte(0xFF17, 0x88);   // vol 8, increase, period 0
+        apu.writeByte(0xFF19, 0x80);
+        apu.writeByte(0xFF17, 0x88);   // rewritten while running: +1 glitch
+        assert.equal(apu.ch2.vol, 9);
+    });
+
+    test('new timing state survives a savestate round trip', () => {
+        const a = powerOn();
+        a.writeByte(0xFF21, 0xF0); a.writeByte(0xFF22, 0x13); a.writeByte(0xFF23, 0x80);
+        a.writeByte(0xFF12, 0xF0); a.writeByte(0xFF10, 0x11); a.writeByte(0xFF14, 0x83);
+        a.step(1234);
+        const data = JSON.parse(JSON.stringify(a.save()));
+        const b = new APU();
+        b.load(data);
+        assert.equal(b.clk, a.clk);
+        assert.equal(b.ch4.counter, a.ch4.counter);
+        assert.equal(b.ch4.running, a.ch4.running);
+        assert.equal(b.ch1.sweepCheckTimer, a.ch1.sweepCheckTimer);
+        assert.equal(b.ch1.suppressed, a.ch1.suppressed);
+        a.step(5000); b.step(5000);
+        assert.equal(b.ch4.lfsr, a.ch4.lfsr);
+        // old savestates without the new fields still load
+        for (const k of ['running', 'armTimer', 'counter', 'prevBit']) delete data.ch4[k];
+        delete data.clk;
+        assert.doesNotThrow(() => new APU().load(data));
+    });
 });
