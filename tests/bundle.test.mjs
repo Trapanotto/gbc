@@ -15,7 +15,7 @@ test('bundle is a valid classic script and boots without module support', () => 
     const code = build();
     assert.ok(!/^\s*(import|export)\b/m.test(code));
     const listeners = {};
-    const el = () => ({ addEventListener() {}, style: {}, classList: { add() {}, remove() {} }, textContent: '',
+    const el = () => ({ addEventListener() {}, style: {}, classList: { add() {}, remove() {}, toggle() {} }, textContent: '',
         getContext: () => ({ fillRect() {}, putImageData() {}, fillStyle: '' }) });
     const document = { readyState: 'complete', getElementById: el, querySelector: el, hidden: false,
         addEventListener: (t, f) => { listeners[t] = f; } };

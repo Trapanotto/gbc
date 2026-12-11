@@ -59,9 +59,12 @@ export class IO {
         // Serial port
         this.sb = 0;            // FF01
         this.sc = 0;            // FF02 bits 7, 1, 0 as written
-        this.serialCycles = 0;  // T-cycles left in a running internal-clock transfer (0 = none)
+        this.serialCycles = 0;  // T-cycles left in a running transfer (0 = none; external clock only with a link partner)
+        this.serialRx = -1;     // byte the link partner delivered for the running transfer (-1: none)
+        this.serialStall = 0;   // 1: internal-clock transfer past its last bit, waiting for the partner's reply
         this.onSerialByte = null; // (byte) => void, called when a transfer starts being clocked out
         this.serialIn = null;     // () => byte shifted in; null = no partner (0xFF)
+        this.link = null;         // LinkPort (js/link.js) while a link cable is plugged in; null = no cable
 
         // Joypad sources: which sources (keys, touch, gamepad) hold each button.
         this.holders = {};
@@ -272,6 +275,9 @@ export class IO {
         this.sb = 0;
         this.sc = 0;
         this.serialCycles = 0;
+        this.serialRx = -1;
+        this.serialStall = 0;
+        if (this.link !== null) this.link.resync();
         this.prepareSpeedSwitch = false;
         this.doubleSpeed = false;
         if (this.sgb) this.sgb.reset();
@@ -283,6 +289,8 @@ export class IO {
     }
 
     readJoypad() {
+        // SGB / colour: MLT_REQ multiplayer (joypad ID with both lines high, players 2-4 idle)
+        if (this.sgb && this.sgb.mlt) { const v = this.sgb.readJoypad(this.joypadState); if (v >= 0) return v; }
         const selectAction = (this.joypadState & 0x20) === 0;
         const selectDirection = (this.joypadState & 0x10) === 0;
         const btn = this.buttons;
@@ -374,6 +382,7 @@ export class IO {
         const old = this.divCounter;
         this.divCounter = (old + cycles) & 0xFFFF;
         if (this.serialCycles > 0) this.advanceSerial(cycles);
+        if (this.link !== null) this.link.advance(cycles); // link partner's request waiting for SC=$80
         if (this.reloadDelay > 0 || (this.tac & 0x04) !== 0) this.timerAdvance(old, cycles);
     }
 
@@ -422,27 +431,51 @@ export class IO {
 
     writeSC(val) {
         const cgb = this.cgb;
+        const old = this.sc;
         this.sc = val & (cgb ? 0x83 : 0x81);
         if ((this.sc & 0x81) === 0x81) {
             // Internal clock: the byte in SB starts being shifted out. The serial clock is
             // derived from the divider (bit 8, or bit 3 for the CGB fast clock): the transfer
             // ends on its 8th falling edge, so it is up to one bit period shorter than 8 bits.
-            const total = (cgb && (this.sc & 0x02)) ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            const fast = cgb && (this.sc & 0x02) !== 0;
+            const total = fast ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
             this.serialCycles = total - (this.divCounter & ((total >> 3) - 1));
+            this.serialRx = -1;
+            this.serialStall = 0;
             if (this.onSerialByte) this.onSerialByte(this.sb);
+            if (this.link !== null) this.link.masterStart(this.sb, fast);
         } else {
-            // Start bit clear aborts; external clock waits for a partner forever.
-            this.serialCycles = 0;
+            // Start bit clear aborts; external clock waits for a partner (forever without a
+            // link cable). An exchange the link partner is already clocking in keeps running.
+            if (!((this.sc & 0x80) !== 0 && (old & 0x81) === 0x80 && this.serialRx >= 0 && this.serialCycles > 0)) {
+                this.serialCycles = 0;
+                this.serialRx = -1;
+                this.serialStall = 0;
+            }
+            if (this.link !== null) this.link.scChanged();
         }
     }
 
     advanceSerial(cycles) {
         this.serialCycles -= cycles;
         if (this.serialCycles > 0) return;
+        // Link cable: the last bit is due but the partner's byte has not arrived yet: the
+        // bit clock stalls (up to the link timeout) instead of completing with garbage.
+        if (this.serialStall === 0 && this.serialRx < 0 && (this.sc & 0x01) !== 0
+            && this.link !== null && this.link.awaitingReply()) {
+            this.serialStall = 1;
+            this.serialCycles += this.link.timeoutCycles;
+            if (this.serialCycles > 0) return;
+        }
+        const timedOut = this.serialStall !== 0 && this.serialRx < 0;
+        const rx = this.serialRx;
         this.serialCycles = 0;
-        this.sb = this.serialIn ? (this.serialIn() & 0xFF) : 0xFF;
+        this.serialRx = -1;
+        this.serialStall = 0;
+        this.sb = rx >= 0 ? rx : (this.serialIn ? (this.serialIn() & 0xFF) : 0xFF);
         this.sc &= 0x7F;
         this.mmu.io[0x0F] |= 0x08;
+        if (this.link !== null) this.link.transferDone(timedOut);
     }
 
     // Number of T-cycles N >= 1 such that updateTimers(k) for any k < N (in one
@@ -516,7 +549,9 @@ export class IO {
             reloadedAgo: this.reloadedAgo >= 0 && this.reloadedAgo <= 8 ? this.reloadedAgo : -1,
             sb: this.sb,
             sc: this.sc,
-            serialCycles: this.serialCycles
+            serialCycles: this.serialCycles,
+            serialRx: this.serialRx,
+            serialStall: this.serialStall
         };
     }
 
@@ -536,5 +571,10 @@ export class IO {
         this.sb = (data.sb ?? 0) & 0xFF;
         this.sc = (data.sc ?? 0) & 0x83;
         this.serialCycles = Math.max(0, data.serialCycles ?? 0);
+        // Link cable state (absent in older states: nothing in flight)
+        this.serialRx = Number.isInteger(data.serialRx) && data.serialRx >= 0 && data.serialRx <= 0xFF ? data.serialRx : -1;
+        this.serialStall = data.serialStall ? 1 : 0;
+        if (this.link !== null) this.link.resync(); // re-requests a reply still awaited, or gives up
+        else if (this.serialStall !== 0 && this.serialRx < 0 && this.serialCycles > 1) this.serialCycles = 1; // no partner: 0xFF now
     }
 }

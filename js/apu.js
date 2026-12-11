@@ -39,6 +39,10 @@ const NOISE_RESTART_EXTRA = 8;
 const SWEEP_TRIGGER_CHECK_DELAY = 36;
 const SWEEP_OVERFLOW_DELAY = 4;
 const SWEEP_TRIGGER_LOCK = 12;
+// CGB: restarting a running channel right after a negate-mode sweep update (within the window)
+// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1)
+const SWEEP_NEG_RESTART_WINDOW = 8;
+const SWEEP_NEG_RESTART_EXTRA = 2;
 
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
@@ -892,6 +896,8 @@ class PulseChannel {
         this.sweepForce = false;   // the pending check is an overflow stop, not a recalculation
         this.trigAge = 1000;       // cycles since the last trigger (capped)
         this.sweepCheckTimer = 0;  // cycles until the overflow check that follows a sweep update (0 = none)
+        this.sweepUpdAge = 1000;   // cycles since the last sweep frequency update (capped)
+        this.sweepUpdNeg = false;  // ... and whether that update was in negate mode
 
         this.muted = false;
         this.dacEnabled = false;
@@ -908,6 +914,7 @@ class PulseChannel {
         this.updateSweep(0);
         this.sweepTimer = 0; this.shadowFreq = 0;
         this.sweepEnabled = false; this.sweepNegUsed = false; this.sweepCheckTimer = 0; this.sweepForce = false; this.trigAge = 1000;
+        this.sweepUpdAge = 1000; this.sweepUpdNeg = false;
     }
 
     updateEnvelope(val) {
@@ -950,6 +957,9 @@ class PulseChannel {
         this.since = 1000;
         if (!wasEnabled) this.suppressed = true;
         this.timer = (this.timer & 3) + (2048 - this.freq) * 4 + (wasEnabled ? PULSE_RESTART_DELAY : PULSE_START_DELAY);
+        if (this.id === 1 && wasEnabled && this.delayedSweepCheck && this.sweepUpdNeg && this.sweepUpdAge < SWEEP_NEG_RESTART_WINDOW) {
+            this.timer += SWEEP_NEG_RESTART_EXTRA;
+        }
 
         if (this.id === 1) {
             this.shadowFreq = this.freq;
@@ -987,11 +997,14 @@ class PulseChannel {
         } else if (update && this.sweepShift > 0) {
             this.shadowFreq = newFreq;
             this.freq = newFreq;
+            this.sweepUpdAge = 0;
+            this.sweepUpdNeg = this.sweepDir === -1;
         }
     }
 
     step(cycles) {
         if (this.trigAge < 1000) this.trigAge += cycles;
+        if (this.sweepUpdAge < 1000) this.sweepUpdAge += cycles;
         if (!this.enabled) {
             // Duty position and countdown stay frozen, but the 1 MHz phase keeps running
             this.timer = (this.timer - cycles) & 3;
@@ -1130,6 +1143,8 @@ class PulseChannel {
             sweepCheckTimer: this.sweepCheckTimer,
             sweepForce: this.sweepForce,
             trigAge: this.trigAge,
+            sweepUpdAge: this.sweepUpdAge,
+            sweepUpdNeg: this.sweepUpdNeg,
             dacEnabled: this.dacEnabled
         };
     }
@@ -1162,6 +1177,8 @@ class PulseChannel {
         this.sweepCheckTimer = data.sweepCheckTimer | 0;
         this.sweepForce = !!data.sweepForce;
         this.trigAge = data.trigAge ?? 1000;
+        this.sweepUpdAge = data.sweepUpdAge ?? 1000;
+        this.sweepUpdNeg = !!data.sweepUpdNeg;
         this.dacEnabled = data.dacEnabled;
     }
 }

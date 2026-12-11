@@ -149,8 +149,24 @@ export const DEFAULT_SETTINGS = {
     integerScale: false,
     smoothing: false,
     rewind: true,
+    // ---- SGB / colour ----
+    sgb: true,                // Super Game Boy features for SGB cartridges
+    sgbBorder: true,          // show the SGB border (256x224 picture) when the game sends one
+    colorCorrection: 'cgb',   // CGB colours: 'raw' | 'cgb' | 'gba' (see COLOR_CORRECTION_MODES in ppu.js)
+    dmgPalette: 'green',      // DMG shades: a key of DMG_PALETTES
+    // ---- end SGB / colour ----
     bindings: null,
 };
+
+// ---- SGB / colour: DMG palettes (shade 0 = lightest .. 3 = darkest), set via ppu.setDmgColors ----
+export const DMG_PALETTES = {
+    green: { label: 'Classic green', colors: [[224, 248, 208], [136, 192, 112], [52, 104, 86], [8, 24, 32]] },
+    grey: { label: 'Grey', colors: [[255, 255, 255], [170, 170, 170], [85, 85, 85], [0, 0, 0]] },
+    pocket: { label: 'Pocket', colors: [[196, 207, 161], [139, 149, 109], [77, 83, 60], [31, 31, 31]] },
+    dmg: { label: 'Original DMG', colors: [[155, 188, 15], [139, 172, 15], [48, 98, 48], [15, 56, 15]] },
+};
+export const COLOR_CORRECTION_LABELS = { raw: 'Off (raw)', cgb: 'CGB LCD', gba: 'GBA' };
+// ---- end SGB / colour ----
 
 // Small persisted settings object. `values` holds the plain settings, `bindings` the input map.
 export class Settings {
@@ -174,6 +190,10 @@ export class Settings {
         if (data && typeof data === 'object') {
             if (typeof data.volume === 'number' && data.volume >= 0 && data.volume <= 1) v.volume = data.volume;
             for (const k of ['muted', 'integerScale', 'smoothing', 'rewind']) if (typeof data[k] === 'boolean') v[k] = data[k];
+            // SGB / colour
+            for (const k of ['sgb', 'sgbBorder']) if (typeof data[k] === 'boolean') v[k] = data[k];
+            if (Object.prototype.hasOwnProperty.call(COLOR_CORRECTION_LABELS, data.colorCorrection)) v.colorCorrection = data.colorCorrection;
+            if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, data.dmgPalette)) v.dmgPalette = data.dmgPalette;
         }
         this.values = v;
         this.bindings.set(data && data.bindings);

@@ -956,3 +956,42 @@ describe('PCM12 / PCM34 and CGB timing state', () => {
         assert.doesNotThrow(() => new APU().load(data));
     });
 });
+
+describe('CGB: restart right after a negate-mode sweep update', () => {
+    // NR10 = period 1, shift 7, negate or add; the channel runs at 0x7FF and the sweep tick lowers it.
+    function restartTimer(nr10, ageBeforeRestart) {
+        const apu = powerOnModel(true);
+        apu.writeByte(0xFF12, 0x80);
+        apu.writeByte(0xFF10, nr10);
+        apu.writeByte(0xFF13, 0xF0);
+        apu.writeByte(0xFF14, 0x86);
+        const ch = apu.ch1;
+        ch.trigAge = 1000;
+        ch.sweepTimer = 1;
+        ch.tickSweep();                       // sweep update: frequency changes
+        if (ageBeforeRestart > 0) ch.sweepUpdAge = ageBeforeRestart;
+        const phase = ch.timer & 3;
+        ch.freq = 0x7F0;                      // same period either way, isolate the delay
+        ch.trigger(0);
+        return ch.timer - phase - (2048 - 0x7F0) * 4;
+    }
+
+    test('negate-mode update just before the restart lengthens the first step by 2 cycles', () => {
+        const base = restartTimer(0x1F, 500);  // update long ago
+        const fresh = restartTimer(0x1F, 0);   // update right before the restart
+        assert.equal(fresh - base, 2);
+    });
+
+    test('an additive update does not change the restart delay', () => {
+        assert.equal(restartTimer(0x17, 0), restartTimer(0x17, 500));
+    });
+
+    test('update age and direction survive a savestate round trip', () => {
+        const apu = powerOnModel(true);
+        apu.ch1.sweepUpdAge = 3; apu.ch1.sweepUpdNeg = true;
+        const b = new APU();
+        b.load(JSON.parse(JSON.stringify(apu.save())));
+        assert.equal(b.ch1.sweepUpdAge, 3);
+        assert.equal(b.ch1.sweepUpdNeg, true);
+    });
+});

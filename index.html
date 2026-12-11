@@ -40,6 +40,8 @@
                 <canvas id="screen" width="160" height="144" role="img" aria-label="Game screen"></canvas>
                 <span id="fps-counter" style="display:none;">FPS: 0</span>
                 <span id="rewind-indicator" role="status" style="display:none;">&lt;&lt; REWIND</span>
+                <!-- iOS asks for motion access only from a tap (MBC7 tilt carts) -->
+                <button id="btn-tilt" class="tilt-btn" style="display:none;">ENABLE TILT</button>
             </div>
             <!-- Debug Output Area -->
             <!-- Debug Output Area Moved to Sidebar -->
@@ -121,16 +123,27 @@
                     <button id="btn-settings" class="sys-btn">SETTINGS</button>
                     <button id="btn-fullscreen" class="sys-btn">FULLSCREEN</button>
                 </div>
-            </div>
-
-            <div id="debug-area" class="debug-panel" style="display:none;">
-                <textarea id="debug-log" readonly rows="10"></textarea>
-                <button id="btn-copy" class="sys-btn" style="width: 100%; margin-top: 5px;">COPY LOG</button>
+                <!-- LINK -->
+                <div class="sys-btn-row">
+                    <button id="btn-link" class="sys-btn" aria-label="Link cable: connect two emulators">LINK CABLE</button>
+                </div>
+                <!-- /LINK -->
             </div>
 
             <div class="status-area">
                 <p>Status: <span id="status-text">Ready</span></p>
             </div>
+        </div>
+
+        <!-- DEBUGGER: panel (tabs are built by js/debugger.js into #dbg-root); beside the screen on
+             desktop, a bottom sheet on phones. The log + COPY LOG are the original debug output. -->
+        <div id="debug-area" class="debug-panel" style="display:none;">
+            <div id="dbg-root"></div>
+            <details class="dbg-logbox">
+                <summary>LOG</summary>
+                <textarea id="debug-log" readonly rows="10"></textarea>
+                <button id="btn-copy" class="sys-btn" style="width: 100%; margin-top: 5px;">COPY LOG</button>
+            </details>
         </div>
 
         <div class="mobile-controls" id="mobile-gamepad">
@@ -139,6 +152,7 @@
                 <button id="btn-load-mobile" class="sys-btn-mobile-state">LOAD</button>
                 <button id="btn-turbo-mobile" class="sys-btn-mobile-state">TURBO</button>
                 <button id="btn-rewind-mobile" class="sys-btn-mobile-state" aria-label="Rewind (hold)">REWIND</button>
+                <button id="btn-debug-mobile" class="sys-btn-mobile-state" aria-label="Open the debugger">DEBUG</button>
             </div>
             <div class="controls-upper">
                 <div class="dpad">
@@ -262,6 +276,27 @@
             <label class="opt-check"><input type="checkbox" id="opt-integer"> Integer scaling (sharp pixels)</label>
             <label class="opt-check"><input type="checkbox" id="opt-smooth"> Smooth scaling (blurry)</label>
             <label class="opt-check"><input type="checkbox" id="opt-rewind" checked> Enable rewind (uses memory)</label>
+            <!-- SGB / colour -->
+            <div class="opt-row">
+                <label for="opt-color-correction" class="opt-label">GBC COLOURS</label>
+                <select id="opt-color-correction" class="opt-select">
+                    <option value="raw">Off (raw)</option>
+                    <option value="cgb">CGB LCD</option>
+                    <option value="gba">GBA</option>
+                </select>
+            </div>
+            <div class="opt-row">
+                <label for="opt-dmg-palette" class="opt-label">GB PALETTE</label>
+                <select id="opt-dmg-palette" class="opt-select">
+                    <option value="green">Classic green</option>
+                    <option value="grey">Grey</option>
+                    <option value="pocket">Pocket</option>
+                    <option value="dmg">Original DMG</option>
+                </select>
+            </div>
+            <label class="opt-check"><input type="checkbox" id="opt-sgb" checked> Super Game Boy features (SGB games; takes effect after reset)</label>
+            <label class="opt-check"><input type="checkbox" id="opt-sgb-border" checked> Show SGB border</label>
+            <!-- end SGB / colour -->
         </section>
 
         <section id="sec-controls" aria-labelledby="h-controls">
@@ -358,6 +393,58 @@
             </div>
             <button id="btn-bindings-reset" class="sys-btn">RESET TO DEFAULTS</button>
         </section>
+
+        <!-- LINK: two-player link cable (js/link.js) -->
+        <section id="sec-link" aria-labelledby="h-link">
+            <h3 id="h-link">LINK CABLE</h3>
+            <p class="hint">Connects two emulators like a Game Boy link cable (two-player games, trading). Each side loads its own ROM. Turbo and rewind are off while linked; pausing or opening this menu makes the other side's transfers time out.</p>
+            <div class="opt-row">
+                <label for="link-mode">MODE</label>
+                <select id="link-mode" class="link-select">
+                    <option value="local">Same browser (two tabs or windows)</option>
+                    <option value="host">Two devices: host</option>
+                    <option value="join">Two devices: join</option>
+                </select>
+            </div>
+            <div id="link-local" class="link-panel">
+                <div class="opt-row">
+                    <label for="link-room">ROOM</label>
+                    <input type="text" id="link-room" class="link-input" value="gbc" maxlength="40" autocomplete="off" spellcheck="false">
+                    <button id="link-local-connect" class="sys-btn">CONNECT</button>
+                </div>
+                <p class="hint">Open this page in a second tab or window, pick the same room and connect there too. Nothing leaves this browser.</p>
+            </div>
+            <div id="link-rtc" class="link-panel" hidden>
+                <p class="hint">Direct WebRTC connection between the two browsers. There is no server: the codes are exchanged by you (chat, mail, ...). Without STUN only devices on the same network can connect.</p>
+                <label class="opt-check"><input type="checkbox" id="link-stun"> Use STUN (needed across different networks)</label>
+                <div class="opt-row">
+                    <label for="link-stun-url">STUN</label>
+                    <input type="text" id="link-stun-url" class="link-input" value="stun:stun.l.google.com:19302" autocomplete="off" spellcheck="false">
+                </div>
+                <p class="hint">When ticked, both browsers contact this STUN server to learn their public address; the server sees your IP address. Nothing else is sent to it.</p>
+            </div>
+            <div id="link-host" class="link-panel" hidden>
+                <button id="link-host-start" class="sys-btn">1. CREATE OFFER CODE</button>
+                <label class="link-label" for="link-offer-out">Offer code: send it to the other player</label>
+                <textarea id="link-offer-out" class="link-code" rows="3" readonly></textarea>
+                <button id="link-offer-copy" class="sys-btn">COPY</button>
+                <label class="link-label" for="link-answer-in">2. Paste the answer code you got back</label>
+                <textarea id="link-answer-in" class="link-code" rows="3" spellcheck="false"></textarea>
+                <button id="link-answer-accept" class="sys-btn">CONNECT</button>
+            </div>
+            <div id="link-join" class="link-panel" hidden>
+                <label class="link-label" for="link-offer-in">1. Paste the host's offer code</label>
+                <textarea id="link-offer-in" class="link-code" rows="3" spellcheck="false"></textarea>
+                <button id="link-join-start" class="sys-btn">CREATE ANSWER CODE</button>
+                <label class="link-label" for="link-answer-out">2. Answer code: send it back to the host</label>
+                <textarea id="link-answer-out" class="link-code" rows="3" readonly></textarea>
+                <button id="link-answer-copy" class="sys-btn">COPY</button>
+            </div>
+            <p class="link-state">STATUS: <span id="link-status" role="status">NOT CONNECTED</span></p>
+            <p id="link-message" class="hint" aria-live="polite"></p>
+            <button id="link-disconnect" class="sys-btn" disabled>DISCONNECT</button>
+        </section>
+        <!-- /LINK -->
     </dialog>
 
     <!-- Core Modules -->

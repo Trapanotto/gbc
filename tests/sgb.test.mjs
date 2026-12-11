@@ -1,0 +1,349 @@
+// Super Game Boy: packets, palettes, attributes, VRAM transfers from the displayed picture,
+// MASK_EN, border, MLT_REQ and savestates. Synthetic data only (packets built by hand).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PPU } from '../js/ppu.js';
+import { SGB } from '../js/sgb.js';
+import { IO } from '../js/io.js';
+
+function makeMmu() {
+    const rom = new Uint8Array(0x8000);
+    rom[0x146] = 0x03; rom[0x14B] = 0x33; // SGB support
+    return {
+        vram: new Uint8Array(16384), oam: new Uint8Array(160), io: new Uint8Array(256), rom,
+        cgbMode: false, cgbHardware: false, opri: 0, stepHDMA() {},
+    };
+}
+function makeSgb() {
+    const mmu = makeMmu();
+    const ppu = new PPU(mmu);
+    ppu.reset();
+    ppu.writeByte(0xFF47, 0xE4);
+    const sgb = new SGB(ppu);
+    sgb.reset();
+    return { mmu, ppu, sgb };
+}
+function frame(ppu, n = 1) {
+    for (let k = 0; k < n; k++) for (let c = 0; c < 70224; c += 4) ppu.step(4);
+}
+function px(ppu, x, y) {
+    const d = ppu.frameBuffer.data, i = (y * 160 + x) * 4;
+    return [d[i], d[i + 1], d[i + 2]];
+}
+const rgb = (v) => [((v & 31) * 255 / 31) | 0, (((v >> 5) & 31) * 255 / 31) | 0, (((v >> 10) & 31) * 255 / 31) | 0];
+const RED = 0x001F, GREEN = 0x03E0, BLUE = 0x7C00, WHITE = 0x7FFF, YELLOW = 0x03FF;
+
+// One packet through the joypad lines, as a game sends it.
+function sendPacket(sgb, bytes) {
+    sgb.handleJoypadWrite(0x00);
+    sgb.handleJoypadWrite(0x30);
+    for (let i = 0; i < 128; i++) {
+        sgb.handleJoypadWrite((bytes[i >> 3] >> (i & 7)) & 1 ? 0x10 : 0x20);
+        sgb.handleJoypadWrite(0x30);
+    }
+    sgb.handleJoypadWrite(0x20); // stop bit
+    sgb.handleJoypadWrite(0x30);
+}
+// A command (header + data bytes) split into as many packets as needed.
+function sendCommand(sgb, cmd, data, packets = 0) {
+    const n = packets || Math.max(1, Math.ceil((data.length + 1) / 16));
+    const buf = new Uint8Array(n * 16);
+    buf[0] = (cmd << 3) | n;
+    buf.set(data, 1);
+    for (let p = 0; p < n; p++) sendPacket(sgb, buf.subarray(p * 16, p * 16 + 16));
+}
+const le = (v) => [v & 0xFF, v >> 8];
+function pal01(sgb, c0, a, b, cmd = 0x00) {
+    sendCommand(sgb, cmd, [...le(c0), ...a.flatMap(le), ...b.flatMap(le)]);
+}
+// BG shows tile `t` everywhere (tile data at 0x8000, map at 0x9800)
+function fillScreen(mmu, t, lo, hi) {
+    for (let r = 0; r < 8; r++) { mmu.vram[t * 16 + r * 2] = lo; mmu.vram[t * 16 + r * 2 + 1] = hi; }
+    mmu.vram.fill(t, 0x1800, 0x1C00);
+}
+
+test('SGB: PAL01 + ATTR_BLK colour the picture per 8x8 cell', () => {
+    const { mmu, ppu, sgb } = makeSgb();
+    fillScreen(mmu, 1, 0xFF, 0x00); // colour 1 everywhere
+    pal01(sgb, WHITE, [RED, 0, 0], [GREEN, 0, 0]);
+    assert.equal(ppu.sgbOut, sgb, 'display command attaches the SGB output');
+    // inside only (ctrl 1) -> the surrounding line changes too
+    sendCommand(sgb, 0x04, [1, 1, 0x01, 2, 2, 5, 5]);
+    frame(ppu, 2);
+    assert.deepEqual(px(ppu, 0, 0), rgb(RED));
+    assert.deepEqual(px(ppu, 3 * 8 + 4, 3 * 8 + 4), rgb(GREEN)); // inside
+    assert.deepEqual(px(ppu, 2 * 8, 2 * 8), rgb(GREEN));         // on the line
+    assert.deepEqual(px(ppu, 6 * 8, 3 * 8), rgb(RED));           // outside
+    // three data sets: a two-packet command; outside-only set changes the line as well
+    sendCommand(sgb, 0x04, [3, 4, 0x20, 0, 0, 19, 17, 1, 0x02, 0, 0, 0, 0, 1, 0x03, 10, 10, 12, 12]);
+    assert.equal(sgb.attr[1], 2, 'outside only: the line (screen edge) changes');
+    assert.equal(sgb.attr[4 * 20 + 4], 1, 'inside of set 1 unchanged');
+    assert.equal(sgb.attr[0], 2);
+    assert.equal(sgb.attr[11 * 20 + 11], 3);
+    assert.equal(sgb.attr[10 * 20 + 10], 3);
+});
+
+test('SGB: ATTR_LIN, ATTR_DIV and ATTR_CHR', () => {
+    const { sgb } = makeSgb();
+    sendCommand(sgb, 0x05, [2, 0x80 | (1 << 5) | 4, (2 << 5) | 7]); // row 4 -> 1, column 7 -> 2
+    assert.equal(sgb.attr[4 * 20 + 0], 1);
+    assert.equal(sgb.attr[4 * 20 + 7], 2);  // later data set wins
+    assert.equal(sgb.attr[0 * 20 + 7], 2);
+    assert.equal(sgb.attr[0], 0);
+    sendCommand(sgb, 0x06, [0x40 | (3 << 4) | (2 << 2) | 1, 9]);   // split above/below at row 9
+    assert.equal(sgb.attr[8 * 20 + 5], 2);
+    assert.equal(sgb.attr[9 * 20 + 5], 3);
+    assert.equal(sgb.attr[10 * 20 + 5], 1);
+    sendCommand(sgb, 0x06, [(3 << 4) | (2 << 2) | 1, 4]);          // left/right at column 4
+    assert.deepEqual([sgb.attr[3], sgb.attr[4], sgb.attr[5]], [2, 3, 1]);
+    // ATTR_CHR: from (18,0), left to right, wraps to the next row; 5 data sets
+    sendCommand(sgb, 0x07, [18, 0, 5, 0, 0, 0b11100100, 0b01000000]);
+    assert.deepEqual([sgb.attr[18], sgb.attr[19], sgb.attr[20], sgb.attr[21], sgb.attr[22]], [3, 2, 1, 0, 1]);
+    // top to bottom
+    sendCommand(sgb, 0x07, [0, 16, 3, 0, 1, 0b10101000]);
+    assert.deepEqual([sgb.attr[16 * 20], sgb.attr[17 * 20], sgb.attr[1]], [2, 2, 2]);
+});
+
+// Screen shows tiles 0..255 in reading order (20 per row), as games set up for *_TRN.
+function transferScreen(mmu, data) {
+    mmu.vram.set(data.subarray(0, 4096), 0);
+    for (let y = 0; y < 18; y++) for (let x = 0; x < 20; x++) mmu.vram[0x1800 + y * 32 + x] = (y * 20 + x) & 0xFF;
+}
+
+test('SGB: PAL_TRN reads the displayed picture; PAL_SET picks palettes and applies an ATF', () => {
+    const { mmu, ppu, sgb } = makeSgb();
+    const data = new Uint8Array(4096);
+    for (let i = 0; i < 2048; i++) { const v = (i * 37) & 0x7FFF; data[i * 2] = v & 0xFF; data[i * 2 + 1] = v >> 8; }
+    transferScreen(mmu, data);
+    sendCommand(sgb, 0x0B, []);
+    frame(ppu, 3);
+    assert.deepEqual(Array.from(sgb.sysPal), Array.from(data));
+
+    // ATF 2 via ATTR_TRN: all cells palette 3
+    const atf = new Uint8Array(4096);
+    atf.fill(0xFF, 2 * 90, 3 * 90);
+    transferScreen(mmu, atf);
+    sendCommand(sgb, 0x15, []);
+    frame(ppu, 3);
+    assert.equal(sgb.atf[2 * 90], 0xFF);
+
+    sendCommand(sgb, 0x0A, [...le(5), ...le(6), ...le(7), ...le(8), 0x80 | 0x40 | 2]);
+    const col = (id, c) => (id * 4 + c) * 37 & 0x7FFF;
+    assert.equal(sgb.pal[1], col(5, 1));
+    assert.equal(sgb.pal[3 * 4 + 2], col(8, 2));
+    assert.equal(sgb.pal[3 * 4], col(5, 0), 'colour 0 is shared');
+    assert.ok(sgb.attr.every((v) => v === 3));
+    // ATTR_SET with ATF 0 (all zero)
+    sendCommand(sgb, 0x16, [0]);
+    assert.ok(sgb.attr.every((v) => v === 0));
+});
+
+test('SGB: a transfer sees the picture as displayed (scroll, BGP), not raw VRAM', () => {
+    const { mmu, ppu, sgb } = makeSgb();
+    const data = new Uint8Array(4096);
+    for (let i = 0; i < 4096; i++) data[i] = (i * 7 + 3) & 0xFF;
+    transferScreen(mmu, data);
+    ppu.writeByte(0xFF47, 0x1B); // inverted shades: every bit pair flips
+    sendCommand(sgb, 0x0B, []);
+    frame(ppu, 3);
+    assert.deepEqual(Array.from(sgb.sysPal.subarray(0, 64)), Array.from(data.subarray(0, 64), (v) => v ^ 0xFF));
+});
+
+test('SGB: MASK_EN freeze / black / colour 0; transfers still work while frozen', () => {
+    const { mmu, ppu, sgb } = makeSgb();
+    fillScreen(mmu, 1, 0xFF, 0x00);
+    pal01(sgb, BLUE, [RED, GREEN, YELLOW], [0, 0, 0]);
+    frame(ppu, 2);
+    assert.deepEqual(px(ppu, 10, 10), rgb(RED));
+    sendCommand(sgb, 0x17, [1]); // freeze
+    fillScreen(mmu, 1, 0x00, 0xFF); // colour 2 now
+    frame(ppu, 2);
+    assert.deepEqual(px(ppu, 10, 10), rgb(RED), 'frozen picture');
+    // a palette change recolours the frozen picture
+    pal01(sgb, BLUE, [WHITE, GREEN, YELLOW], [0, 0, 0]);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 10, 10), rgb(WHITE));
+    // PAL_TRN while frozen reads the live GB picture
+    const data = new Uint8Array(4096).fill(0x5A);
+    transferScreen(mmu, data);
+    sendCommand(sgb, 0x0B, []);
+    frame(ppu, 3);
+    assert.equal(sgb.sysPal[100], 0x5A);
+    sendCommand(sgb, 0x17, [2]);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 10, 10), [0, 0, 0]);
+    sendCommand(sgb, 0x17, [3]);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 10, 10), rgb(BLUE));
+    sendCommand(sgb, 0x17, [0]);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 9, 10), rgb(YELLOW)); // 0x5A/0x5A: pixel 1 is colour 3
+});
+
+test('SGB: CHR_TRN + PCT_TRN make a 256x224 border with the game at (48,40)', () => {
+    const { mmu, ppu, sgb } = makeSgb();
+    const changes = [];
+    sgb.onDisplayChange = (on) => changes.push(on);
+    // tile 1: colour 5 everywhere (planes 0 and 2 set); tile 0 transparent
+    const chr = new Uint8Array(4096);
+    for (let r = 0; r < 8; r++) { chr[32 + r * 2] = 0xFF; chr[32 + 16 + r * 2] = 0xFF; }
+    transferScreen(mmu, chr);
+    sendCommand(sgb, 0x13, [0]);
+    frame(ppu, 3);
+    assert.equal(sgb.chr[32], 0xFF);
+    assert.equal(sgb.borderShown, false, 'no border before PCT_TRN');
+    // map: tile 1 with palette 5 (index 1 -> bits 10-12 = 5) in row 0; game area cell
+    // (tx 6..25, ty 5..22) tile 1 too at (10, 10) to cover the game picture there
+    const pct = new Uint8Array(4096);
+    const put = (tx, ty, v) => { pct[(ty * 32 + tx) * 2] = v & 0xFF; pct[(ty * 32 + tx) * 2 + 1] = v >> 8; };
+    for (let tx = 0; tx < 32; tx++) put(tx, 0, 1 | (5 << 10));
+    put(10, 10, 1 | (5 << 10) | 0x4000);
+    const p5c5 = 0x800 + 32 + 5 * 2; // palette 5, colour 5
+    pct[p5c5] = YELLOW & 0xFF; pct[p5c5 + 1] = YELLOW >> 8;
+    transferScreen(mmu, pct);
+    sendCommand(sgb, 0x14, []);
+    frame(ppu, 3);
+    assert.equal(sgb.borderShown, true);
+    assert.deepEqual(changes, [true]);
+
+    // game picture: colour 1 in red, backdrop blue
+    fillScreen(mmu, 1, 0xFF, 0x00);
+    pal01(sgb, BLUE, [RED, 0, 0], [0, 0, 0]);
+    frame(ppu, 2);
+    const ctx = { img: null, putImageData(img) { this.img = img; } };
+    ppu.ctx = ctx;
+    ppu.renderFrame();
+    const img = ctx.img;
+    assert.equal(img.width, 256);
+    assert.equal(img.height, 224);
+    const at = (x, y) => Array.from(img.data.subarray((y * 256 + x) * 4, (y * 256 + x) * 4 + 3));
+    assert.deepEqual(at(3, 3), rgb(YELLOW), 'border tile');
+    assert.deepEqual(at(3, 100), rgb(BLUE), 'transparent border shows the backdrop');
+    assert.deepEqual(at(48, 40), rgb(RED), 'game picture at (48,40)');
+    assert.deepEqual(at(207, 183), rgb(RED));
+    assert.deepEqual(at(84, 84), rgb(YELLOW), 'opaque border tiles cover the game');
+    // the 160x144 frame buffer stays the plain game picture
+    assert.deepEqual(px(ppu, 0, 0), rgb(RED));
+
+    sgb.setShowBorder(false);
+    assert.equal(sgb.borderShown, false);
+    ctx.img = null; ppu.renderFrame();
+    assert.equal(ctx.img, ppu.frameBuffer);
+    sgb.setShowBorder(true);
+    sgb.reset();
+    assert.equal(sgb.borderShown, false);
+    assert.deepEqual(changes, [true, false, true, false]);
+});
+
+test('SGB: MLT_REQ joypad IDs through P1 (detection) and players 2-4', () => {
+    const { ppu, sgb } = makeSgb();
+    const io = new IO(null, { io: new Uint8Array(128) }, sgb);
+    io.buttons.a = true;
+    const p1 = () => io.readJoypad() & 0x0F;
+    io.writeJoypad(0x30);
+    assert.equal(p1(), 0x0F, 'one player: no ID');
+    // the command goes through the real P1 write path
+    const send = (cmd, data) => {
+        const buf = new Uint8Array(16); buf[0] = (cmd << 3) | 1; buf.set(data, 1);
+        io.writeJoypad(0x00); io.writeJoypad(0x30);
+        for (let i = 0; i < 128; i++) { io.writeJoypad((buf[i >> 3] >> (i & 7)) & 1 ? 0x10 : 0x20); io.writeJoypad(0x30); }
+        io.writeJoypad(0x20); io.writeJoypad(0x30);
+    };
+    send(0x11, [1]); // two players
+    assert.equal(sgb.mlt, 1);
+    assert.equal(ppu.sgbOut, null, 'MLT_REQ alone does not change the display');
+    const ids = [];
+    for (let k = 0; k < 4; k++) {
+        ids.push(p1());
+        io.writeJoypad(0x20); io.writeJoypad(0x10); io.writeJoypad(0x30); // P15 low -> high: next pad
+    }
+    assert.deepEqual(new Set(ids), new Set([0x0F, 0x0E]), 'IDs change: SGB detected');
+    // player 1 reads its buttons, player 2 has none
+    while (p1() !== 0x0F) { io.writeJoypad(0x10); io.writeJoypad(0x30); }
+    io.writeJoypad(0x10); // P15 low (buttons): player 1 ...
+    assert.equal(io.readJoypad() & 1, 0, 'A of player 1');
+    io.writeJoypad(0x30); // ... P15 high: player 2
+    io.writeJoypad(0x10);
+    assert.equal(io.readJoypad() & 0x0F, 0x0F, 'player 2 has no buttons pressed');
+    send(0x11, [3]);
+    assert.equal(sgb.mlt, 3);
+    send(0x11, [0]);
+    assert.equal(sgb.mlt, 0);
+    io.writeJoypad(0x30);
+    assert.equal(p1(), 0x0F);
+});
+
+test('SGB: ignored for non-SGB carts, CGB hardware and when switched off', () => {
+    for (const setup of [(m) => { m.rom[0x14B] = 0x01; }, (m) => { m.cgbHardware = true; }, null]) {
+        const { mmu, ppu, sgb } = makeSgb();
+        if (setup) setup(mmu); else sgb.setEnabled(false);
+        sendCommand(sgb, 0x17, [2]);
+        sendCommand(sgb, 0x11, [1]);
+        assert.equal(sgb.active, false);
+        assert.equal(ppu.sgbMask, 0);
+        assert.equal(sgb.mlt, 0);
+        assert.equal(ppu.sgbOut, null);
+        assert.ok(ppu.pix32.buffer === ppu.frameBuffer.data.buffer, 'PPU draws straight into its frame buffer');
+    }
+});
+
+test('SGB: switching the feature off detaches the output, on re-attaches it', () => {
+    const { ppu, sgb } = makeSgb();
+    pal01(sgb, WHITE, [RED, 0, 0], [0, 0, 0]);
+    sendCommand(sgb, 0x17, [1]);
+    assert.equal(ppu.sgbOut, sgb);
+    sgb.setEnabled(false);
+    assert.equal(ppu.sgbOut, null);
+    assert.equal(ppu.sgbMask, 0);
+    assert.ok(ppu.pix32.buffer === ppu.frameBuffer.data.buffer);
+    sgb.setEnabled(true);
+    assert.equal(ppu.sgbOut, sgb);
+    assert.ok(ppu.pix32 === sgb.shades);
+});
+
+test('SGB: sound / SNES data commands are accepted and ignored', () => {
+    const { ppu, sgb } = makeSgb();
+    for (const cmd of [0x08, 0x09, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x12, 0x18, 0x1A, 0x1F]) {
+        assert.doesNotThrow(() => sendCommand(sgb, cmd, [1, 2, 3, 4, 5]));
+    }
+    sendCommand(sgb, 0x19, [1]);
+    assert.equal(sgb.palPri, true);
+    assert.equal(ppu.sgbOut, null);
+    assert.equal(sgb.pendCmd, -1);
+});
+
+test('SGB: state round-trips through save/load (JSON), old states get defaults', () => {
+    const a = makeSgb();
+    fillScreen(a.mmu, 1, 0xFF, 0x00);
+    pal01(a.sgb, WHITE, [RED, GREEN, BLUE], [YELLOW, 0, 0]);
+    sendCommand(a.sgb, 0x06, [0x40 | (1 << 2), 9]);
+    sendCommand(a.sgb, 0x11, [3]);
+    const data = new Uint8Array(4096).fill(0x33);
+    transferScreen(a.mmu, data);
+    sendCommand(a.sgb, 0x14, []);
+    frame(a.ppu, 3);
+    // half a packet in flight
+    a.sgb.handleJoypadWrite(0x00); a.sgb.handleJoypadWrite(0x30); a.sgb.handleJoypadWrite(0x10); a.sgb.handleJoypadWrite(0x30);
+    const s = JSON.parse(JSON.stringify(a.sgb.save()));
+
+    const b = makeSgb();
+    b.sgb.load(s);
+    assert.deepEqual(JSON.parse(JSON.stringify(b.sgb.save())), s);
+    assert.equal(b.ppu.sgbOut, b.sgb);
+    assert.equal(b.sgb.borderShown, true);
+    assert.equal(b.sgb.pct[5], 0x33);
+    // the same picture after one more frame (shade buffer: same VRAM)
+    b.mmu.vram.set(a.mmu.vram);
+    frame(a.ppu); frame(b.ppu);
+    assert.deepEqual(px(b.ppu, 5, 100), px(a.ppu, 5, 100));
+    // unchanged tables give the identical string (shared by rewind snapshots)
+    assert.equal(a.sgb.save().chr, a.sgb.save().chr);
+
+    b.sgb.load(undefined); // state from before SGB support
+    assert.equal(b.sgb.colour, false);
+    assert.equal(b.sgb.mlt, 0);
+    assert.equal(b.ppu.sgbOut, null);
+    assert.equal(b.sgb.borderShown, false);
+    assert.doesNotThrow(() => b.sgb.load({ pal: 'x', attr: 5, mlt: 2, pendCmd: 99, cmdGot: 50, chr: '%%%' }));
+    assert.equal(b.sgb.pendCmd, -1);
+});

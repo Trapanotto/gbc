@@ -6,7 +6,7 @@
 //  - ROM files (.gb / .gbc / .rom) and saves are never cached or touched.
 //  - Google Fonts (cross-origin): stale-while-revalidate in a separate cache, so the pixel
 //    font is available offline once it has been seen. Without it the CSS falls back to monospace.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const SHELL_CACHE = 'gbc-shell-' + VERSION;
 const FONT_CACHE = 'gbc-fonts-' + VERSION;
 
@@ -14,7 +14,7 @@ const SHELL = [
     './', 'index.html', 'style.css', 'manifest.webmanifest',
     'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
     'js/main.js', 'js/cpu.js', 'js/mmu.js', 'js/ppu.js', 'js/apu.js', 'js/io.js', 'js/sgb.js', 'js/utils.js',
-    'js/storage.js', 'js/settings.js', 'js/rewind.js', 'js/recent.js', 'js/audio-worklet.js',
+    'js/storage.js', 'js/settings.js', 'js/rewind.js', 'js/recent.js', 'js/link.js', 'js/debugger.js', 'js/audio-worklet.js',
 ];
 
 const ROM_FILE = /\.(gb|gbc|rom|sav)$/i;

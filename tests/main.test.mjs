@@ -1277,3 +1277,59 @@ test('MBC7 cart: tilt keys and device orientation reach mmu.setTilt; other carts
         gb.mmu.setTilt = real;
     }
 });
+
+// ---- DEBUGGER / TILT PROMPT (additive) ----
+test('iOS: MBC7 cart shows ENABLE TILT, a tap requests the motion permission', async () => {
+    const calls = [];
+    globalThis.DeviceOrientationEvent = { requestPermission: () => { calls.push('ask'); return Promise.resolve('granted'); } };
+    try {
+        const rom = makeRom();
+        rom[0x147] = 0x22;
+        await loadViaInput(rom, 'tilt-ios.gb');
+        assert.equal(env.el('btn-tilt').style.display, 'block');
+        assert.equal(calls.length, 0, 'not asked before the tap');
+        env.el('btn-tilt').dispatch('click');
+        assert.equal(calls.length, 1, 'requested synchronously in the click handler');
+        await env.settle();
+        assert.equal(env.el('btn-tilt').style.display, 'none');
+        await loadViaInput(makeRom(), 'plain-ios.gb');
+        assert.equal(env.el('btn-tilt').style.display, 'none', 'other carts never show it');
+    } finally {
+        delete globalThis.DeviceOrientationEvent;
+    }
+    await loadViaInput(Object.assign(makeRom(), { [0x147]: 0x22 }), 'tilt-desktop.gb');
+    assert.equal(env.el('btn-tilt').style.display, 'none', 'no permission API (desktop / Android): no button');
+});
+
+test('debugger: open panel routes the frame loop through breakpoints; closed it is the plain loop', async () => {
+    await loadViaInput(makeRom(), 'dbg-bp.gb');
+    env.frames(2);
+    assert.equal(gb.dbg.active, false);
+    gb.dbg.addBreakpoint(0x0174);                 // ld hl,C001 in the test program's loop
+    env.frames(3);
+    assert.equal(gb.running, true, 'a closed debugger ignores breakpoints');
+    env.el('btn-debug').dispatch('click');       // open: pauses
+    assert.equal(gb.dbg.active, true);
+    assert.equal(gb.running, false);
+    gb.dbgToggleRun();                            // continue
+    assert.equal(gb.running, true);
+    env.frames(3);
+    assert.equal(gb.running, false, 'stopped on the breakpoint');
+    assert.equal(gb.cpu.pc, 0x0174);
+    assert.match(env.el('status-text').textContent, /Breakpoint 00:0174/);
+    const hits = gb.dbg.breakpoints[0].hits;
+    gb.dbgControl('into');
+    assert.equal(gb.cpu.pc, 0x0177);
+    gb.dbgKey({ key: 'F11', target: {}, preventDefault() {} });
+    assert.equal(gb.cpu.pc, 0x0178, 'F11 steps into');
+    gb.dbgKey({ key: 'F9', target: {}, preventDefault() {} });   // continue: hits the breakpoint again
+    env.frames(3);
+    assert.equal(gb.cpu.pc, 0x0174);
+    assert.equal(gb.dbg.breakpoints[0].hits, hits + 1);
+    gb.dbg.clearAll();
+    env.el('btn-debug').dispatch('click');       // close
+    assert.equal(gb.dbg.active, false);
+    env.el('btn-pause').dispatch('click');
+    assert.equal(gb.running, true);
+    env.frames(3);
+});

@@ -22,6 +22,39 @@ function pack555(v) {
     return pack(r, g, b);
 }
 
+// ---- SGB / colour: CGB colour correction ----------------------------------
+// 15-bit BGR555 -> packed pixel lookup tables, one per mode (built once, 32768 entries), so a
+// palette write costs one table read. 'raw' is the plain x*255/31 scaling above (the PPU
+// default; tests and the ROM runner rely on it). The others mix the channels like Gambatte
+// (R = 13r+2g+b, G = 3g+b, B = 3r+2g+11b, normalised so white stays 255) and then apply a
+// gamma ratio (LCD gamma / display gamma): 'cgb' is the plain Gambatte CGB LCD look
+// (washed-out, slightly shifted colours), 'gba' a darker, more desaturated approximation of a
+// GBC game on the Game Boy Advance screen. Rows sum to 1: white stays white, black black.
+export const COLOR_CORRECTION_MODES = ['raw', 'cgb', 'gba'];
+const CC_PARAMS = {
+    cgb: { gIn: 2.2, gOut: 2.2, m: [13 / 16, 2 / 16, 1 / 16, 0, 12 / 16, 4 / 16, 3 / 16, 2 / 16, 11 / 16] },
+    gba: { gIn: 2.8, gOut: 2.2, m: [0.80, 0.135, 0.065, 0.11, 0.79, 0.10, 0.08, 0.17, 0.75] },
+};
+const colorLuts = {};
+export function colorLut(mode) {
+    if (!CC_PARAMS[mode]) mode = 'raw';
+    if (colorLuts[mode]) return colorLuts[mode];
+    const lut = new Uint32Array(32768);
+    const p = CC_PARAMS[mode];
+    if (!p) {
+        for (let v = 0; v < 32768; v++) lut[v] = pack555(v);
+    } else {
+        const m = p.m, k = p.gIn / p.gOut;
+        const enc = (x) => Math.round(Math.pow(x < 0 ? 0 : (x > 1 ? 1 : x), k) * 255);
+        for (let v = 0; v < 32768; v++) {
+            const r = (v & 0x1F) / 31, g = ((v >> 5) & 0x1F) / 31, b = ((v >> 10) & 0x1F) / 31;
+            lut[v] = pack(enc(m[0] * r + m[1] * g + m[2] * b), enc(m[3] * r + m[4] * g + m[5] * b), enc(m[6] * r + m[7] * g + m[8] * b));
+        }
+    }
+    return (colorLuts[mode] = lut);
+}
+// ---- end SGB / colour ------------------------------------------------------
+
 const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREEZE
 
 // ---- Line timing (dots = T-cycles at single speed) ----------------------
@@ -42,6 +75,10 @@ const MODE3_MAX = 289;
 const FRAME_DOTS = 70224;
 // First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
 const LCD_ON_MODE0_DOTS = MODE2_DOTS;
+// CGB double speed: the PPU starts this many dots into line 0 when the LCD is turned on.
+const CGB_2X_LCD_ON_DOTS = 2;
+// CGB single speed: STAT enters mode 0 this many dots early (see cgbMode0Early()).
+const CGB_MODE0_EARLY = 2;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
 const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
@@ -72,8 +109,10 @@ const F_MAP = 0, F_LO = 2, F_HI = 4, FETCH_DOTS = 6;
 const CGB_DATA_LATE = 1; // CGB: tile data reads one dot later
 // Object fetch: tile data low/high read when this many stall dots are left.
 const OBJ_LO_AT = 2, OBJ_HI_AT = 0;
+const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_change_scx)
 // Write latencies (dots after the write's M-cycle end at which the new value is first used).
 const LAT_LCDC = 0, LAT_SCROLL = 0, LAT_PAL = 0, LAT_WIN = 1;
+const LAT_WX_DMG = 2; // DMG: WX is written a dot later than LCDC (m3_wx_5_change)
 const CGB_LAT_EXTRA = 2; // CGB: LCDC/scroll/window register writes reach the PPU later
 // Bit-reversed bytes (horizontal flip of a tile row)
 const REV8 = new Uint8Array(256);
@@ -99,9 +138,13 @@ function newLineModel() {
         sprIdx: 0,     // next object in X order
         tileUsed: false, x0Used: false, drawn: false,
         outLcdc: 0,    // LCDC as seen by the pixel mixer (one dot late)
+        prevLcdc: 0,   // LCDC in the previous dot
         win: false,    // fetcher in window mode
         winX: 0, bgX: 0, winCount: 0,
         winLx: 0,      // X at which the window was last activated
+        wxDot: -1,     // dot from which a WX written during this line applies
+        win0: false,   // window enabled in LCDC when mode 3 started
+        insZero: false, // DMG window glitch pixel pending
         end: -1,       // dot after the last pixel
         ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
         oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
@@ -182,6 +225,8 @@ export class PPU {
 
         // Line state
         this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
+        this.selGlitch = 0;        // CGB TILE_SEL glitch data latch (see lmFetch)
+        this.hdmaDue = false;      // CGB: this HBlank's DMA block has not been started yet
         this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
         this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
         this.mode3Len = MODE3_MIN; // length of the current line's mode 3
@@ -196,6 +241,12 @@ export class PPU {
         this.sgbPalettesLoaded = false;
         this.sgbPal = new Uint16Array(16);        // 4 palettes x 4 colours, BGR555
         this.sgbColorEnabled = false;
+        // SGB / colour (host-side, not saved): CGB colour LUT (see colorLut) and the SGB output
+        // hook. While sgbOut is set (an active SGB, see js/sgb.js) the line renderers write
+        // shade indices 0..3 into sgbOut.shades instead of RGBA, and sgbOut.frameDone() turns
+        // them into colours per 8x8 cell when the frame is finished.
+        this.lut = colorLut('raw');
+        this.sgbOut = null;
 
         this.rebuildAllPalettes();
     }
@@ -245,6 +296,8 @@ export class PPU {
         this.mode = 2;
         this.mode3Len = MODE3_MIN;
         this.lineScx7 = 0;
+        this.selGlitch = 0;
+        this.hdmaDue = false;
         this.lm.slow = false;
         this.linePending = false;
         this.winTriggered = false;
@@ -294,17 +347,35 @@ export class PPU {
         this.rebuildDmgPalettes();
     }
 
+    // SGB / colour: CGB colour correction mode ('raw', 'cgb', 'gba'; see colorLut).
+    setColorCorrection(mode) {
+        this.lut = colorLut(mode);
+        this.rebuildAllPalettes();
+    }
+
+    // SGB / colour: attach (out = { shades: Uint32Array(160*144), frameDone() }) or detach (null)
+    // the SGB output stage. Only an active SGB attaches it; otherwise nothing changes.
+    setSgbOutput(out) {
+        if (out === this.sgbOut) return;
+        this.sgbOut = out || null;
+        this.pix32 = out ? out.shades : new Uint32Array(this.frameBuffer.data.buffer);
+        this.rebuildDmgPalettes();
+    }
+
     rebuildAllPalettes() {
         this.rebuildDmgPalettes();
+        const lut = this.lut;
         for (let i = 0; i < 32; i++) {
-            this.cgbBg32[i] = pack555(this.cgbBgPal[i * 2] | (this.cgbBgPal[i * 2 + 1] << 8));
-            this.cgbObj32[i] = pack555(this.cgbObjPal[i * 2] | (this.cgbObjPal[i * 2 + 1] << 8));
+            this.cgbBg32[i] = lut[(this.cgbBgPal[i * 2] | (this.cgbBgPal[i * 2 + 1] << 8)) & 0x7FFF];
+            this.cgbObj32[i] = lut[(this.cgbObjPal[i * 2] | (this.cgbObjPal[i * 2 + 1] << 8)) & 0x7FFF];
         }
     }
 
     rebuildDmgPalettes() {
         for (let s = 0; s < 4; s++) {
-            if (this.sgbColorEnabled) {
+            if (this.sgbOut) {
+                this.colors32[s] = s; // SGB: shade index, coloured by sgbOut.frameDone()
+            } else if (this.sgbColorEnabled) {
                 this.colors32[s] = pack555(this.sgbPal[s]);
             } else {
                 const c = this.colors[s];
@@ -327,7 +398,7 @@ export class PPU {
     updateCgbEntry(isObj, byteIdx) {
         const pal = isObj ? this.cgbObjPal : this.cgbBgPal;
         const i = byteIdx >> 1;
-        (isObj ? this.cgbObj32 : this.cgbBg32)[i] = pack555(pal[i * 2] | (pal[i * 2 + 1] << 8));
+        (isObj ? this.cgbObj32 : this.cgbBg32)[i] = this.lut[(pal[i * 2] | (pal[i * 2 + 1] << 8)) & 0x7FFF];
     }
 
     // ---- Registers ------------------------------------------------------
@@ -443,7 +514,16 @@ export class PPU {
         switch (addr) {
             case 0xFF40: {
                 const m3 = this.inPx() && val !== this.lcdc && (this.lcdc & 0x80) !== 0;
-                if (m3) this.m3Sync(LAT_LCDC);
+                if (m3) {
+                    this.m3Sync(LAT_LCDC);
+                    // DMG: switching objects off during an object fetch aborts it; pixel output
+                    // resumes at once and the object is not drawn (m3_lcdc_obj_en_change_variant).
+                    const m = this.lm;
+                    if (m.stall > 0 && !this.mmu.cgbHardware && (this.lcdc & 0x02) && !(val & 0x02)) {
+                        m.stall = 0;
+                        m.sprPend = -1;
+                    }
+                }
                 if (this.linePending && !(val & 0x80)) this.flushLine(); // LCD off: complete the line
                 const wasOn = (this.lcdc & 0x80) !== 0;
                 this.lcdc = val;
@@ -468,7 +548,8 @@ export class PPU {
                 } else if (!wasOn && isOn) {
                     // LCD on: line 0 starts without OAM scan, reported as mode 0 (no mode-2 or
                     // mode-0 STAT source on this pseudo mode 0), and is 4 dots shorter.
-                    this.cycles = 0;
+                    this.cycles = this.mmu.cgbHardware && this.cgbMode0Early() === 0 ? CGB_2X_LCD_ON_DOTS : 0;
+                    this.hdmaDue = false;
                     this.windowLine = 0;
                     this.windowEnableLatch = (this.wy === 0);
                     this.lyWrapped = false;
@@ -512,8 +593,9 @@ export class PPU {
             case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(LAT_WIN); this.wy = val; break;
             case 0xFF4B:
                 if (this.inPx() && val !== this.wx) {
-                    this.m3Sync(LAT_WIN);
+                    this.m3Sync(this.mmu.cgbHardware ? LAT_WIN : LAT_WX_DMG);
                     this.wx = val;
+                    this.lm.wxDot = this.lm.dot;
                     this.m3Retime();
                 }
                 this.wx = val;
@@ -612,13 +694,20 @@ export class PPU {
                     this.startMode3();
                     break;
                 case 3: // Pixel Transfer (mode3Len cycles)
-                    if (this.cycles < this.mode3Len) return;
+                    // CGB: STAT reports mode 0 a little before the pixel pipeline is done; `cycles`
+                    // keeps counting from the end of mode3Len, so it starts negative in mode 0.
+                    if (this.cycles < this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0)) return;
                     this.cycles -= this.mode3Len;
                     this.finishLine();
                     this.setMode(0);
-                    if (this.mmu.cgbMode) this.mmu.stepHDMA(); // HBlank DMA
+                    if (this.mmu.cgbMode) this.hdmaDue = true; // HBlank DMA, see below
                     break;
                 case 0: { // HBlank (376 - mode3Len cycles)
+                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
+                        if (this.cycles < 1 - this.cgbMode0Early()) return;
+                        this.hdmaDue = false;
+                        this.mmu.stepHDMA();
+                    }
                     if (this.linePending) {
                         if (this.cycles < LINE_TAIL) return;
                         this.flushLine();
@@ -651,6 +740,7 @@ export class PPU {
                             this.sgbMask = 0;
                             this.sgbFreezeFrames = 0;
                         }
+                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
                     } else {
                         this.enter(ly, 2);
                         if (ly === this.wy) this.windowEnableLatch = true;
@@ -697,8 +787,9 @@ export class PPU {
         }
         switch (this.mode) {
             case 2: r = MODE2_DOTS - this.cycles; break;
-            case 3: r = this.mode3Len - this.cycles; break;
+            case 3: r = this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
             case 0:
+                if (this.hdmaDue) { r = 1 - this.cgbMode0Early() - this.cycles; break; }
                 r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
                 if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
                 break;
@@ -715,6 +806,13 @@ export class PPU {
         this.winTriggered = false;
         this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
+    }
+
+    // CGB in single speed: STAT (and its interrupt, VRAM access) switch to mode 0 this many
+    // dots before the end of mode3Len; the HBlank DMA starts one dot after that (hdma_timing-C).
+    cgbMode0Early() {
+        const io = this.mmu.ioHandler;
+        return io && io.doubleSpeed ? 0 : CGB_MODE0_EARLY;
     }
 
     // End of mode 3: the line is completed LINE_TAIL dots later (flushLine).
@@ -792,9 +890,12 @@ export class PPU {
         m.sprPend = -1;
         m.sprIdx = 0;
         m.tileUsed = m.x0Used = m.drawn = false;
-        m.outLcdc = this.lcdc;
+        m.outLcdc = m.prevLcdc = this.lcdc;
         m.win = false;
         m.winX = m.bgX = m.winCount = 0;
+        m.wxDot = -1;
+        m.win0 = (this.lcdc & 0x20) !== 0;
+        m.insZero = false;
         m.end = -1;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
@@ -812,41 +913,56 @@ export class PPU {
         const m = this.lm;
         const spX = this.spX, ord = m.ord, count = this.spCount;
         const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
+        const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
             const lcdc = this.lcdc;
             const outLcdc = mixLag ? m.outLcdc : lcdc;
+            m.prevLcdc = m.outLcdc; // LCDC in the previous dot
             m.outLcdc = lcdc;
             if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
                 if (m.stage < 3) this.lmFetch(d, dry);
                 const st = --m.stall;
                 if (!dry) {
-                    if (st === OBJ_LO_AT) m.oLo = this.lmObjByte(m.sprPend, 0);
-                    else if (st === OBJ_HI_AT) m.oHi = this.lmObjByte(m.sprPend, 1);
+                    if (st === objLoAt) m.oLo = this.lmObjByte(m.sprPend, 0);
+                    else if (st === OBJ_HI_AT) this.selGlitch = m.oHi = this.lmObjByte(m.sprPend, 1);
                     if (st === 0) this.lmObject(m.sprPend);
                 }
                 continue;
             }
-            // Window: starts when the next pixel is at WX - 7; the fetcher restarts.
-            if (!m.win && (lcdc & 0x20) && this.windowEnableLatch && m.lx === this.wx - 7) {
+            // Window: starts when the next pixel is at WX - 7; the fetcher restarts. DMG: the
+            // enable bit must already have been set a dot earlier, and a window switched on
+            // just after that point still starts one pixel late (m3_lcdc_win_en_change_multiple_wx),
+            // except in the dot in which WX changes (m3_wx_6_change).
+            if (!m.win && (lcdc & outLcdc & 0x20) && this.windowEnableLatch &&
+                (m.lx === this.wx - 7 || (mixLag && m.lx === this.wx - 6 && d !== m.wxDot))) {
                 m.win = true;
                 if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
                 m.winLx = m.lx;
                 m.winX = 0;
                 m.fifoN = 0;
-                m.p = d;
+                // WX = 0 with SCX % 8 != 0: the window starts a dot later (m3_window_timing_wx_0)
+                m.p = (this.wx === 0 && (this.scx & 7)) ? d + 1 : d;
                 m.stage = 0;
             }
             if (m.fifoN === 0 && m.stage === 3 && d >= m.p + FETCH_DOTS) {
+                let ins = false;
                 if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
                     m.lx = -8 - (this.scx & 7);
                     if (!dry) this.lineScx7 = this.scx & 7;
+                } else if (mixLag && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
+                    this.wx === (m.lx < -7 ? 0 : m.lx + 7)) {
+                    // DMG: window enabled at the start of the line but switched off before WX
+                    // matched; when it would have started at a BG tile, one pixel of colour 0
+                    // goes out ahead of that tile (Pan Docs "Window"; m3_lcdc_win_en_change_multiple_wx).
+                    ins = true;
                 }
                 m.lo = m.fLo; m.hi = m.fHi; m.attr = m.fAttr;
                 m.fifoN = 8;
-                m.p = d;
+                m.p = ins ? d + 1 : d;
                 m.stage = 0;
                 m.tileUsed = false;
+                m.insZero = ins;
             }
             if (m.stage < 3) this.lmFetch(d, dry);
             if (m.fifoN === 0) continue; // waiting for the fetcher
@@ -878,10 +994,19 @@ export class PPU {
                     continue;
                 }
             }
-            // Pop one pixel. The mixer sees LCDC one dot late.
+            if (m.insZero) { // glitch pixel (see the tile push above)
+                m.insZero = false;
+                const x = m.lx++;
+                if (!dry) this.lmPixel(x, -1, outLcdc);
+                if (m.lx === 160) m.end = d + 1;
+                continue;
+            }
+            // Pop one pixel. The mixer sees LCDC one dot late, except that BG/OBJ being
+            // switched off already reaches the first visible pixel (DMG; mealybug
+            // m3_lcdc_bg_en_change / m3_lcdc_obj_en_change, objects at OAM X = 2).
             const i = 8 - m.fifoN--;
             const x = m.lx++;
-            if (!dry) this.lmPixel(x, i, outLcdc);
+            if (!dry) this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
             if (m.lx === 160) m.end = d + 1;
         }
         m.dot = d;
@@ -923,9 +1048,24 @@ export class PPU {
             const attr = m.fAttr;
             if (attr & 0x40) row = 7 - row;
             const t = m.fTile;
-            let a = (lcdc & 0x10) ? (t << 4) : (0x1000 + (((t ^ 0x80) - 0x80) << 4));
+            // CGB: TILE_SEL reaches the fetcher a dot after the other LCDC bits (m3_lcdc_tile_sel_change)
+            const sel = mmu.cgbHardware ? m.prevLcdc : lcdc;
+            let a = (sel & 0x10) ? (t << 4) : (0x1000 + (((t ^ 0x80) - 0x80) << 4));
             a += (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0);
-            let v = vram[a];
+            // CGB, TILE_SEL changed in the dot of the read (Mealybug PPU documentation, "TILE_SEL"):
+            // set: the byte last read through $8000 addressing (object or BG tile data) is used;
+            // cleared: the tile index is read as data, and the $8000-addressed byte is latched.
+            // (Only lines drawn by this model update the latch.)
+            let v;
+            if (!mmu.cgbHardware) v = vram[a];
+            else if (!((sel ^ lcdc) & 0x10)) {
+                v = vram[a];
+                if (sel & 0x10) this.selGlitch = v;
+            } else if (lcdc & 0x10) v = this.selGlitch;
+            else {
+                v = t;
+                this.selGlitch = vram[(t << 4) + (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0)];
+            }
             if (attr & 0x20) v = REV8[v];
             if (hiStep) m.fHi = v; else m.fLo = v;
             if (hiStep) return;
@@ -991,7 +1131,7 @@ export class PPU {
                 color = (cgb ? this.cgbObj32 : this.dmgObj32)[(oa & 0x7F) + oc];
             }
         }
-        const mask = this.sgbMask;
+        const mask = this.sgbOut ? 0 : this.sgbMask; // SGB output: masked when the frame is coloured
         if (mask === 1) return;
         if (mask === 2 || mask === 3) color = mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255);
         this.pix32[this.ly * 160 + x] = color;
@@ -1041,6 +1181,7 @@ export class PPU {
         let winStart = 999;
         if ((lcdc & 0x20) && this.windowEnableLatch && wx <= 166) {
             len += 6;
+            if (wx === 0 && this.lineScx7) len++; // see runLine
             winStart = wx - 7; // < 0 for WX < 7: objects left of the screen see window tiles too
         }
         const count = this.spCount;
@@ -1131,7 +1272,7 @@ export class PPU {
     renderRange(x0, x1) {
         // Window state must advance even when the SGB mask hides the picture.
         const winStart = this.windowStartIn(x0, x1);
-        const mask = this.sgbMask;
+        const mask = this.sgbOut ? 0 : this.sgbMask; // SGB output: masked when the frame is coloured
         if (mask === 1) return; // Freeze: keep previous frame
         if (mask === 2 || mask === 3) {
             const base = this.ly * 160;
@@ -1286,7 +1427,10 @@ export class PPU {
     }
 
     renderFrame() {
-        if (this.ctx) this.ctx.putImageData(this.frameBuffer, 0, 0);
+        if (!this.ctx) return;
+        // SGB / colour: with an SGB border the SGB draws the 256x224 picture itself
+        if (this.sgbOut && this.sgbOut.borderShown) this.sgbOut.present(this.ctx);
+        else this.ctx.putImageData(this.frameBuffer, 0, 0);
     }
 
     // ---- Save states ----------------------------------------------------
@@ -1325,6 +1469,8 @@ export class PPU {
             // incremental line state (absent in older states)
             mode3Len: this.mode3Len,
             lineScx7: this.lineScx7,
+            selGlitch: this.selGlitch,
+            hdmaDue: this.hdmaDue,
             lm: this.lm.slow ? this.saveLineModel() : null,
             linePending: this.linePending,
             winTriggered: this.winTriggered,
@@ -1398,9 +1544,12 @@ export class PPU {
         this.lcdOnLine = !!data.lcdOnLine;
         // absent in older states: their lines were completed when mode 3 ended
         this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
+        this.selGlitch = 0;
+        this.hdmaDue = !!data.hdmaDue && this.mode === 0;
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;
             this.lineScx7 = data.lineScx7 || 0;
+            this.selGlitch = (data.selGlitch || 0) & 0xFF;
             this.winTriggered = !!data.winTriggered;
             this.spH16 = !!data.spH16;
             const n = Math.min(10, (data.spO && data.spO.length) || 0);

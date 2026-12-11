@@ -104,8 +104,8 @@ test('every PPU/MMU/IO/CPU field set by the reset paths is saved (guards against
     const transient = {
         ppu: ['mmu', 'canvas', 'ctx', 'frameBuffer', 'pix32', 'colors', 'colors32', 'dmgBg32', 'dmgObj32',
             'cgbBg32', 'cgbObj32', 'bgIdx', 'bgPrio', 'sprDone', 'penOrder', 'penSeen', 'spCount',
-            'spO', 'spX', 'spRow', 'spOrder'],
-        io: ['cpu', 'mmu', 'sgb', 'buttons', 'holders', 'padMask', 'onSerialByte', 'serialIn', 'joypadState'],
+            'spO', 'spX', 'spRow', 'spOrder', 'lut', 'sgbOut'],
+        io: ['cpu', 'mmu', 'sgb', 'buttons', 'holders', 'padMask', 'onSerialByte', 'serialIn', 'link', 'joypadState'],
         mmu: ['verbose', 'rom', 'romBankCount', 'romBankMask', 'romBank0Offset', 'romBankOffset', 'mbc1Shift',
             'hasBattery', 'hasRtc', 'ramDirty', 'eram', 'ramOffset', 'ramAddrMask', 'ramOr', 'ramWriteMask',
             'rtcReg', 'now', 'vramOffset', 'wramOffset', 'ppu', 'ppuBlocks', 'ioHandler', 'apu',

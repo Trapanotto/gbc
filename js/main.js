@@ -9,6 +9,12 @@ import { StateStore } from './storage.js';
 import { RecentRoms } from './recent.js';
 import { RewindBuffer } from './rewind.js';
 import { Settings, ACTIONS, PAD_ACTIONS, ACTION_LABELS, keyToken, keyLabel, padLabel } from './settings.js';
+// SGB / colour
+import { DMG_PALETTES, COLOR_CORRECTION_LABELS } from './settings.js';
+// DEBUGGER
+import { Debugger, DebuggerUI } from './debugger.js';
+// LINK
+import { LinkPort, BroadcastTransport, createRtcHost, createRtcGuest, DEFAULT_STUN_URL } from './link.js';
 
 const SLOT_COUNT = 4;
 const THUMB_W = 80;
@@ -81,7 +87,10 @@ class Gameboy {
 
         this.bindUI();
         this.bindExtraUI();
+        this.bindVideoUI(); // SGB / colour
         this.applySettings();
+        this.dbgInit(); // DEBUGGER
+        this.linkInit(); // LINK
     }
 
     bindUI() {
@@ -234,6 +243,7 @@ class Gameboy {
         this.romName = name;
         this.mmu.loadRom(romData);
         this.setupCartSensors();
+        this.dbgRomLoaded(); // DEBUGGER
         this.restoreBatteryRam();
         this.apu.init();
         this.applyVolume();
@@ -252,6 +262,7 @@ class Gameboy {
         this.tiltKeys = { left: false, right: false, up: false, down: false };
         this.stopCamera();
         if (type === 0xFC) this.startCamera();
+        this.updateTiltPrompt(); // TILT PROMPT (iOS permission button)
         if (this.tiltCart && !this.tiltBound) {
             this.tiltBound = true;
             // Phone / tablet: tilt the device. 45 degrees = 1 g.
@@ -273,6 +284,132 @@ class Gameboy {
             document.addEventListener('keydown', (e) => key(e, true));
             document.addEventListener('keyup', (e) => key(e, false));
         }
+    }
+
+    // ---- TILT PROMPT: iOS grants motion access only after a request made from a tap --------------
+
+    needsMotionPermission() {
+        return typeof DeviceOrientationEvent !== 'undefined'
+            && typeof DeviceOrientationEvent.requestPermission === 'function';
+    }
+
+    // Shows the ENABLE TILT button while an MBC7 cart is loaded and the permission is still due.
+    updateTiltPrompt() {
+        const btn = document.getElementById('btn-tilt');
+        if (!btn) return;
+        if (!this.tiltPromptBound) {
+            this.tiltPromptBound = true;
+            btn.addEventListener('click', () => this.requestTilt());
+        }
+        const need = !!this.tiltCart && this.needsMotionPermission() && !this.tiltGranted;
+        btn.style.display = need ? 'block' : 'none';
+        if (need) btn.textContent = 'ENABLE TILT';
+    }
+
+    // Must run synchronously inside the tap handler (the browser checks for the user gesture).
+    requestTilt() {
+        const btn = document.getElementById('btn-tilt');
+        if (!this.needsMotionPermission()) return;
+        let p;
+        try { p = DeviceOrientationEvent.requestPermission(); } catch (e) { p = Promise.reject(e); }
+        Promise.resolve(p).then((state) => {
+            if (state === 'granted') {
+                this.tiltGranted = true;
+                if (btn) btn.style.display = 'none';
+                document.getElementById('status-text').textContent = 'Tilt enabled: tilt the device to play';
+            } else if (btn) {
+                btn.textContent = 'TILT DENIED (reset in Safari settings)';
+            }
+        }, () => { if (btn) btn.textContent = 'TILT UNAVAILABLE'; });
+    }
+
+    // ---- DEBUGGER: glue between the Gameboy, js/debugger.js and the panel ------------------------
+    // The frame loop calls this.dbg.run() instead of its own instruction loop only while the
+    // panel is open (dbg.active); closed, the only cost is one property read per frame.
+
+    dbgInit() {
+        this.dbg = new Debugger(this);
+        this.dbgUi = null;
+        const btn = document.getElementById('btn-debug-mobile');
+        if (btn) btn.addEventListener('click', () => this.toggleDebug());
+        document.addEventListener('keydown', (e) => this.dbgKey(e));
+    }
+
+    dbgRomLoaded() {
+        this.dbg.onRomLoaded();
+        if (this.dbgUi) this.dbgUi.onRomLoaded();
+    }
+
+    // Called at the end of toggleDebug().
+    dbgToggled() {
+        this.dbg.setActive(this.debugMode);
+        if (this.debugMode) {
+            if (!this.dbgUi) {
+                const root = document.getElementById('dbg-root');
+                if (root && typeof root.appendChild === 'function') {
+                    try { this.dbgUi = new DebuggerUI(this, root); } catch (e) { console.warn('Debugger UI failed:', e); }
+                }
+            }
+            if (this.dbgUi) { this.dbgUi.setOpen(true); this.dbgUi.setStatus('Paused'); }
+        } else if (this.dbgUi) {
+            this.dbgUi.setOpen(false);
+        }
+    }
+
+    // F9 continue / pause, F10 step over, F11 step into, Shift+F11 step out, F6 next frame.
+    dbgKey(e) {
+        if (!this.dbg.active || !this.romLoaded || this.capture || e.ctrlKey || e.altKey || e.metaKey) return;
+        const t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+        if (e.key === 'F9') { e.preventDefault(); this.dbgToggleRun(); return; }
+        if (this.running) return; // the stepping keys need a paused machine
+        if (e.key === 'F10') { e.preventDefault(); this.dbgControl('over'); }
+        else if (e.key === 'F11') { e.preventDefault(); this.dbgControl(e.shiftKey ? 'out' : 'into'); }
+        else if (e.key === 'F6') { e.preventDefault(); this.dbgControl('frame'); }
+    }
+
+    dbgToggleRun() {
+        if (!this.romLoaded) return;
+        if (this.running) {
+            this.togglePause();
+            this.dbgAfterStop('Paused');
+        } else {
+            this.dbg.resume = true;   // do not stop again on the breakpoint we are standing on
+            this.togglePause();
+            if (this.dbgUi) { this.dbgUi.setStatus('Running'); this.dbgUi.refresh(true); }
+        }
+    }
+
+    // kind: 'into' | 'over' | 'out' | 'frame' | 'line' | 'to' (arg = address)
+    dbgControl(kind, arg) {
+        if (!this.romLoaded) return;
+        if (this.running) this.stop();
+        const btn = document.getElementById('btn-pause');
+        if (btn) btn.textContent = 'RESUME';
+        const r = this.dbg.control(kind, arg);
+        this.dbgAfterStop(r.text);
+    }
+
+    // The frame loop stopped on a breakpoint / watchpoint.
+    dbgHalt(text) {
+        if (this.running) this.stop();
+        const btn = document.getElementById('btn-pause');
+        if (btn) btn.textContent = 'RESUME';
+        this.dbgAfterStop(text);
+    }
+
+    dbgAfterStop(text) {
+        this.ppu.renderFrame();   // show the picture as far as it got
+        this.dbg.suspended = true;  // the log's bus reads must not trigger watchpoints
+        try { this.dumpState(); } finally { this.dbg.suspended = false; }
+        document.getElementById('status-text').textContent = 'Paused (Debug): ' + text;
+        if (this.dbgUi) { this.dbgUi.setStatus(text); this.dbgUi.refresh(true); }
+    }
+
+    // The panel changed machine state (register / memory edit).
+    dbgChanged() {
+        this.dbg.suspended = true;
+        try { this.dumpState(); } finally { this.dbg.suspended = false; }
     }
 
     // Pocket Camera: feed the webcam (if the user allows it) to the cartridge as a 128x112
@@ -420,9 +557,11 @@ class Gameboy {
             if (btnPause) btnPause.textContent = "RESUME";
             this.dumpState();
         }
+        this.dbgToggled(); // DEBUGGER
     }
 
     toggleTurbo() {
+        if (!this.turboMode && this.linkBlocks('Turbo')) return; // LINK
         this.turboMode = !this.turboMode;
         const btn = document.getElementById('btn-turbo');
         // Button is optional now
@@ -586,13 +725,17 @@ class Gameboy {
             mmu: this.mmu.save(),
             ppu: this.ppu.save(),
             apu: this.apu.save(),
-            io: this.io.save()
+            io: this.io.save(),
+            sgb: this.sgb.save() // SGB / colour
         };
     }
 
     restoreState(state) {
         this.cpu.load(state.cpu);
         this.mmu.load(state.mmu);
+        // SGB / colour: before the PPU (it decides where the PPU's line pixels go); absent in
+        // older states -> SGB defaults
+        this.sgb.load(state.sgb);
         this.ppu.load(state.ppu);
         this.apu.load(state.apu);
         this.io.load(state.io);
@@ -749,6 +892,7 @@ class Gameboy {
 
     beginRewind() {
         if (!this.romLoaded || !this.running || !this.rewindOn || this.menuOpen) return;
+        if (this.linkBlocks('Rewind')) return; // LINK
         this.rewinding = true;
         this.rewindTick = 0;
         this.applyVolume();      // mutes: the frames replayed to draw each step must not be heard
@@ -898,8 +1042,10 @@ class Gameboy {
             const mobile = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 600px)').matches
                 && !(typeof document !== 'undefined' && document.fullscreenElement);
             const availH = mobile ? window.innerHeight * 0.5 : col.clientHeight;
-            const k = Math.floor(Math.min(col.clientWidth / 160, (availH || Infinity) / 144));
-            if (k >= 1) { w = 160 * k + 'px'; h = 144 * k + 'px'; }
+            // SGB / colour: 256x224 while an SGB border is shown
+            const bw = this.sgb && this.sgb.borderShown ? 256 : 160, bh = bw === 256 ? 224 : 144;
+            const k = Math.floor(Math.min(col.clientWidth / bw, (availH || Infinity) / bh));
+            if (k >= 1) { w = bw * k + 'px'; h = bh * k + 'px'; }
         }
         wrap.style.width = w;
         wrap.style.height = h;
@@ -924,6 +1070,7 @@ class Gameboy {
         this.rewindOn = !!this.settings.get('rewind');
         if (!this.rewindOn) { this.cancelRewind(); this.rewindBuf.clear(); }
         this.applyVolume();
+        this.applyVideoSettings(); // SGB / colour
         this.applyScale();
         this.syncSettingsUI();
         this.updateLegend();
@@ -943,7 +1090,66 @@ class Gameboy {
         set('opt-integer', s.get('integerScale'));
         set('opt-smooth', s.get('smoothing'));
         set('opt-rewind', s.get('rewind'));
+        this.syncVideoUI(); // SGB / colour
     }
+
+    // ---- SGB / colour ---------------------------------------------------------------
+    // Settings: sgb (bool), sgbBorder (bool), colorCorrection ('raw'|'cgb'|'gba'), dmgPalette.
+
+    bindVideoUI() {
+        this.sgb.onDisplayChange = () => this.updateScreenSize();
+        const on = (id, ev, fn) => { const el = $(id); if (el) el.addEventListener(ev, fn); };
+        on('opt-sgb', 'change', () => { this.settings.set('sgb', !!$('opt-sgb').checked); this.applyVideoSettings(); });
+        on('opt-sgb-border', 'change', () => { this.settings.set('sgbBorder', !!$('opt-sgb-border').checked); this.applyVideoSettings(); });
+        on('opt-color-correction', 'change', () => {
+            const v = $('opt-color-correction').value;
+            if (Object.prototype.hasOwnProperty.call(COLOR_CORRECTION_LABELS, v)) this.settings.set('colorCorrection', v);
+            this.applyVideoSettings();
+        });
+        on('opt-dmg-palette', 'change', () => {
+            const v = $('opt-dmg-palette').value;
+            if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, v)) this.settings.set('dmgPalette', v);
+            this.applyVideoSettings();
+        });
+    }
+
+    // Pushes the video settings into the PPU / SGB and redraws the current picture.
+    applyVideoSettings() {
+        const s = this.settings;
+        if (typeof this.ppu.setColorCorrection === 'function') this.ppu.setColorCorrection(s.get('colorCorrection'));
+        const pal = DMG_PALETTES[s.get('dmgPalette')] || DMG_PALETTES.green;
+        this.ppu.setDmgColors(pal.colors);
+        this.sgb.setEnabled(s.get('sgb'));
+        this.sgb.setShowBorder(s.get('sgbBorder'));
+        this.updateScreenSize();
+        this.syncVideoUI();
+        if (this.romLoaded && !this.running) this.ppu.renderFrame(); // paused: show the change
+    }
+
+    // Canvas size: 256x224 with an SGB border, else 160x144.
+    updateScreenSize() {
+        const canvas = $('screen'), wrap = $('screen-wrapper');
+        const border = !!this.sgb.borderShown;
+        const w = border ? 256 : 160, h = border ? 224 : 144;
+        if (canvas && (canvas.width !== w || canvas.height !== h)) {
+            canvas.width = w;
+            canvas.height = h;
+            if (this.romLoaded) this.ppu.renderFrame(); // resizing clears the canvas
+        }
+        if (wrap && wrap.classList) wrap.classList.toggle('sgb-border', border);
+        this.applyScale();
+    }
+
+    syncVideoUI() {
+        const s = this.settings;
+        const chk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+        const val = (id, v) => { const el = $(id); if (el) el.value = v; };
+        chk('opt-sgb', s.get('sgb'));
+        chk('opt-sgb-border', s.get('sgbBorder'));
+        val('opt-color-correction', s.get('colorCorrection'));
+        val('opt-dmg-palette', s.get('dmgPalette'));
+    }
+    // ---- end SGB / colour ---------------------------------------------------------
 
     // ---- Menu dialog -------------------------------------------------------------
 
@@ -1238,6 +1444,235 @@ class Gameboy {
         }
     }
 
+    // ==== LINK: two-player link cable (js/link.js) ==========================================
+    // While a link transport is attached (connecting, waiting or connected):
+    //  - turbo and rewind are refused (they would run this side's time faster than the
+    //    partner's or rewrite history the partner already reacted to); turbo is switched off
+    //    when a link is set up;
+    //  - pause / the menu / a hidden tab simply stop this side: the partner's transfers time
+    //    out (its game reads 0xFF, as with no cable) and requests held here meanwhile are
+    //    dropped as stale on resume (see js/link.js);
+    //  - loading a savestate or resetting is allowed: the link endpoint forgets the in-flight
+    //    exchange and re-sends a request still awaited, so nothing deadlocks; the partner's
+    //    game is not rolled back, so games may notice the jump;
+    //  - closing / leaving the page tells the partner (bye).
+
+    linkInit() {
+        this.link = new LinkPort();
+        this.link.attachIO(this.io);
+        this.link.onstatus = (state) => this.linkStatusChanged(state);
+        this.linkHostSession = null; // host: { transport, offer, acceptAnswer } until connected
+        this.linkBusy = false;
+        this.linkWasConnected = false;
+        this.linkPrefs = this.linkLoadPrefs();
+        this.linkBindUI();
+        this.linkSyncUI();
+        this.linkStatusChanged(this.link.state);
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            window.addEventListener('pagehide', () => this.link.disconnect());
+        }
+    }
+
+    linkActive() {
+        const s = this.link ? this.link.state : 'off';
+        return s !== 'off' && s !== 'closed';
+    }
+
+    // True (and explains it in the status line) when `what` must not run while linked.
+    linkBlocks(what) {
+        if (!this.linkActive()) return false;
+        this.setStatus(what + ' is off while the link cable is in use');
+        return true;
+    }
+
+    linkLoadPrefs() {
+        const d = { mode: 'local', room: 'gbc', stun: false, stunUrl: DEFAULT_STUN_URL };
+        try {
+            const p = JSON.parse(localStorage.getItem('gb_link') || 'null');
+            if (p && typeof p === 'object') {
+                if (['local', 'host', 'join'].includes(p.mode)) d.mode = p.mode;
+                if (typeof p.room === 'string' && p.room.trim()) d.room = p.room.trim().slice(0, 40);
+                d.stun = !!p.stun;
+                if (typeof p.stunUrl === 'string') d.stunUrl = p.stunUrl.trim().slice(0, 200);
+            }
+        } catch (e) { /* defaults */ }
+        return d;
+    }
+
+    linkReadForm() {
+        const p = this.linkPrefs;
+        const mode = $('link-mode');
+        if (mode && ['local', 'host', 'join'].includes(mode.value)) p.mode = mode.value;
+        const room = $('link-room');
+        if (room) p.room = String(room.value || '').trim().slice(0, 40) || 'gbc';
+        const stun = $('link-stun');
+        if (stun) p.stun = !!stun.checked;
+        const url = $('link-stun-url');
+        if (url) p.stunUrl = String(url.value || '').trim().slice(0, 200);
+        try { localStorage.setItem('gb_link', JSON.stringify(p)); } catch (e) { /* not persisted */ }
+        return p;
+    }
+
+    linkSyncUI() {
+        const p = this.linkPrefs;
+        const set = (id, prop, v) => { const el = $(id); if (el) el[prop] = v; };
+        set('link-mode', 'value', p.mode);
+        set('link-room', 'value', p.room);
+        set('link-stun', 'checked', p.stun);
+        set('link-stun-url', 'value', p.stunUrl);
+        set('link-local', 'hidden', p.mode !== 'local');
+        set('link-rtc', 'hidden', p.mode === 'local');
+        set('link-host', 'hidden', p.mode !== 'host');
+        set('link-join', 'hidden', p.mode !== 'join');
+    }
+
+    linkBindUI() {
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        on('btn-link', 'click', () => this.openMenu('sec-link'));
+        on('link-mode', 'change', () => { this.linkReadForm(); this.linkSyncUI(); this.linkMessage(''); });
+        for (const id of ['link-room', 'link-stun', 'link-stun-url']) on(id, 'change', () => this.linkReadForm());
+        on('link-local-connect', 'click', () => this.linkConnectLocal());
+        on('link-host-start', 'click', () => this.linkHost());
+        on('link-answer-accept', 'click', () => this.linkAcceptAnswer());
+        on('link-join-start', 'click', () => this.linkJoin());
+        on('link-offer-copy', 'click', () => this.linkCopy('link-offer-out', 'link-offer-copy'));
+        on('link-answer-copy', 'click', () => this.linkCopy('link-answer-out', 'link-answer-copy'));
+        on('link-disconnect', 'click', () => this.linkDisconnect());
+    }
+
+    // Plugs a transport into the link port (replacing any previous one).
+    linkUse(transport) {
+        if (this.turboMode) this.toggleTurbo();
+        this.cancelRewind();
+        this.link.connect(transport);
+    }
+
+    linkConnectLocal() {
+        const p = this.linkReadForm();
+        this.linkHostSession = null;
+        try {
+            this.linkUse(new BroadcastTransport(p.room));
+            this.linkMessage('Room "' + p.room + '": open this page in another tab or window and connect to the same room.');
+        } catch (e) {
+            this.linkError(e);
+        }
+    }
+
+    // The STUN server is only used when the user ticked the box.
+    linkStunUrl() {
+        const p = this.linkReadForm();
+        return p.stun ? (p.stunUrl || DEFAULT_STUN_URL) : '';
+    }
+
+    async linkHost() {
+        if (this.linkBusy) return;
+        this.linkBusy = true;
+        this.linkDisconnect();
+        const out = $('link-offer-out');
+        if (out) out.value = '';
+        this.linkMessage('Creating the offer code...');
+        try {
+            const h = await createRtcHost({ stunUrl: this.linkStunUrl() });
+            this.linkHostSession = h;
+            this.linkUse(h.transport);
+            if (out) out.value = h.offer;
+            this.linkMessage('Send the offer code to the other player, then paste their answer code below.');
+        } catch (e) {
+            this.linkError(e);
+        } finally {
+            this.linkBusy = false;
+        }
+    }
+
+    async linkAcceptAnswer() {
+        const h = this.linkHostSession;
+        if (!h || h.transport !== this.link.transport) { this.linkMessage('Create an offer code first.'); return; }
+        try {
+            await h.acceptAnswer($('link-answer-in') ? $('link-answer-in').value : '');
+            this.linkMessage('Connecting...');
+        } catch (e) {
+            this.linkError(e);
+        }
+    }
+
+    async linkJoin() {
+        if (this.linkBusy) return;
+        this.linkBusy = true;
+        const code = $('link-offer-in') ? $('link-offer-in').value : '';
+        this.linkDisconnect();
+        const out = $('link-answer-out');
+        if (out) out.value = '';
+        this.linkMessage('Creating the answer code...');
+        try {
+            const g = await createRtcGuest(code, { stunUrl: this.linkStunUrl() });
+            this.linkUse(g.transport);
+            if (out) out.value = g.answer;
+            this.linkMessage('Send the answer code back to the host.');
+        } catch (e) {
+            this.linkError(e);
+        } finally {
+            this.linkBusy = false;
+        }
+    }
+
+    linkDisconnect() {
+        this.linkHostSession = null;
+        this.link.disconnect();
+    }
+
+    linkCopy(fromId, btnId) {
+        const el = $(fromId), btn = $(btnId);
+        if (!el || !el.value) return;
+        const done = (ok) => {
+            if (!btn) return;
+            btn.textContent = ok ? 'COPIED!' : 'SELECT + COPY';
+            setTimeout(() => { btn.textContent = 'COPY'; }, 1000);
+        };
+        const legacy = () => {
+            let ok = false;
+            try { el.select(); ok = !!document.execCommand('copy'); } catch (e) { ok = false; }
+            done(ok);
+        };
+        if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(el.value).then(() => done(true), legacy);
+        } else {
+            legacy();
+        }
+    }
+
+    linkMessage(text) {
+        const el = $('link-message');
+        if (el) el.textContent = text;
+    }
+
+    linkError(e) {
+        this.linkMessage('Error: ' + (e && e.message ? e.message : String(e)));
+    }
+
+    linkStatusChanged(state) {
+        const text = {
+            off: 'NOT CONNECTED', connecting: 'CONNECTING...', waiting: 'WAITING FOR THE OTHER PLAYER',
+            connected: 'CONNECTED', closed: 'DISCONNECTED',
+        }[state] || String(state).toUpperCase();
+        const el = $('link-status');
+        if (el) el.textContent = text;
+        const btn = $('link-disconnect');
+        if (btn) btn.disabled = state === 'off';
+        const head = $('btn-link');
+        if (head) head.classList.toggle('active', state === 'connected');
+        if (state === 'connected') {
+            if (this.turboMode) this.toggleTurbo();
+            this.linkHostSession = null;
+            this.linkMessage('');
+            if (!this.linkWasConnected) this.setStatus('Link cable connected');
+            this.linkWasConnected = true;
+        } else if (this.linkWasConnected) {
+            this.linkWasConnected = false;
+            this.setStatus('Link cable disconnected');
+        }
+    }
+    // ==== /LINK ================================================================================
+
     // Offline support: only over http(s); file:// has no service workers.
     registerServiceWorker() {
         if (typeof navigator === 'undefined' || !navigator.serviceWorker || typeof location === 'undefined'
@@ -1292,9 +1727,13 @@ class Gameboy {
 
         let cyclesRun = 0;
         let frameReady = false;
+        // DEBUGGER: with the panel open the instruction loop below is skipped (limit 0) and
+        // this.dbg.run() runs the slice instead; closed, the loop is exactly what it was.
+        const dbgOn = this.dbg.active;
+        const runLimit = dbgOn ? 0 : budget;
 
         try {
-            while (cyclesRun < budget) {
+            while (cyclesRun < runLimit) {
                 let cycles;
                 if (canSkip && cpu.halted && (mmu.ie & mmu.io[0x0F] & 0x1F) === 0) {
                     // HALT with no pending interrupt: skip ahead to the next event
@@ -1323,6 +1762,13 @@ class Gameboy {
                         this.captureRewind();
                     }
                 }
+            }
+
+            if (dbgOn) { // DEBUGGER
+                const r = this.dbg.run(budget);
+                cyclesRun = r.cycles;
+                if (r.frames > 0) { frameReady = true; this.frameCount += r.frames; this.sramFrames += r.frames; }
+                if (r.stopped) { ppu.renderFrame(); this.dbgHalt(r.hit ? r.hit.text : 'Stopped'); return; }
             }
 
             this.cycleDebt = budget - cyclesRun; // <= 0: overshoot carried to next call
