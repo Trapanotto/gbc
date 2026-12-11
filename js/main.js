@@ -19,6 +19,9 @@ class Gameboy {
         this.mmu.attachPPU(this.ppu);
         this.mmu.attachIO(this.io);
         this.mmu.attachAPU(this.apu);
+        // The CPU advances PPU, APU, timers/serial and OAM DMA itself, M-cycle by M-cycle;
+        // cpu.step() / cpu.idle() return the T-cycles they took and nothing else is stepped.
+        this.cpu.attachBus({ ppu: this.ppu, apu: this.apu, io: this.io });
 
         this.romLoaded = false;
         this.romName = null;
@@ -323,11 +326,8 @@ class Gameboy {
     step() {
         if (!this.romLoaded) return;
 
-        // Run one instruction
-        const cycles = this.cpu.step();
-        this.ppu.step(cycles);
-        this.apu.step(cycles);
-        this.io.updateTimers(cycles);
+        // Run one instruction (the CPU advances the rest of the machine itself)
+        this.cpu.step();
 
         this.dumpState();
     }
@@ -537,7 +537,6 @@ class Gameboy {
 
         const cpu = this.cpu;
         const ppu = this.ppu;
-        const apu = this.apu;
         const io = this.io;
         const mmu = this.mmu;
 
@@ -565,17 +564,8 @@ class Gameboy {
                 } else {
                     cycles = cpu.step();
                 }
+                // PPU, APU and timers have already been advanced by the CPU
                 cyclesRun += cycles;
-
-                // PPU and APU run at standard 4MHz clock (relative to wall time)
-                // In Double Speed (8MHz), 4 CPU cycles = 2 PPU cycles.
-                const sysCycles = (io.doubleSpeed) ? (cycles >> 1) : cycles;
-
-                ppu.step(sysCycles);
-                apu.step(sysCycles);
-
-                // IO Timers run at CPU speed (Double Speed = Faster Timer)
-                io.updateTimers(cycles);
 
                 if (ppu.frameComplete) {
                     ppu.frameComplete = false;

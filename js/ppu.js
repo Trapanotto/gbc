@@ -36,9 +36,11 @@ const MODE3_MIN = 172;
 const MODE3_MAX = 289;
 const FRAME_DOTS = 70224;
 // First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
-const LCD_ON_MODE0_DOTS = MODE2_DOTS - 4;
+const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
+// LY reads the next line number this many dots before the end of HBlank.
+const LY_EARLY_DOTS = 4;
 // Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
 // the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
 // OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
@@ -133,7 +135,7 @@ export class PPU {
         this.scx = 0;
         this.ly = 0;
         this.lyc = 0;
-        this.bgp = 0xE4;
+        this.bgp = 0xFC; // post-boot value
         this.obp0 = 0xE4;
         this.obp1 = 0xE4;
         this.wy = 0;
@@ -233,10 +235,12 @@ export class PPU {
     readByte(addr) {
         switch (addr) {
             case 0xFF40: return this.lcdc;
-            case 0xFF41: return this.stat | 0x80;
+            case 0xFF41:
+                if (this.inLyEarly()) return (this.stat & ~0x04) | 0x80; // LY=LYC flag is 0 while LY changes
+                return this.stat | 0x80;
             case 0xFF42: return this.scy;
             case 0xFF43: return this.scx;
-            case 0xFF44: return this.ly;
+            case 0xFF44: return this.inLyEarly() ? this.ly + 1 : this.ly;
             case 0xFF45: return this.lyc;
             case 0xFF47: return this.bgp;
             case 0xFF48: return this.obp0;
@@ -252,15 +256,49 @@ export class PPU {
         return 0xFF;
     }
 
+    // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
+    inLyEarly() {
+        return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
+            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len - LY_EARLY_DOTS;
+    }
+
+    // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
+    // moment LY changes at the end of HBlank (next line's OAM scan is about to start).
+    oamBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        if (m === 2 || m === 3) return true;
+        return m === 0 && this.ly < 143 && this.inLyEarly();
+    }
+
+    // CPU access to VRAM is blocked during pixel transfer, and in the last M-cycle of the
+    // OAM scan (not on the first line after LCD on, which has no OAM scan).
+    vramBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        if (m === 3) return true;
+        return m === 2 && this.cycles >= MODE2_DOTS - 4;
+    }
+
+    // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
+    // last M-cycle and during pixel transfer; VRAM writes during pixel transfer only.
+    oamWriteBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        return m === 3 || (m === 2 && this.cycles < MODE2_DOTS - 4);
+    }
+
+    vramWriteBlocked() {
+        return this.mode === 3 && (this.lcdc & 0x80) !== 0;
+    }
+
     // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
     // part of the current line up to "now" is drawn with the old value.
     //
-    // Timing caveat: the main loop calls step() after each whole CPU instruction, so during
-    // a write `this.cycles` still points at the START of the writing instruction, while the
-    // real write happens in its last M-cycle (typically 4..12 dots later; more if the caller
-    // batches several instructions per step()). Mid-line effects therefore land up to one
-    // instruction too far left. Fixing this needs the CPU to sync the PPU before I/O writes
-    // (outside this file); no bias is applied here, so the error is bounded and predictable.
+    // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU to the end
+    // of the M-cycle doing the access before every VRAM/OAM/IO access, so `this.cycles` is
+    // the exact dot of the write. Without a bus (callers stepping the PPU per instruction),
+    // it still points at the start of the writing instruction.
     writeByte(addr, val) {
         switch (addr) {
             case 0xFF40: {
@@ -420,6 +458,8 @@ export class PPU {
                     this.cycles -= len;
                     const ly = this.ly + 1;
                     if (ly >= 144) {
+                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
+                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
                         this.enter(ly, 1);
                         this.mmu.io[0x0F] |= 1; // VBlank IRQ
                         this.frameComplete = true;

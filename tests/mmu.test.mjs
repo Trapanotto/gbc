@@ -347,15 +347,17 @@ test('IO dispatch goes to ppu/apu/ioHandler', () => {
     m.attachPPU(mkDev('p')); m.attachAPU(mkDev('a')); m.attachIO(mkDev('i'));
     m.readByte(0xFF40); m.readByte(0xFF6A); m.readByte(0xFF11); m.readByte(0xFF3F);
     m.readByte(0xFF04); m.readByte(0xFF4D); m.readByte(0xFF01); m.readByte(0xFF02);
-    // DMG: KEY1 does not exist and never reaches the handler
-    assert.deepEqual(log, ['pr' + 'ff40', 'prff6a', 'arff11', 'arff3f', 'irff04', 'irff01', 'irff02']);
+    // DMG: KEY1 and the CGB palette registers do not exist and never reach a handler
+    assert.deepEqual(log, ['pr' + 'ff40', 'arff11', 'arff3f', 'irff04', 'irff01', 'irff02']);
+    assert.equal(m.readByte(0xFF6A), 0xFF);
     log.length = 0;
     m.writeByte(0xFF41, 1); m.writeByte(0xFF26, 1); m.writeByte(0xFF05, 1);
     m.writeByte(0xFF01, 1); m.writeByte(0xFF02, 0x81); m.writeByte(0xFF4D, 1);
     assert.deepEqual(log, ['pwff41', 'awff26', 'iwff05', 'iwff01', 'iwff02']);
-    // FF46 OAM DMA
+    // FF46 OAM DMA (timed: copied while the DMA is stepped)
     m.writeByte(0xC000, 0x99);
     m.writeByte(0xFF46, 0xC0);
+    m.stepDma(162);
     assert.equal(m.oam[0], 0x99);
 });
 
@@ -563,6 +565,7 @@ test('FF46 reads back the last written byte even with a PPU attached', () => {
     m.writeByte(0xC123, 0x77);
     m.writeByte(0xFF46, 0xC1);
     assert.equal(m.readByte(0xFF46), 0xC1);
+    m.stepDma(162);
     assert.equal(m.oam[0x23], 0x77);
     // savestate keeps it (lives in io[])
     const m2 = mk({ type: 0 }); m2.load(JSON.parse(JSON.stringify(m.save())));
@@ -580,4 +583,110 @@ test('readWord/writeWord wrap at 0xFFFF', () => {
     assert.equal(m.readWord(0xFF80), 0x1234);
     m.ie = 0x1F;
     assert.equal(m.readWord(0xFFFF), 0x1F | (m.readByte(0x0000) << 8));
+});
+
+// ---- OAM DMA timing (one byte per M-cycle after a 1 M-cycle setup) ----
+test('OAM DMA: setup M-cycle, 160 byte copies, OAM blocked until one M-cycle after the last', () => {
+    const m = mk({ type: 0 });
+    for (let i = 0; i < 160; i++) m.writeByte(0xC100 + i, i + 1);
+    m.oam.fill(0xEE);
+    m.writeByte(0xFF46, 0xC1);
+    assert.equal(m.readByte(0xFE00), 0xEE);   // nothing happened yet
+    m.stepDma(1);                              // setup M-cycle: OAM still accessible
+    assert.equal(m.readByte(0xFE00), 0xEE);
+    m.stepDma(1);                              // byte 0 copied, OAM now owned by the DMA
+    assert.equal(m.oam[0], 1);
+    assert.equal(m.oam[1], 0xEE);
+    assert.equal(m.readByte(0xFE00), 0xFF);
+    m.writeByte(0xFE10, 0x55);                 // CPU writes are ignored
+    m.stepDma(159);                            // bytes 1..159
+    assert.equal(m.oam[159], 160);
+    assert.equal(m.readByte(0xFE00), 0xFF);    // still blocked in the M-cycle of the last copy
+    m.stepDma(1);
+    assert.equal(m.dmaState, 0);
+    assert.equal(m.readByte(0xFE00), 1);
+    assert.equal(m.readByte(0xFE10), 0x11);
+    // HRAM and other memory stay accessible
+    m.writeByte(0xFF46, 0xC1); m.stepDma(5);
+    m.writeByte(0xFF90, 0x12); assert.equal(m.readByte(0xFF90), 0x12);
+    assert.equal(m.readByte(0xC100), 1);
+});
+
+test('OAM DMA restart: the old transfer runs through the new setup M-cycle', () => {
+    const m = mk({ type: 0 });
+    for (let i = 0; i < 160; i++) { m.writeByte(0xC000 + i, 0xA0); m.writeByte(0xC100 + i, 0xB0); }
+    m.writeByte(0xFF46, 0xC0);
+    m.stepDma(11);                    // setup + bytes 0..9 of the first transfer
+    m.writeByte(0xFF46, 0xC1);
+    m.stepDma(1);                     // setup of the second: first copies byte 10
+    assert.equal(m.oam[10], 0xA0);
+    assert.equal(m.readByte(0xFE00), 0xFF);
+    m.stepDma(1);                     // second transfer starts again at byte 0
+    assert.equal(m.oam[0], 0xB0);
+    assert.equal(m.oam[11], 0);
+    m.stepDma(200);
+    assert.equal(m.dmaState, 0);
+    for (let i = 0; i < 160; i++) assert.equal(m.oam[i], 0xB0);
+});
+
+test('OAM DMA sources E0-FF read the WRAM echo (C0-DF)', () => {
+    const m = mk({ type: 0 });
+    for (let i = 0; i < 160; i++) m.writeByte(0xDE00 + i, i ^ 0x5A);
+    m.writeByte(0xFF46, 0xFE);
+    m.stepDma(162);
+    for (let i = 0; i < 160; i++) assert.equal(m.oam[i], i ^ 0x5A);
+});
+
+test('OAM DMA in flight survives a savestate; old states have none', () => {
+    const m = mk({ type: 0 });
+    for (let i = 0; i < 160; i++) m.writeByte(0xC000 + i, 7);
+    m.writeByte(0xFF46, 0xC0);
+    m.stepDma(40);
+    const m2 = mk({ type: 0 }); m2.load(JSON.parse(JSON.stringify(m.save())));
+    assert.equal(m2.readByte(0xFE00), 0xFF);
+    m2.stepDma(200);
+    assert.equal(m2.dmaState, 0);
+    for (let i = 0; i < 160; i++) assert.equal(m2.oam[i], 7);
+    const old = JSON.parse(JSON.stringify(m.save()));
+    for (const k of ['dmaStart', 'dmaPendingSrc', 'dmaActive', 'dmaSrc', 'dmaIndex']) delete old[k];
+    const m3 = mk({ type: 0 }); m3.load(old);
+    assert.equal(m3.dmaState, 0);
+});
+
+test('PPU mode blocks CPU VRAM/OAM access (reads FF, writes ignored)', () => {
+    const m = mk({ type: 0 });
+    const ppu = { mode: 0, readByte: () => 0xFF, writeByte() {},
+        vramBlocked() { return this.mode === 3; }, oamBlocked() { return this.mode >= 2; },
+        vramWriteBlocked() { return this.mode === 3; }, oamWriteBlocked() { return this.mode >= 2; } };
+    m.attachPPU(ppu);
+    m.writeByte(0x8000, 0x11); m.writeByte(0xFE00, 0x22);
+    ppu.mode = 3;
+    assert.equal(m.readByte(0x8000), 0xFF);
+    assert.equal(m.readByte(0xFE00), 0xFF);
+    m.writeByte(0x8000, 0x33); m.writeByte(0xFE00, 0x44);
+    ppu.mode = 2;
+    assert.equal(m.readByte(0x8000), 0x11);
+    assert.equal(m.readByte(0xFE00), 0xFF);
+    ppu.mode = 0;
+    assert.equal(m.readByte(0x8000), 0x11);
+    assert.equal(m.readByte(0xFE00), 0x22);
+});
+
+test('MBC1M multicart: 4-bit low register, high register selects 256 KiB games', () => {
+    const rom = makeRom({ type: 1, banks: 64 });
+    const logo = [0xCE, 0xED, 0x66, 0x66];
+    for (let i = 0x104; i < 0x134; i++) rom[i] = rom[0x40000 + i] = logo[i - 0x104] ?? ((i * 7) & 0xFF);
+    const m = new MMU(); m.verbose = false; m.loadRom(rom);
+    m.writeByte(0x2000, 0x13);           // only the low 4 bits: bank 3
+    assert.equal(bankAt4000(m), 3);
+    m.writeByte(0x4000, 0x01);           // game 1: banks 0x10-0x1F
+    assert.equal(bankAt4000(m), 0x13);
+    m.writeByte(0x6000, 0x01);           // mode 1 maps bank 0x10 at 0000
+    assert.equal(bankAt0000(m), 0x10);
+    m.writeByte(0x2000, 0x10);           // 0x10 is not 0: low bits 0, no 0 -> 1 fixup
+    assert.equal(bankAt4000(m), 0x10);
+    // A plain 1 MiB MBC1 ROM keeps the 5-bit register
+    const m2 = mk({ type: 1, banks: 64 });
+    m2.writeByte(0x2000, 0x13);
+    assert.equal(bankAt4000(m2), 0x13);
 });

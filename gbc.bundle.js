@@ -136,6 +136,25 @@ __modules["cpu"] = (function () {
 // Flags live in `f` as Z N H C 0 0 0 0 and are computed with plain bit
 // arithmetic; opcode decode is a single dense switch so V8 can build a
 // jump table.
+//
+// M-cycle timing: every opcode performs its bus accesses and internal delays
+// in the documented M-cycle order. Each M-cycle adds 4 to `pend` (T-cycles of
+// the current instruction the rest of the machine has not seen yet). An
+// access happens at the END of its M-cycle: before an access that can observe
+// or change peripheral state (VRAM 8000-9FFF, OAM/unusable FE00-FEFF, I/O
+// FF00-FF7F, IE FFFF) the peripherals are advanced by `pend` (sync()). ROM,
+// cartridge RAM, WRAM and HRAM accesses only accumulate. step() flushes the
+// remainder, so after it returns every component is at the same time.
+//
+// Stepping contract:
+//  - With a bus attached (attachBus({ ppu, apu, io })) the CPU advances the
+//    PPU, APU, timers/serial and OAM DMA itself (advance() is the single place
+//    that knows the order and the CGB double-speed clock ratio). step() and
+//    idle() still return the T-cycles they took, but the caller must NOT step
+//    the peripherals again.
+//  - Without a bus (unit tests with a mock MMU) nothing is advanced: the
+//    caller steps the peripherals by the returned cycles, as before, and all
+//    accesses of an instruction are seen at its start.
 
 const FZ = 0x80; // Zero
 const FN = 0x40; // Subtract
@@ -147,6 +166,15 @@ const S_HALTED = 1;    // in HALT, waiting for an interrupt
 const S_EI = 2;        // EI executed: IME turns on after the next instruction
 const S_HALT_BUG = 4;  // next opcode fetch does not increment PC
 const S_LOCKED = 8;    // executed an illegal opcode: the CPU hangs until reset()
+
+// Interrupts are sampled at the end of the opcode-fetch M-cycle of the next
+// instruction (the fetched opcode is then discarded and the dispatch goes on
+// for 4 more M-cycles). To sample them with the peripherals up to date, step()
+// leaves the peripherals advanced through that fetch M-cycle: between steps
+// they are LOOKAHEAD T-cycles ahead of the instruction boundary and `pend`
+// starts at -LOOKAHEAD.
+const LOOKAHEAD = 4;
+const APU_BATCH = 128; // see advance()
 
 class CPU {
     constructor(mmu) {
@@ -163,10 +191,28 @@ class CPU {
 
         // Timing: total T-cycles executed (see `clock`)
         this.ticks = 0;
+        this.pend = -LOOKAHEAD; // T-cycles of the current instruction not yet given to the peripherals
+        this.flushed = 0;  // T-cycles of the current instruction already given to them
+
+        // Attached machine (see attachBus); null = caller steps the peripherals
+        this.bus = null;
+        this.ppu = null;
+        this.apu = null;
+        this.io = null;
+        this.apuPend = 0;  // system cycles not yet given to the APU (see advance())
 
         // State
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
+    }
+
+    // Let the CPU drive the rest of the machine (see the header comment).
+    attachBus(bus) {
+        this.flushApu();
+        this.bus = bus || null;
+        this.ppu = bus ? bus.ppu : null;
+        this.apu = bus ? bus.apu : null;
+        this.io = bus ? bus.io : null;
     }
 
     // One integer test on the hot path is measurably faster than three boolean fields.
@@ -198,6 +244,9 @@ class CPU {
         this.pc = 0x100;
 
         this.ticks = 0;
+        this.pend = -LOOKAHEAD;
+        this.flushed = 0;
+        this.apuPend = 0;
         this.ime = false;
         this.special = 0;
 
@@ -231,6 +280,73 @@ class CPU {
     get clock() { return { m: Math.floor(this.ticks / 4), t: this.ticks }; }
     set clock(v) { this.ticks = (v && +v.t) || 0; }
 
+    // ---- Machine stepping (the only place that knows the order) ----
+
+    // Advance everything but the CPU by `c` CPU T-cycles (a multiple of 4).
+    // PPU and APU run at the system clock (half the CPU clock in CGB double
+    // speed); the timer/serial unit and OAM DMA at the CPU clock.
+    // The APU raises no interrupts and only matters when its registers are
+    // accessed, so it is stepped in batches of >= APU_BATCH system cycles;
+    // rd()/wr() flush it before an APU register access (flushApu()).
+    advance(c) {
+        const io = this.io;
+        const mmu = this.mmu;
+        if (mmu.dmaState !== 0) mmu.stepDma(c >> 2);
+        const sys = io.doubleSpeed ? (c >> 1) : c;
+        this.ppu.step(sys);
+        const a = this.apuPend + sys;
+        if (a >= APU_BATCH) { this.apuPend = 0; this.apu.step(a); } else this.apuPend = a;
+        io.updateTimers(c);
+    }
+
+    // Give the APU the cycles batched by advance(). Call before reading or
+    // saving APU state from outside the CPU.
+    flushApu() {
+        const a = this.apuPend;
+        if (a !== 0 && this.apu !== null) { this.apuPend = 0; this.apu.step(a); }
+    }
+
+    // Bring the peripherals up to "now" (end of the current M-cycle).
+    sync() {
+        const c = this.pend;
+        if (c > 0 && this.bus !== null) {
+            this.pend = 0;
+            this.flushed += c;
+            this.advance(c);
+        }
+    }
+
+    // End of an instruction: flush the rest plus the next opcode-fetch M-cycle
+    // (see LOOKAHEAD) and return the instruction's total T-cycles.
+    endStep() {
+        const c = this.pend + LOOKAHEAD;
+        const total = this.flushed + c;
+        this.pend = -LOOKAHEAD;
+        this.flushed = 0;
+        this.ticks += total;
+        if (this.bus !== null) this.advance(c);
+        return total;
+    }
+
+    // ---- Bus accesses: one M-cycle each ----
+    rd(addr) {
+        this.pend += 4;
+        if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
+            this.sync();
+            if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+        }
+        return this.mmu.readByte(addr);
+    }
+
+    wr(addr, val) {
+        this.pend += 4;
+        if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
+            this.sync();
+            if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
+        }
+        this.mmu.writeByte(addr, val);
+    }
+
     // ---- Main loop ----
     // Executes one instruction (or one interrupt dispatch / HALT cycle) and
     // returns the T-cycles it took.
@@ -241,50 +357,41 @@ class CPU {
         if (this.ime) {
             const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
             if (pending !== 0) {
-                this.serviceInterrupt(pending);
-                this.ticks += 20;
-                return 20;
+                this.dispatch();
+                return this.endStep();
             }
         }
 
         const pc = this.pc;
-        const opcode = mmu.readByte(pc);
+        const opcode = this.rd(pc);
         this.pc = (pc + 1) & 0xFFFF;
-        const cycles = this.execute(opcode);
-        this.ticks += cycles;
-        return cycles;
+        this.execute(opcode);
+        return this.endStep();
     }
 
     // Slow path of step(): HALT, delayed EI and the HALT bug.
     stepSpecial() {
         if (this.special & S_LOCKED) { // hung on an illegal opcode: nothing but time passes
-            this.ticks += 4;
-            return 4;
+            this.pend += 4;
+            return this.endStep();
         }
         const mmu = this.mmu;
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
 
         if (this.special & S_HALTED) {
             if (pending === 0) {
-                this.ticks += 4;
-                return 4;
+                this.pend += 4;
+                return this.endStep();
             }
-            // Any pending interrupt ends HALT (even with IME=0). Leaving HALT
-            // costs one extra M-cycle.
+            // Any pending interrupt ends HALT (even with IME=0). The M-cycle that
+            // noticed it is the first of the dispatch (IME=1) or the opcode fetch
+            // of the next instruction (IME=0): leaving HALT costs no extra cycle.
             this.special &= ~S_HALTED;
-            if (this.ime) {
-                this.serviceInterrupt(pending);
-                this.ticks += 24;
-                return 24;
-            }
-            this.ticks += 4;
-            return 4;
         }
 
         if (this.ime && pending !== 0) {
-            this.serviceInterrupt(pending);
-            this.ticks += 20;
-            return 20;
+            this.dispatch();
+            return this.endStep();
         }
 
         // EI enables interrupts only after the instruction following it.
@@ -294,15 +401,14 @@ class CPU {
         }
 
         const pc = this.pc;
-        const opcode = mmu.readByte(pc);
+        const opcode = this.rd(pc);
         if (this.special & S_HALT_BUG) {
             this.special &= ~S_HALT_BUG; // HALT bug: PC is not incremented for this fetch
         } else {
             this.pc = (pc + 1) & 0xFFFF;
         }
-        const cycles = this.execute(opcode);
-        this.ticks += cycles;
-        return cycles;
+        this.execute(opcode);
+        return this.endStep();
     }
 
     // Fast-forward `cycles` T-cycles (a positive multiple of 4) while halted.
@@ -310,50 +416,68 @@ class CPU {
     // pending; the caller guarantees that (see IO.cyclesUntilNextIrq()).
     idle(cycles) {
         this.ticks += cycles;
+        if (this.bus !== null) this.advance(cycles);
         return cycles;
     }
 
-    // Dispatch the highest-priority pending interrupt (lowest bit first:
-    // VBlank, LCD STAT, Timer, Serial, Joypad).
-    serviceInterrupt(pending) {
-        const bit = pending & -pending; // lowest set bit
+    // Interrupt dispatch, 5 M-cycles: two idle cycles, push PC high, push PC
+    // low, jump. The interrupt to service is chosen between the two pushes:
+    // an interrupt that became pending meanwhile can win, and if the high-byte
+    // push overwrote IE (SP=0000) so that nothing is pending any more, the
+    // dispatch is cancelled and PC becomes 0000.
+    dispatch() {
+        const mmu = this.mmu;
         this.ime = false;
-        this.mmu.io[0x0F] &= ~bit;
-        this.push16(this.pc);
-        // bit 1,2,4,8,16 -> vector 0x40,0x48,0x50,0x58,0x60
-        this.pc = 0x40 + 8 * (31 - Math.clz32(bit));
+        this.pend += 8;
+        const pc = this.pc;
+        let sp = (this.sp - 1) & 0xFFFF;
+        this.wr(sp, pc >> 8);
+        this.sync();
+        const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
+        sp = (sp - 1) & 0xFFFF;
+        this.wr(sp, pc & 0xFF);
+        this.sp = sp;
+        if (pending !== 0) {
+            const bit = pending & -pending; // lowest set bit = highest priority
+            mmu.io[0x0F] &= ~bit;
+            // bit 1,2,4,8,16 -> vector 0x40,0x48,0x50,0x58,0x60
+            this.pc = 0x40 + 8 * (31 - Math.clz32(bit));
+        } else {
+            this.pc = 0;
+        }
+        this.pend += 4;
     }
 
     // ---- Memory helpers ----
     fetch8() {
-        const v = this.mmu.readByte(this.pc);
-        this.pc = (this.pc + 1) & 0xFFFF;
+        const pc = this.pc;
+        const v = this.rd(pc);
+        this.pc = (pc + 1) & 0xFFFF;
         return v;
     }
 
     fetch16() {
-        const mmu = this.mmu;
         const pc = this.pc;
-        const lo = mmu.readByte(pc);
-        const hi = mmu.readByte((pc + 1) & 0xFFFF);
+        const lo = this.rd(pc);
+        const hi = this.rd((pc + 1) & 0xFFFF);
         this.pc = (pc + 2) & 0xFFFF;
         return (hi << 8) | lo;
     }
 
+    // Internal M-cycle (SP decrement), then high byte, then low byte.
     push16(val) {
-        const mmu = this.mmu;
+        this.pend += 4;
         let sp = (this.sp - 1) & 0xFFFF;
-        mmu.writeByte(sp, (val >> 8) & 0xFF);
+        this.wr(sp, (val >> 8) & 0xFF);
         sp = (sp - 1) & 0xFFFF;
-        mmu.writeByte(sp, val & 0xFF);
+        this.wr(sp, val & 0xFF);
         this.sp = sp;
     }
 
     pop16() {
-        const mmu = this.mmu;
         const sp = this.sp;
-        const lo = mmu.readByte(sp);
-        const hi = mmu.readByte((sp + 1) & 0xFFFF);
+        const lo = this.rd(sp);
+        const hi = this.rd((sp + 1) & 0xFFFF);
         this.sp = (sp + 2) & 0xFFFF;
         return (hi << 8) | lo;
     }
@@ -447,42 +571,48 @@ class CPU {
         this.f = (a === 0 ? FZ : 0) | (f & FN) | carry;
     }
 
+
     // ---- Conditional control flow ----
+    // JR e: fetch, read e, [internal]
     jr(taken) {
         const e = (this.fetch8() << 24) >> 24;
-        if (!taken) return 8;
+        if (!taken) return;
         this.pc = (this.pc + e) & 0xFFFF;
-        return 12;
+        this.pend += 4;
     }
 
+    // JP nn: fetch, lo, hi, [internal]
     jp(taken) {
         const dest = this.fetch16();
-        if (!taken) return 12;
+        if (!taken) return;
         this.pc = dest;
-        return 16;
+        this.pend += 4;
     }
 
+    // CALL nn: fetch, lo, hi, [internal, push hi, push lo]
     call(taken) {
         const dest = this.fetch16();
-        if (!taken) return 12;
+        if (!taken) return;
         this.push16(this.pc);
         this.pc = dest;
-        return 24;
     }
 
-    ret(taken) {
-        if (!taken) return 8;
+    // RET cc: fetch, internal (condition), [pop lo, pop hi, internal]
+    retCond(taken) {
+        this.pend += 4;
+        if (!taken) return;
         this.pc = this.pop16();
-        return 20;
+        this.pend += 4;
     }
 
+    // RST: fetch, internal, push hi, push lo
     rst(vector) {
         this.push16(this.pc);
         this.pc = vector;
-        return 16;
     }
 
     halt() {
+        this.sync(); // the decision is made with IF/IE as of this M-cycle
         const pending = this.mmu.ie & this.mmu.io[0x0F] & 0x1F;
         if (pending === 0) {
             this.special |= S_HALTED;
@@ -492,11 +622,11 @@ class CPU {
         }
         // IME=1 with an interrupt already pending: HALT completes immediately and
         // the interrupt is serviced on the next step (return address = after HALT).
-        return 4;
     }
 
     stop() {
         this.pc = (this.pc + 1) & 0xFFFF; // STOP is 2 bytes (10 00)
+        this.sync(); // cycles so far run at the old speed / with the old DIV
         const io = this.mmu.ioHandler;
         if (io && this.mmu.cgbMode && io.prepareSpeedSwitch) {
             io.doubleSpeed = !io.doubleSpeed;
@@ -505,336 +635,336 @@ class CPU {
         // STOP resets the DIV counter.
         if (io && typeof io.resetDiv === 'function') io.resetDiv();
         // Low-power STOP mode (wait for joypad) is not emulated: continue execution.
-        return 4;
     }
 
+    // Executes `opcode` (already fetched: 1 M-cycle counted). Every further
+    // M-cycle is counted by rd()/wr() or an explicit `this.pend += 4`.
     execute(opcode) {
-        const mmu = this.mmu;
         switch (opcode) {
             // ---- 0x00 - 0x3F ----
-            case 0x00: return 4; // NOP
-            case 0x01: { const v = this.fetch16(); this.b = v >> 8; this.c = v & 0xFF; return 12; }
-            case 0x02: mmu.writeByte((this.b << 8) | this.c, this.a); return 8;
-            case 0x03: { const v = (((this.b << 8) | this.c) + 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; return 8; }
-            case 0x04: this.b = this.inc8(this.b); return 4;
-            case 0x05: this.b = this.dec8(this.b); return 4;
-            case 0x06: this.b = this.fetch8(); return 8;
+            case 0x00: return; // NOP
+            case 0x01: { const v = this.fetch16(); this.b = v >> 8; this.c = v & 0xFF; return; }
+            case 0x02: this.wr((this.b << 8) | this.c, this.a); return;
+            case 0x03: { const v = (((this.b << 8) | this.c) + 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.pend += 4; return; }
+            case 0x04: this.b = this.inc8(this.b); return;
+            case 0x05: this.b = this.dec8(this.b); return;
+            case 0x06: this.b = this.fetch8(); return;
             case 0x07: { // RLCA
                 const a = this.a, c = a >> 7;
                 this.a = ((a << 1) | c) & 0xFF;
                 this.f = c << 4;
-                return 4;
+                return;
             }
             case 0x08: { // LD (nn), SP
                 const addr = this.fetch16();
-                mmu.writeByte(addr, this.sp & 0xFF);
-                mmu.writeByte((addr + 1) & 0xFFFF, this.sp >> 8);
-                return 20;
+                this.wr(addr, this.sp & 0xFF);
+                this.wr((addr + 1) & 0xFFFF, this.sp >> 8);
+                return;
             }
-            case 0x09: this.addHL((this.b << 8) | this.c); return 8;
-            case 0x0A: this.a = mmu.readByte((this.b << 8) | this.c); return 8;
-            case 0x0B: { const v = (((this.b << 8) | this.c) - 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; return 8; }
-            case 0x0C: this.c = this.inc8(this.c); return 4;
-            case 0x0D: this.c = this.dec8(this.c); return 4;
-            case 0x0E: this.c = this.fetch8(); return 8;
+            case 0x09: this.addHL((this.b << 8) | this.c); this.pend += 4; return;
+            case 0x0A: this.a = this.rd((this.b << 8) | this.c); return;
+            case 0x0B: { const v = (((this.b << 8) | this.c) - 1) & 0xFFFF; this.b = v >> 8; this.c = v & 0xFF; this.pend += 4; return; }
+            case 0x0C: this.c = this.inc8(this.c); return;
+            case 0x0D: this.c = this.dec8(this.c); return;
+            case 0x0E: this.c = this.fetch8(); return;
             case 0x0F: { // RRCA
                 const a = this.a, c = a & 1;
                 this.a = (a >> 1) | (c << 7);
                 this.f = c << 4;
-                return 4;
+                return;
             }
 
-            case 0x10: return this.stop();
-            case 0x11: { const v = this.fetch16(); this.d = v >> 8; this.e = v & 0xFF; return 12; }
-            case 0x12: mmu.writeByte((this.d << 8) | this.e, this.a); return 8;
-            case 0x13: { const v = (((this.d << 8) | this.e) + 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; return 8; }
-            case 0x14: this.d = this.inc8(this.d); return 4;
-            case 0x15: this.d = this.dec8(this.d); return 4;
-            case 0x16: this.d = this.fetch8(); return 8;
+            case 0x10: this.stop(); return;
+            case 0x11: { const v = this.fetch16(); this.d = v >> 8; this.e = v & 0xFF; return; }
+            case 0x12: this.wr((this.d << 8) | this.e, this.a); return;
+            case 0x13: { const v = (((this.d << 8) | this.e) + 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.pend += 4; return; }
+            case 0x14: this.d = this.inc8(this.d); return;
+            case 0x15: this.d = this.dec8(this.d); return;
+            case 0x16: this.d = this.fetch8(); return;
             case 0x17: { // RLA
                 const a = this.a;
                 this.a = ((a << 1) | ((this.f >> 4) & 1)) & 0xFF;
                 this.f = (a >> 7) << 4;
-                return 4;
+                return;
             }
-            case 0x18: return this.jr(true);
-            case 0x19: this.addHL((this.d << 8) | this.e); return 8;
-            case 0x1A: this.a = mmu.readByte((this.d << 8) | this.e); return 8;
-            case 0x1B: { const v = (((this.d << 8) | this.e) - 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; return 8; }
-            case 0x1C: this.e = this.inc8(this.e); return 4;
-            case 0x1D: this.e = this.dec8(this.e); return 4;
-            case 0x1E: this.e = this.fetch8(); return 8;
+            case 0x18: this.jr(true); return;
+            case 0x19: this.addHL((this.d << 8) | this.e); this.pend += 4; return;
+            case 0x1A: this.a = this.rd((this.d << 8) | this.e); return;
+            case 0x1B: { const v = (((this.d << 8) | this.e) - 1) & 0xFFFF; this.d = v >> 8; this.e = v & 0xFF; this.pend += 4; return; }
+            case 0x1C: this.e = this.inc8(this.e); return;
+            case 0x1D: this.e = this.dec8(this.e); return;
+            case 0x1E: this.e = this.fetch8(); return;
             case 0x1F: { // RRA
                 const a = this.a;
                 this.a = (a >> 1) | ((this.f & FC) << 3);
                 this.f = (a & 1) << 4;
-                return 4;
+                return;
             }
 
-            case 0x20: return this.jr((this.f & FZ) === 0);
-            case 0x21: { const v = this.fetch16(); this.h = v >> 8; this.l = v & 0xFF; return 12; }
+            case 0x20: this.jr((this.f & FZ) === 0); return;
+            case 0x21: { const v = this.fetch16(); this.h = v >> 8; this.l = v & 0xFF; return; }
             case 0x22: { // LD (HL+), A
                 const hl = (this.h << 8) | this.l;
-                mmu.writeByte(hl, this.a);
+                this.wr(hl, this.a);
                 const n = (hl + 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
-                return 8;
+                return;
             }
-            case 0x23: { const v = (((this.h << 8) | this.l) + 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; return 8; }
-            case 0x24: this.h = this.inc8(this.h); return 4;
-            case 0x25: this.h = this.dec8(this.h); return 4;
-            case 0x26: this.h = this.fetch8(); return 8;
-            case 0x27: this.daa(); return 4;
-            case 0x28: return this.jr((this.f & FZ) !== 0);
-            case 0x29: this.addHL((this.h << 8) | this.l); return 8;
+            case 0x23: { const v = (((this.h << 8) | this.l) + 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0x24: this.h = this.inc8(this.h); return;
+            case 0x25: this.h = this.dec8(this.h); return;
+            case 0x26: this.h = this.fetch8(); return;
+            case 0x27: this.daa(); return;
+            case 0x28: this.jr((this.f & FZ) !== 0); return;
+            case 0x29: this.addHL((this.h << 8) | this.l); this.pend += 4; return;
             case 0x2A: { // LD A, (HL+)
                 const hl = (this.h << 8) | this.l;
-                this.a = mmu.readByte(hl);
+                this.a = this.rd(hl);
                 const n = (hl + 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
-                return 8;
+                return;
             }
-            case 0x2B: { const v = (((this.h << 8) | this.l) - 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; return 8; }
-            case 0x2C: this.l = this.inc8(this.l); return 4;
-            case 0x2D: this.l = this.dec8(this.l); return 4;
-            case 0x2E: this.l = this.fetch8(); return 8;
-            case 0x2F: this.a ^= 0xFF; this.f |= FN | FH; return 4; // CPL
+            case 0x2B: { const v = (((this.h << 8) | this.l) - 1) & 0xFFFF; this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0x2C: this.l = this.inc8(this.l); return;
+            case 0x2D: this.l = this.dec8(this.l); return;
+            case 0x2E: this.l = this.fetch8(); return;
+            case 0x2F: this.a ^= 0xFF; this.f |= FN | FH; return; // CPL
 
-            case 0x30: return this.jr((this.f & FC) === 0);
-            case 0x31: this.sp = this.fetch16(); return 12;
+            case 0x30: this.jr((this.f & FC) === 0); return;
+            case 0x31: this.sp = this.fetch16(); return;
             case 0x32: { // LD (HL-), A
                 const hl = (this.h << 8) | this.l;
-                mmu.writeByte(hl, this.a);
+                this.wr(hl, this.a);
                 const n = (hl - 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
-                return 8;
+                return;
             }
-            case 0x33: this.sp = (this.sp + 1) & 0xFFFF; return 8;
-            case 0x34: { const hl = (this.h << 8) | this.l; mmu.writeByte(hl, this.inc8(mmu.readByte(hl))); return 12; }
-            case 0x35: { const hl = (this.h << 8) | this.l; mmu.writeByte(hl, this.dec8(mmu.readByte(hl))); return 12; }
-            case 0x36: mmu.writeByte((this.h << 8) | this.l, this.fetch8()); return 12;
-            case 0x37: this.f = (this.f & FZ) | FC; return 4; // SCF
-            case 0x38: return this.jr((this.f & FC) !== 0);
-            case 0x39: this.addHL(this.sp); return 8;
+            case 0x33: this.sp = (this.sp + 1) & 0xFFFF; this.pend += 4; return;
+            case 0x34: { const hl = (this.h << 8) | this.l; const v = this.rd(hl); this.wr(hl, this.inc8(v)); return; }
+            case 0x35: { const hl = (this.h << 8) | this.l; const v = this.rd(hl); this.wr(hl, this.dec8(v)); return; }
+            case 0x36: { const v = this.fetch8(); this.wr((this.h << 8) | this.l, v); return; }
+            case 0x37: this.f = (this.f & FZ) | FC; return; // SCF
+            case 0x38: this.jr((this.f & FC) !== 0); return;
+            case 0x39: this.addHL(this.sp); this.pend += 4; return;
             case 0x3A: { // LD A, (HL-)
                 const hl = (this.h << 8) | this.l;
-                this.a = mmu.readByte(hl);
+                this.a = this.rd(hl);
                 const n = (hl - 1) & 0xFFFF; this.h = n >> 8; this.l = n & 0xFF;
-                return 8;
+                return;
             }
-            case 0x3B: this.sp = (this.sp - 1) & 0xFFFF; return 8;
-            case 0x3C: this.a = this.inc8(this.a); return 4;
-            case 0x3D: this.a = this.dec8(this.a); return 4;
-            case 0x3E: this.a = this.fetch8(); return 8;
-            case 0x3F: this.f = (this.f & FZ) | ((this.f & FC) ^ FC); return 4; // CCF
+            case 0x3B: this.sp = (this.sp - 1) & 0xFFFF; this.pend += 4; return;
+            case 0x3C: this.a = this.inc8(this.a); return;
+            case 0x3D: this.a = this.dec8(this.a); return;
+            case 0x3E: this.a = this.fetch8(); return;
+            case 0x3F: this.f = (this.f & FZ) | ((this.f & FC) ^ FC); return; // CCF
 
-            case 0x76: return this.halt();
+            case 0x76: this.halt(); return;
 
             // ---- LD r, r' (0x40-0x7F, 0x76 = HALT) ----
-            case 0x40: this.b = this.b; return 4;
-            case 0x41: this.b = this.c; return 4;
-            case 0x42: this.b = this.d; return 4;
-            case 0x43: this.b = this.e; return 4;
-            case 0x44: this.b = this.h; return 4;
-            case 0x45: this.b = this.l; return 4;
-            case 0x46: this.b = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x47: this.b = this.a; return 4;
-            case 0x48: this.c = this.b; return 4;
-            case 0x49: this.c = this.c; return 4;
-            case 0x4A: this.c = this.d; return 4;
-            case 0x4B: this.c = this.e; return 4;
-            case 0x4C: this.c = this.h; return 4;
-            case 0x4D: this.c = this.l; return 4;
-            case 0x4E: this.c = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x4F: this.c = this.a; return 4;
-            case 0x50: this.d = this.b; return 4;
-            case 0x51: this.d = this.c; return 4;
-            case 0x52: this.d = this.d; return 4;
-            case 0x53: this.d = this.e; return 4;
-            case 0x54: this.d = this.h; return 4;
-            case 0x55: this.d = this.l; return 4;
-            case 0x56: this.d = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x57: this.d = this.a; return 4;
-            case 0x58: this.e = this.b; return 4;
-            case 0x59: this.e = this.c; return 4;
-            case 0x5A: this.e = this.d; return 4;
-            case 0x5B: this.e = this.e; return 4;
-            case 0x5C: this.e = this.h; return 4;
-            case 0x5D: this.e = this.l; return 4;
-            case 0x5E: this.e = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x5F: this.e = this.a; return 4;
-            case 0x60: this.h = this.b; return 4;
-            case 0x61: this.h = this.c; return 4;
-            case 0x62: this.h = this.d; return 4;
-            case 0x63: this.h = this.e; return 4;
-            case 0x64: this.h = this.h; return 4;
-            case 0x65: this.h = this.l; return 4;
-            case 0x66: this.h = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x67: this.h = this.a; return 4;
-            case 0x68: this.l = this.b; return 4;
-            case 0x69: this.l = this.c; return 4;
-            case 0x6A: this.l = this.d; return 4;
-            case 0x6B: this.l = this.e; return 4;
-            case 0x6C: this.l = this.h; return 4;
-            case 0x6D: this.l = this.l; return 4;
-            case 0x6E: this.l = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x6F: this.l = this.a; return 4;
-            case 0x70: mmu.writeByte((this.h << 8) | this.l, this.b); return 8;
-            case 0x71: mmu.writeByte((this.h << 8) | this.l, this.c); return 8;
-            case 0x72: mmu.writeByte((this.h << 8) | this.l, this.d); return 8;
-            case 0x73: mmu.writeByte((this.h << 8) | this.l, this.e); return 8;
-            case 0x74: mmu.writeByte((this.h << 8) | this.l, this.h); return 8;
-            case 0x75: mmu.writeByte((this.h << 8) | this.l, this.l); return 8;
-            case 0x77: mmu.writeByte((this.h << 8) | this.l, this.a); return 8;
-            case 0x78: this.a = this.b; return 4;
-            case 0x79: this.a = this.c; return 4;
-            case 0x7A: this.a = this.d; return 4;
-            case 0x7B: this.a = this.e; return 4;
-            case 0x7C: this.a = this.h; return 4;
-            case 0x7D: this.a = this.l; return 4;
-            case 0x7E: this.a = mmu.readByte((this.h << 8) | this.l); return 8;
-            case 0x7F: this.a = this.a; return 4;
+            case 0x40: return;
+            case 0x41: this.b = this.c; return;
+            case 0x42: this.b = this.d; return;
+            case 0x43: this.b = this.e; return;
+            case 0x44: this.b = this.h; return;
+            case 0x45: this.b = this.l; return;
+            case 0x46: this.b = this.rd((this.h << 8) | this.l); return;
+            case 0x47: this.b = this.a; return;
+            case 0x48: this.c = this.b; return;
+            case 0x49: return;
+            case 0x4A: this.c = this.d; return;
+            case 0x4B: this.c = this.e; return;
+            case 0x4C: this.c = this.h; return;
+            case 0x4D: this.c = this.l; return;
+            case 0x4E: this.c = this.rd((this.h << 8) | this.l); return;
+            case 0x4F: this.c = this.a; return;
+            case 0x50: this.d = this.b; return;
+            case 0x51: this.d = this.c; return;
+            case 0x52: return;
+            case 0x53: this.d = this.e; return;
+            case 0x54: this.d = this.h; return;
+            case 0x55: this.d = this.l; return;
+            case 0x56: this.d = this.rd((this.h << 8) | this.l); return;
+            case 0x57: this.d = this.a; return;
+            case 0x58: this.e = this.b; return;
+            case 0x59: this.e = this.c; return;
+            case 0x5A: this.e = this.d; return;
+            case 0x5B: return;
+            case 0x5C: this.e = this.h; return;
+            case 0x5D: this.e = this.l; return;
+            case 0x5E: this.e = this.rd((this.h << 8) | this.l); return;
+            case 0x5F: this.e = this.a; return;
+            case 0x60: this.h = this.b; return;
+            case 0x61: this.h = this.c; return;
+            case 0x62: this.h = this.d; return;
+            case 0x63: this.h = this.e; return;
+            case 0x64: return;
+            case 0x65: this.h = this.l; return;
+            case 0x66: this.h = this.rd((this.h << 8) | this.l); return;
+            case 0x67: this.h = this.a; return;
+            case 0x68: this.l = this.b; return;
+            case 0x69: this.l = this.c; return;
+            case 0x6A: this.l = this.d; return;
+            case 0x6B: this.l = this.e; return;
+            case 0x6C: this.l = this.h; return;
+            case 0x6D: return;
+            case 0x6E: this.l = this.rd((this.h << 8) | this.l); return;
+            case 0x6F: this.l = this.a; return;
+            case 0x70: this.wr((this.h << 8) | this.l, this.b); return;
+            case 0x71: this.wr((this.h << 8) | this.l, this.c); return;
+            case 0x72: this.wr((this.h << 8) | this.l, this.d); return;
+            case 0x73: this.wr((this.h << 8) | this.l, this.e); return;
+            case 0x74: this.wr((this.h << 8) | this.l, this.h); return;
+            case 0x75: this.wr((this.h << 8) | this.l, this.l); return;
+            case 0x77: this.wr((this.h << 8) | this.l, this.a); return;
+            case 0x78: this.a = this.b; return;
+            case 0x79: this.a = this.c; return;
+            case 0x7A: this.a = this.d; return;
+            case 0x7B: this.a = this.e; return;
+            case 0x7C: this.a = this.h; return;
+            case 0x7D: this.a = this.l; return;
+            case 0x7E: this.a = this.rd((this.h << 8) | this.l); return;
+            case 0x7F: return;
             // ADD A, r
-            case 0x80: this.add8(this.b); return 4;
-            case 0x81: this.add8(this.c); return 4;
-            case 0x82: this.add8(this.d); return 4;
-            case 0x83: this.add8(this.e); return 4;
-            case 0x84: this.add8(this.h); return 4;
-            case 0x85: this.add8(this.l); return 4;
-            case 0x86: this.add8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0x87: this.add8(this.a); return 4;
+            case 0x80: this.add8(this.b); return;
+            case 0x81: this.add8(this.c); return;
+            case 0x82: this.add8(this.d); return;
+            case 0x83: this.add8(this.e); return;
+            case 0x84: this.add8(this.h); return;
+            case 0x85: this.add8(this.l); return;
+            case 0x86: this.add8(this.rd((this.h << 8) | this.l)); return;
+            case 0x87: this.add8(this.a); return;
             // ADC A, r
-            case 0x88: this.adc8(this.b); return 4;
-            case 0x89: this.adc8(this.c); return 4;
-            case 0x8A: this.adc8(this.d); return 4;
-            case 0x8B: this.adc8(this.e); return 4;
-            case 0x8C: this.adc8(this.h); return 4;
-            case 0x8D: this.adc8(this.l); return 4;
-            case 0x8E: this.adc8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0x8F: this.adc8(this.a); return 4;
+            case 0x88: this.adc8(this.b); return;
+            case 0x89: this.adc8(this.c); return;
+            case 0x8A: this.adc8(this.d); return;
+            case 0x8B: this.adc8(this.e); return;
+            case 0x8C: this.adc8(this.h); return;
+            case 0x8D: this.adc8(this.l); return;
+            case 0x8E: this.adc8(this.rd((this.h << 8) | this.l)); return;
+            case 0x8F: this.adc8(this.a); return;
             // SUB, r
-            case 0x90: this.sub8(this.b); return 4;
-            case 0x91: this.sub8(this.c); return 4;
-            case 0x92: this.sub8(this.d); return 4;
-            case 0x93: this.sub8(this.e); return 4;
-            case 0x94: this.sub8(this.h); return 4;
-            case 0x95: this.sub8(this.l); return 4;
-            case 0x96: this.sub8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0x97: this.sub8(this.a); return 4;
+            case 0x90: this.sub8(this.b); return;
+            case 0x91: this.sub8(this.c); return;
+            case 0x92: this.sub8(this.d); return;
+            case 0x93: this.sub8(this.e); return;
+            case 0x94: this.sub8(this.h); return;
+            case 0x95: this.sub8(this.l); return;
+            case 0x96: this.sub8(this.rd((this.h << 8) | this.l)); return;
+            case 0x97: this.sub8(this.a); return;
             // SBC A, r
-            case 0x98: this.sbc8(this.b); return 4;
-            case 0x99: this.sbc8(this.c); return 4;
-            case 0x9A: this.sbc8(this.d); return 4;
-            case 0x9B: this.sbc8(this.e); return 4;
-            case 0x9C: this.sbc8(this.h); return 4;
-            case 0x9D: this.sbc8(this.l); return 4;
-            case 0x9E: this.sbc8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0x9F: this.sbc8(this.a); return 4;
+            case 0x98: this.sbc8(this.b); return;
+            case 0x99: this.sbc8(this.c); return;
+            case 0x9A: this.sbc8(this.d); return;
+            case 0x9B: this.sbc8(this.e); return;
+            case 0x9C: this.sbc8(this.h); return;
+            case 0x9D: this.sbc8(this.l); return;
+            case 0x9E: this.sbc8(this.rd((this.h << 8) | this.l)); return;
+            case 0x9F: this.sbc8(this.a); return;
             // AND, r
-            case 0xA0: this.and8(this.b); return 4;
-            case 0xA1: this.and8(this.c); return 4;
-            case 0xA2: this.and8(this.d); return 4;
-            case 0xA3: this.and8(this.e); return 4;
-            case 0xA4: this.and8(this.h); return 4;
-            case 0xA5: this.and8(this.l); return 4;
-            case 0xA6: this.and8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0xA7: this.and8(this.a); return 4;
+            case 0xA0: this.and8(this.b); return;
+            case 0xA1: this.and8(this.c); return;
+            case 0xA2: this.and8(this.d); return;
+            case 0xA3: this.and8(this.e); return;
+            case 0xA4: this.and8(this.h); return;
+            case 0xA5: this.and8(this.l); return;
+            case 0xA6: this.and8(this.rd((this.h << 8) | this.l)); return;
+            case 0xA7: this.and8(this.a); return;
             // XOR, r
-            case 0xA8: this.xor8(this.b); return 4;
-            case 0xA9: this.xor8(this.c); return 4;
-            case 0xAA: this.xor8(this.d); return 4;
-            case 0xAB: this.xor8(this.e); return 4;
-            case 0xAC: this.xor8(this.h); return 4;
-            case 0xAD: this.xor8(this.l); return 4;
-            case 0xAE: this.xor8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0xAF: this.xor8(this.a); return 4;
+            case 0xA8: this.xor8(this.b); return;
+            case 0xA9: this.xor8(this.c); return;
+            case 0xAA: this.xor8(this.d); return;
+            case 0xAB: this.xor8(this.e); return;
+            case 0xAC: this.xor8(this.h); return;
+            case 0xAD: this.xor8(this.l); return;
+            case 0xAE: this.xor8(this.rd((this.h << 8) | this.l)); return;
+            case 0xAF: this.xor8(this.a); return;
             // OR, r
-            case 0xB0: this.or8(this.b); return 4;
-            case 0xB1: this.or8(this.c); return 4;
-            case 0xB2: this.or8(this.d); return 4;
-            case 0xB3: this.or8(this.e); return 4;
-            case 0xB4: this.or8(this.h); return 4;
-            case 0xB5: this.or8(this.l); return 4;
-            case 0xB6: this.or8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0xB7: this.or8(this.a); return 4;
+            case 0xB0: this.or8(this.b); return;
+            case 0xB1: this.or8(this.c); return;
+            case 0xB2: this.or8(this.d); return;
+            case 0xB3: this.or8(this.e); return;
+            case 0xB4: this.or8(this.h); return;
+            case 0xB5: this.or8(this.l); return;
+            case 0xB6: this.or8(this.rd((this.h << 8) | this.l)); return;
+            case 0xB7: this.or8(this.a); return;
             // CP, r
-            case 0xB8: this.cp8(this.b); return 4;
-            case 0xB9: this.cp8(this.c); return 4;
-            case 0xBA: this.cp8(this.d); return 4;
-            case 0xBB: this.cp8(this.e); return 4;
-            case 0xBC: this.cp8(this.h); return 4;
-            case 0xBD: this.cp8(this.l); return 4;
-            case 0xBE: this.cp8(mmu.readByte((this.h << 8) | this.l)); return 8;
-            case 0xBF: this.cp8(this.a); return 4;
+            case 0xB8: this.cp8(this.b); return;
+            case 0xB9: this.cp8(this.c); return;
+            case 0xBA: this.cp8(this.d); return;
+            case 0xBB: this.cp8(this.e); return;
+            case 0xBC: this.cp8(this.h); return;
+            case 0xBD: this.cp8(this.l); return;
+            case 0xBE: this.cp8(this.rd((this.h << 8) | this.l)); return;
+            case 0xBF: this.cp8(this.a); return;
 
             // ---- 0xC0 - 0xFF ----
-            case 0xC0: return this.ret((this.f & FZ) === 0);
-            case 0xC1: { const v = this.pop16(); this.b = v >> 8; this.c = v & 0xFF; return 12; }
-            case 0xC2: return this.jp((this.f & FZ) === 0);
-            case 0xC3: this.pc = this.fetch16(); return 16;
-            case 0xC4: return this.call((this.f & FZ) === 0);
-            case 0xC5: this.push16((this.b << 8) | this.c); return 16;
-            case 0xC6: this.add8(this.fetch8()); return 8;
-            case 0xC7: return this.rst(0x00);
-            case 0xC8: return this.ret((this.f & FZ) !== 0);
-            case 0xC9: this.pc = this.pop16(); return 16;
-            case 0xCA: return this.jp((this.f & FZ) !== 0);
-            case 0xCB: return this.executeCB();
-            case 0xCC: return this.call((this.f & FZ) !== 0);
-            case 0xCD: return this.call(true);
-            case 0xCE: this.adc8(this.fetch8()); return 8;
-            case 0xCF: return this.rst(0x08);
+            case 0xC0: this.retCond((this.f & FZ) === 0); return;
+            case 0xC1: { const v = this.pop16(); this.b = v >> 8; this.c = v & 0xFF; return; }
+            case 0xC2: this.jp((this.f & FZ) === 0); return;
+            case 0xC3: this.jp(true); return;
+            case 0xC4: this.call((this.f & FZ) === 0); return;
+            case 0xC5: this.push16((this.b << 8) | this.c); return;
+            case 0xC6: this.add8(this.fetch8()); return;
+            case 0xC7: this.rst(0x00); return;
+            case 0xC8: this.retCond((this.f & FZ) !== 0); return;
+            case 0xC9: this.pc = this.pop16(); this.pend += 4; return; // RET
+            case 0xCA: this.jp((this.f & FZ) !== 0); return;
+            case 0xCB: this.executeCB(); return;
+            case 0xCC: this.call((this.f & FZ) !== 0); return;
+            case 0xCD: this.call(true); return;
+            case 0xCE: this.adc8(this.fetch8()); return;
+            case 0xCF: this.rst(0x08); return;
 
-            case 0xD0: return this.ret((this.f & FC) === 0);
-            case 0xD1: { const v = this.pop16(); this.d = v >> 8; this.e = v & 0xFF; return 12; }
-            case 0xD2: return this.jp((this.f & FC) === 0);
-            case 0xD4: return this.call((this.f & FC) === 0);
-            case 0xD5: this.push16((this.d << 8) | this.e); return 16;
-            case 0xD6: this.sub8(this.fetch8()); return 8;
-            case 0xD7: return this.rst(0x10);
-            case 0xD8: return this.ret((this.f & FC) !== 0);
-            case 0xD9: this.pc = this.pop16(); this.ime = true; return 16; // RETI (no EI delay)
-            case 0xDA: return this.jp((this.f & FC) !== 0);
-            case 0xDC: return this.call((this.f & FC) !== 0);
-            case 0xDE: this.sbc8(this.fetch8()); return 8;
-            case 0xDF: return this.rst(0x18);
+            case 0xD0: this.retCond((this.f & FC) === 0); return;
+            case 0xD1: { const v = this.pop16(); this.d = v >> 8; this.e = v & 0xFF; return; }
+            case 0xD2: this.jp((this.f & FC) === 0); return;
+            case 0xD4: this.call((this.f & FC) === 0); return;
+            case 0xD5: this.push16((this.d << 8) | this.e); return;
+            case 0xD6: this.sub8(this.fetch8()); return;
+            case 0xD7: this.rst(0x10); return;
+            case 0xD8: this.retCond((this.f & FC) !== 0); return;
+            case 0xD9: this.pc = this.pop16(); this.pend += 4; this.ime = true; return; // RETI (no EI delay)
+            case 0xDA: this.jp((this.f & FC) !== 0); return;
+            case 0xDC: this.call((this.f & FC) !== 0); return;
+            case 0xDE: this.sbc8(this.fetch8()); return;
+            case 0xDF: this.rst(0x18); return;
 
-            case 0xE0: mmu.writeByte(0xFF00 | this.fetch8(), this.a); return 12;
-            case 0xE1: { const v = this.pop16(); this.h = v >> 8; this.l = v & 0xFF; return 12; }
-            case 0xE2: mmu.writeByte(0xFF00 | this.c, this.a); return 8;
-            case 0xE5: this.push16((this.h << 8) | this.l); return 16;
-            case 0xE6: this.and8(this.fetch8()); return 8;
-            case 0xE7: return this.rst(0x20);
-            case 0xE8: this.sp = this.addSPe8(); return 16;
-            case 0xE9: this.pc = (this.h << 8) | this.l; return 4;
-            case 0xEA: mmu.writeByte(this.fetch16(), this.a); return 16;
-            case 0xEE: this.xor8(this.fetch8()); return 8;
-            case 0xEF: return this.rst(0x28);
+            case 0xE0: { const n = this.fetch8(); this.wr(0xFF00 | n, this.a); return; }
+            case 0xE1: { const v = this.pop16(); this.h = v >> 8; this.l = v & 0xFF; return; }
+            case 0xE2: this.wr(0xFF00 | this.c, this.a); return;
+            case 0xE5: this.push16((this.h << 8) | this.l); return;
+            case 0xE6: this.and8(this.fetch8()); return;
+            case 0xE7: this.rst(0x20); return;
+            case 0xE8: this.sp = this.addSPe8(); this.pend += 8; return; // fetch, e, 2 internal
+            case 0xE9: this.pc = (this.h << 8) | this.l; return;
+            case 0xEA: { const addr = this.fetch16(); this.wr(addr, this.a); return; }
+            case 0xEE: this.xor8(this.fetch8()); return;
+            case 0xEF: this.rst(0x28); return;
 
-            case 0xF0: this.a = mmu.readByte(0xFF00 | this.fetch8()); return 12;
-            case 0xF1: { const v = this.pop16(); this.a = v >> 8; this.f = v & 0xF0; return 12; }
-            case 0xF2: this.a = mmu.readByte(0xFF00 | this.c); return 8;
-            case 0xF3: this.ime = false; this.special &= ~S_EI; return 4; // DI
-            case 0xF5: this.push16((this.a << 8) | this.f); return 16;
-            case 0xF6: this.or8(this.fetch8()); return 8;
-            case 0xF7: return this.rst(0x30);
-            case 0xF8: { const v = this.addSPe8(); this.h = v >> 8; this.l = v & 0xFF; return 12; }
-            case 0xF9: this.sp = (this.h << 8) | this.l; return 8;
-            case 0xFA: this.a = mmu.readByte(this.fetch16()); return 16;
-            case 0xFB: if (!this.ime) this.special |= S_EI; return 4; // EI (delayed)
-            case 0xFE: this.cp8(this.fetch8()); return 8;
-            case 0xFF: return this.rst(0x38);
+            case 0xF0: { const n = this.fetch8(); this.a = this.rd(0xFF00 | n); return; }
+            case 0xF1: { const v = this.pop16(); this.a = v >> 8; this.f = v & 0xF0; return; }
+            case 0xF2: this.a = this.rd(0xFF00 | this.c); return;
+            case 0xF3: this.ime = false; this.special &= ~S_EI; return; // DI
+            case 0xF5: this.push16((this.a << 8) | this.f); return;
+            case 0xF6: this.or8(this.fetch8()); return;
+            case 0xF7: this.rst(0x30); return;
+            case 0xF8: { const v = this.addSPe8(); this.h = v >> 8; this.l = v & 0xFF; this.pend += 4; return; }
+            case 0xF9: this.sp = (this.h << 8) | this.l; this.pend += 4; return;
+            case 0xFA: { const addr = this.fetch16(); this.a = this.rd(addr); return; }
+            case 0xFB: if (!this.ime) this.special |= S_EI; return; // EI (delayed)
+            case 0xFE: this.cp8(this.fetch8()); return;
+            case 0xFF: this.rst(0x38); return;
 
             default:
                 // Illegal opcodes (D3 DB DD E3 E4 EB EC ED F4 FC FD) hang real
                 // hardware: lock the CPU (step() just burns 4 cycles) until reset().
                 this.special |= S_LOCKED;
-                return 4;
+                return;
         }
     }
 
     // ---- CB prefix ----
+    // fetch CB, fetch op, [read (HL)], [write (HL)]
     executeCB() {
         const op = this.fetch8();
         const r = op & 7;
-        const mmu = this.mmu;
         const hl = (this.h << 8) | this.l;
 
         let v;
@@ -845,7 +975,7 @@ class CPU {
             case 3: v = this.e; break;
             case 4: v = this.h; break;
             case 5: v = this.l; break;
-            case 6: v = mmu.readByte(hl); break;
+            case 6: v = this.rd(hl); break;
             default: v = this.a; break;
         }
 
@@ -869,7 +999,7 @@ class CPU {
             }
             case 1: // BIT y, r
                 this.f = (this.f & FC) | FH | ((v & (1 << y)) === 0 ? FZ : 0);
-                return r === 6 ? 12 : 8;
+                return;
             case 2: res = v & ~(1 << y); break; // RES
             default: res = v | (1 << y); break; // SET
         }
@@ -881,10 +1011,9 @@ class CPU {
             case 3: this.e = res; break;
             case 4: this.h = res; break;
             case 5: this.l = res; break;
-            case 6: mmu.writeByte(hl, res); return 16;
+            case 6: this.wr(hl, res); break;
             default: this.a = res; break;
         }
-        return 8;
     }
 
     // ---- Generic register access (not used on the hot path) ----
@@ -937,6 +1066,7 @@ class CPU {
     }
 
     save() {
+        this.flushApu(); // so an APU saved after the CPU is up to date
         return {
             a: this.a,
             f: this.f,
@@ -964,6 +1094,9 @@ class CPU {
         this.sp = data.sp & 0xFFFF;
         this.pc = data.pc & 0xFFFF;
         this.clock = data.clock;
+        this.pend = -LOOKAHEAD;
+        this.flushed = 0;
+        this.apuPend = 0;
         this.ime = !!data.ime;
         this.halted = !!data.halted;
         this.eiPending = !!data.eiPending;
@@ -1013,6 +1146,15 @@ const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0
 const RAM_SIZES = [0, 2048, 8192, 32768, 131072, 65536];
 const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp
 
+// MBC1M multicart detection: 1 MiB ROM whose bank 0x10 carries its own header logo.
+function isMbc1Multicart(rom) {
+    if (rom.length !== 0x100000) return false;
+    // the logo starts CE ED 66 66; blank headers do not count
+    if (rom[0x104] !== 0xCE || rom[0x105] !== 0xED || rom[0x106] !== 0x66 || rom[0x107] !== 0x66) return false;
+    for (let i = 0x104; i < 0x134; i++) if (rom[0x40000 + i] !== rom[i]) return false;
+    return true;
+}
+
 class MMU {
     constructor() {
         this.verbose = true;
@@ -1026,6 +1168,7 @@ class MMU {
 
         // MBC state
         this.mbcType = 0; // 0=None, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5
+        this.mbc1Shift = 5; // 4 on MBC1M multicart boards
         this.hasBattery = false;
         this.hasRtc = false;
         this.ramDirty = false;
@@ -1066,6 +1209,7 @@ class MMU {
         this.ie = 0;
 
         this.ppu = null;
+        this.ppuBlocks = false;
         this.ioHandler = null;
         this.apu = null;
 
@@ -1080,9 +1224,21 @@ class MMU {
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
+
+        // OAM DMA (FF46), stepped per M-cycle by stepDma()
+        this.dmaState = 0;      // 0 = idle (fast check for the CPU), 1 = starting and/or transferring
+        this.dmaStart = 0;      // M-cycles until a requested transfer starts (0 = none requested)
+        this.dmaPendingSrc = 0; // source of the requested transfer
+        this.dmaActive = false; // a transfer owns OAM: CPU reads FF, writes are ignored
+        this.dmaSrc = 0;        // source base of the running transfer
+        this.dmaIndex = 0;      // bytes copied by the running transfer (0..160)
     }
 
-    attachPPU(ppu) { this.ppu = ppu; }
+    attachPPU(ppu) {
+        this.ppu = ppu;
+        // PPU-mode VRAM/OAM access blocking (absent on simple test doubles)
+        this.ppuBlocks = !!ppu && typeof ppu.vramBlocked === 'function';
+    }
     attachIO(io) { this.ioHandler = io; }
     attachAPU(apu) { this.apu = apu; apu.mmu = this; }
 
@@ -1102,6 +1258,9 @@ class MMU {
 
         this.hasBattery = BATTERY_TYPES.has(type);
         this.hasRtc = type === 0x0F || type === 0x10;
+        // MBC1M multicart (1 MiB, a second Nintendo logo at the start of bank 0x10): the
+        // board wires only 4 bits of the low bank register, and the 2-bit register is bits 4-5.
+        this.mbc1Shift = (this.mbcType === 1 && isMbc1Multicart(this.rom)) ? 4 : 5;
 
         // ROM geometry
         this.romBankCount = Math.max(1, Math.ceil(romData.length / 16384));
@@ -1139,6 +1298,7 @@ class MMU {
         this.wram.fill(0);
         this.hram.fill(0);
         this.io.fill(0);
+        this.io[0x0F] = 0x01; // the boot ROM leaves the VBlank request pending (IF reads E1)
 
         this.vramBank = 0;
         this.vbk = 0;
@@ -1155,6 +1315,7 @@ class MMU {
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
+        this.resetDma();
 
         this.updateBanks();
 
@@ -1176,9 +1337,10 @@ class MMU {
         switch (this.mbcType) {
             case 1: {
                 if (this.mbc1Low === 0) this.mbc1Low = 1;
-                this.romBank = (this.mbc1High << 5) | this.mbc1Low;
+                const sh = this.mbc1Shift;
+                this.romBank = (this.mbc1High << sh) | (this.mbc1Low & ((1 << sh) - 1));
                 if (this.bankingMode) {
-                    bank0 = this.mbc1High << 5;
+                    bank0 = this.mbc1High << sh;
                     this.ramBank = this.mbc1High;
                 } else {
                     this.ramBank = 0;
@@ -1225,7 +1387,10 @@ class MMU {
             const v = this.rom[this.romBankOffset + addr];
             return v === undefined ? 0xFF : v;
         }
-        if (addr < 0xA000) return this.vram[this.vramOffset + addr];
+        if (addr < 0xA000) {
+            if (this.ppuBlocks && this.ppu.vramBlocked()) return 0xFF;
+            return this.vram[this.vramOffset + addr];
+        }
         if (addr < 0xC000) return this.readExtRam(addr);
         if (addr < 0xD000) return this.wram[addr - 0xC000];
         if (addr < 0xE000) return this.wram[this.wramOffset + addr];
@@ -1233,7 +1398,10 @@ class MMU {
             if (addr < 0xF000) return this.wram[addr - 0xE000];
             return this.wram[this.wramOffset + addr - 0x2000];
         }
-        if (addr < 0xFEA0) return this.oam[addr - 0xFE00];
+        if (addr < 0xFEA0) {
+            if (this.dmaActive || (this.ppuBlocks && this.ppu.oamBlocked())) return 0xFF;
+            return this.oam[addr - 0xFE00];
+        }
         if (addr < 0xFF00) {
             // Unusable area: 0 on DMG, repeating high-nibble pattern on CGB
             return this.cgbMode ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
@@ -1255,6 +1423,7 @@ class MMU {
         if (addr === 0xFF0F) return this.io[0x0F] | 0xE0;
         if (addr === 0xFF46) return this.io[0x46]; // last value written to OAM DMA
         if ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) {
+            if (addr >= 0xFF68 && !this.cgbMode) return 0xFF; // CGB palettes
             if (this.ppu) return this.ppu.readByte(addr);
             return this.io[addr & 0x7F];
         }
@@ -1277,8 +1446,13 @@ class MMU {
             case 0xFF55: return this.cgbMode ? this.hdma5 : 0xFF;
             case 0xFF6C: return this.cgbMode ? (this.opri | 0xFE) : 0xFF;
             case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: return 0xFF; // write-only
-            case 0xFF4C: case 0xFF4E: case 0xFF71:
+            case 0xFF4C: case 0xFF4E: case 0xFF50: case 0xFF71:
                 return 0xFF;
+            // CGB-only registers (all read FF on DMG)
+            case 0xFF56: return this.cgbMode ? ((this.io[0x56] & 0xC1) | 0x3E) : 0xFF; // RP: no IR light
+            case 0xFF72: case 0xFF73: case 0xFF74: return this.cgbMode ? this.io[addr & 0x7F] : 0xFF;
+            case 0xFF75: return this.cgbMode ? (this.io[0x75] | 0x8F) : 0xFF;
+            case 0xFF76: case 0xFF77: return this.cgbMode ? 0x00 : 0xFF; // PCM amplitudes: silent
         }
         if ((addr >= 0xFF08 && addr <= 0xFF0E) ||
             (addr >= 0xFF57 && addr <= 0xFF67) ||
@@ -1292,7 +1466,11 @@ class MMU {
     // ------------------------------------------------------------------
     writeByte(addr, val) {
         if (addr < 0x8000) { this.handleMBC(addr, val); return; }
-        if (addr < 0xA000) { this.vram[this.vramOffset + addr] = val; return; }
+        if (addr < 0xA000) {
+            if (this.ppuBlocks && this.ppu.vramWriteBlocked()) return;
+            this.vram[this.vramOffset + addr] = val;
+            return;
+        }
         if (addr < 0xC000) { this.writeExtRam(addr, val); return; }
         if (addr < 0xD000) { this.wram[addr - 0xC000] = val; return; }
         if (addr < 0xE000) { this.wram[this.wramOffset + addr] = val; return; }
@@ -1301,7 +1479,11 @@ class MMU {
             else this.wram[this.wramOffset + addr - 0x2000] = val;
             return;
         }
-        if (addr < 0xFEA0) { this.oam[addr - 0xFE00] = val; return; }
+        if (addr < 0xFEA0) {
+            if (this.dmaActive || (this.ppuBlocks && this.ppu.oamWriteBlocked())) return;
+            this.oam[addr - 0xFE00] = val;
+            return;
+        }
         if (addr < 0xFF00) return;
         if (addr < 0xFF80) { this.writeIO(addr, val); return; }
         if (addr < 0xFFFF) { this.hram[addr - 0xFF80] = val; return; }
@@ -1506,11 +1688,47 @@ class MMU {
     readWord(addr) { return this.readByte(addr & 0xFFFF) | (this.readByte((addr + 1) & 0xFFFF) << 8); }
     writeWord(addr, val) { this.writeByte(addr & 0xFFFF, val & 0xFF); this.writeByte((addr + 1) & 0xFFFF, (val >> 8) & 0xFF); }
 
+    // OAM DMA. The write requests a transfer; after one M-cycle of setup it
+    // copies one byte per M-cycle for 160 M-cycles, during which OAM belongs
+    // to the DMA (CPU reads FF, writes are ignored). OAM is released one
+    // M-cycle after the last byte. A new request while a transfer runs lets
+    // the old one continue through the setup cycle of the new one. Sources
+    // E0-FF read the echo of WRAM (C0-DF).
     startOamDma(value) {
         this.io[0x46] = value & 0xFF;
-        const start = value * 0x100;
-        for (let i = 0; i < 160; i++) {
-            this.oam[i] = this.readByte(start + i);
+        this.dmaPendingSrc = (value & 0xFF) << 8;
+        this.dmaStart = 2;
+        this.dmaState = 1;
+    }
+
+    resetDma() {
+        this.dmaState = 0;
+        this.dmaStart = 0;
+        this.dmaPendingSrc = 0;
+        this.dmaActive = false;
+        this.dmaSrc = 0;
+        this.dmaIndex = 0;
+    }
+
+    /** Advance OAM DMA by `mcycles` M-cycles (CPU clock). */
+    stepDma(mcycles) {
+        while (mcycles-- > 0 && this.dmaState !== 0) {
+            if (this.dmaStart > 0 && --this.dmaStart === 0) {
+                this.dmaSrc = this.dmaPendingSrc;
+                this.dmaIndex = 0;
+                this.dmaActive = true;
+            }
+            if (!this.dmaActive) continue;
+            const i = this.dmaIndex;
+            if (i < 160) {
+                let src = this.dmaSrc + i;
+                if (src >= 0xE000) src -= 0x2000;
+                this.oam[i] = this.readByte(src);
+                this.dmaIndex = i + 1;
+            } else {
+                this.dmaActive = false; // released one M-cycle after the last byte
+                if (this.dmaStart === 0) this.dmaState = 0;
+            }
         }
     }
 
@@ -1609,7 +1827,12 @@ class MMU {
             hdmaActive: this.hdmaActive,
             hdmaSource: this.hdmaSource,
             hdmaDest: this.hdmaDest,
-            hdmaLength: this.hdmaLength
+            hdmaLength: this.hdmaLength,
+            dmaStart: this.dmaStart,
+            dmaPendingSrc: this.dmaPendingSrc,
+            dmaActive: this.dmaActive,
+            dmaSrc: this.dmaSrc,
+            dmaIndex: this.dmaIndex
         };
     }
 
@@ -1671,6 +1894,14 @@ class MMU {
         this.hdmaDest = 0x8000 | (d(data.hdmaDest, 0x8000) & 0x1FFF);
         this.hdmaLength = d(data.hdmaLength, 0);
 
+        // OAM DMA in flight (absent in older states: none)
+        this.dmaStart = d(data.dmaStart, 0) & 3;
+        this.dmaPendingSrc = d(data.dmaPendingSrc, 0) & 0xFF00;
+        this.dmaActive = !!data.dmaActive;
+        this.dmaSrc = d(data.dmaSrc, 0) & 0xFF00;
+        this.dmaIndex = Math.min(160, Math.max(0, d(data.dmaIndex, 0) | 0));
+        this.dmaState = (this.dmaStart > 0 || this.dmaActive) ? 1 : 0;
+
         this.updateBanks();
     }
 }
@@ -1718,9 +1949,11 @@ const MODE3_MIN = 172;
 const MODE3_MAX = 289;
 const FRAME_DOTS = 70224;
 // First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
-const LCD_ON_MODE0_DOTS = MODE2_DOTS - 4;
+const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
+// LY reads the next line number this many dots before the end of HBlank.
+const LY_EARLY_DOTS = 4;
 // Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
 // the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
 // OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
@@ -1815,7 +2048,7 @@ class PPU {
         this.scx = 0;
         this.ly = 0;
         this.lyc = 0;
-        this.bgp = 0xE4;
+        this.bgp = 0xFC; // post-boot value
         this.obp0 = 0xE4;
         this.obp1 = 0xE4;
         this.wy = 0;
@@ -1915,10 +2148,12 @@ class PPU {
     readByte(addr) {
         switch (addr) {
             case 0xFF40: return this.lcdc;
-            case 0xFF41: return this.stat | 0x80;
+            case 0xFF41:
+                if (this.inLyEarly()) return (this.stat & ~0x04) | 0x80; // LY=LYC flag is 0 while LY changes
+                return this.stat | 0x80;
             case 0xFF42: return this.scy;
             case 0xFF43: return this.scx;
-            case 0xFF44: return this.ly;
+            case 0xFF44: return this.inLyEarly() ? this.ly + 1 : this.ly;
             case 0xFF45: return this.lyc;
             case 0xFF47: return this.bgp;
             case 0xFF48: return this.obp0;
@@ -1934,15 +2169,49 @@ class PPU {
         return 0xFF;
     }
 
+    // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
+    inLyEarly() {
+        return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
+            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len - LY_EARLY_DOTS;
+    }
+
+    // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
+    // moment LY changes at the end of HBlank (next line's OAM scan is about to start).
+    oamBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        if (m === 2 || m === 3) return true;
+        return m === 0 && this.ly < 143 && this.inLyEarly();
+    }
+
+    // CPU access to VRAM is blocked during pixel transfer, and in the last M-cycle of the
+    // OAM scan (not on the first line after LCD on, which has no OAM scan).
+    vramBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        if (m === 3) return true;
+        return m === 2 && this.cycles >= MODE2_DOTS - 4;
+    }
+
+    // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
+    // last M-cycle and during pixel transfer; VRAM writes during pixel transfer only.
+    oamWriteBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        return m === 3 || (m === 2 && this.cycles < MODE2_DOTS - 4);
+    }
+
+    vramWriteBlocked() {
+        return this.mode === 3 && (this.lcdc & 0x80) !== 0;
+    }
+
     // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
     // part of the current line up to "now" is drawn with the old value.
     //
-    // Timing caveat: the main loop calls step() after each whole CPU instruction, so during
-    // a write `this.cycles` still points at the START of the writing instruction, while the
-    // real write happens in its last M-cycle (typically 4..12 dots later; more if the caller
-    // batches several instructions per step()). Mid-line effects therefore land up to one
-    // instruction too far left. Fixing this needs the CPU to sync the PPU before I/O writes
-    // (outside this file); no bias is applied here, so the error is bounded and predictable.
+    // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU to the end
+    // of the M-cycle doing the access before every VRAM/OAM/IO access, so `this.cycles` is
+    // the exact dot of the write. Without a bus (callers stepping the PPU per instruction),
+    // it still points at the start of the writing instruction.
     writeByte(addr, val) {
         switch (addr) {
             case 0xFF40: {
@@ -2102,6 +2371,8 @@ class PPU {
                     this.cycles -= len;
                     const ly = this.ly + 1;
                     if (ly >= 144) {
+                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
+                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
                         this.enter(ly, 1);
                         this.mmu.io[0x0F] |= 1; // VBlank IRQ
                         this.frameComplete = true;
@@ -2918,6 +3189,22 @@ class APU {
         this.rightHP = 0;
         this.prevLeft = 0;
         this.prevRight = 0;
+
+        this.setPostBootState();
+    }
+
+    // Register state the boot ROM leaves behind (its chime ran on channel 1, which is
+    // still enabled with the envelope decayed to 0): NR11=80 NR12=F3 NR50=77 NR51=F3 NR52=F1.
+    setPostBootState() {
+        this.writeByte(0xFF26, 0x80);
+        this.writeByte(0xFF11, 0x80);
+        this.writeByte(0xFF12, 0xF3);
+        this.writeByte(0xFF24, 0x77);
+        this.writeByte(0xFF25, 0xF3);
+        const ch1 = this.ch1;
+        ch1.enabled = true;
+        ch1.vol = 0;
+        ch1.envRunning = false;
     }
 
     step(cycles) {
@@ -3906,7 +4193,8 @@ const TAC_BIT = [9, 3, 5, 7];
 // cycles, so they are the same in double-speed mode (the clock doubles too).
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
-const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
+const NEVER = 0x10000;
+const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div) // "nothing will fire" horizon for cyclesUntilNextIrq()
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
 
@@ -3938,6 +4226,9 @@ class IO {
         // TIMA overflow delay: T-cycles until TMA is loaded and IF bit 2 is
         // requested (0 = no overflow pending). While > 0, TIMA reads 00.
         this.reloadDelay = 0;
+        // T-cycles since TMA was last reloaded into TIMA (-1: long ago). A CPU write
+        // in the M-cycle of the reload (reloadedAgo === 0) sees the reload window.
+        this.reloadedAgo = -1;
 
         // Serial port
         this.sb = 0;            // FF01
@@ -4100,12 +4391,15 @@ class IO {
     }
 
     reset() {
-        this.joypadState = 0xFF;
-        this.divCounter = 0;
+        // Post-boot state: P1 reads CF (both groups selected); the internal divider
+        // is at ABCC when the DMG boot ROM hands over at 0100.
+        this.joypadState = 0xCF;
+        this.divCounter = this.cgb ? 0 : DMG_BOOT_DIV;
         this.tima = 0;
         this.tma = 0;
         this.tac = 0;
         this.reloadDelay = 0;
+        this.reloadedAgo = -1;
         this.sb = 0;
         this.sc = 0;
         this.serialCycles = 0;
@@ -4169,16 +4463,13 @@ class IO {
         return (this.tac & 0x04) !== 0 && ((this.divCounter >> TAC_BIT[this.tac & 3]) & 1) !== 0;
     }
 
-    // TIMA overflow: it reads 00 for 4 T-cycles, then TMA is loaded and IF bit 2
-    // is requested (see timerAdvance). Edges during the delay are ignored.
-    //
-    // Granularity: updateTimers() is called once per instruction, so CPU
-    // accesses can only observe the delay at instruction boundaries. A TIMA
-    // write while reloadDelay > 0 cancels the reload and interrupt; the
-    // hardware quirk that a TIMA write on the exact reload cycle is ignored (TMA
-    // wins) cannot be distinguished at this granularity and is not modelled.
-    // A TMA write while the reload is pending is picked up, since TMA is read
-    // when the reload happens.
+    // TIMA overflow: it reads 00 for 4 T-cycles (one M-cycle), then TMA is loaded
+    // and IF bit 2 is requested (see timerAdvance). Edges during the delay are
+    // ignored. With the CPU accessing the bus at the end of each M-cycle:
+    //  - a TIMA write in the M-cycle after the overflow (reloadDelay > 0)
+    //    cancels the reload and the interrupt;
+    //  - in the M-cycle of the reload (reloadedAgo === 0) a TIMA write is
+    //    ignored (TMA wins) and a TMA write is copied into TIMA as well.
     incrementTima() {
         if (this.reloadDelay > 0) return;
         if (this.tima === 0xFF) {
@@ -4207,6 +4498,7 @@ class IO {
     // Advance the divider and serial clock by `cycles` CPU T-cycles. Exact for
     // any `cycles`: one call of n equals n/4 calls of 4.
     updateTimers(cycles) {
+        if (this.reloadedAgo >= 0) this.reloadedAgo = this.reloadedAgo + cycles > 8 ? -1 : this.reloadedAgo + cycles;
         const old = this.divCounter;
         this.divCounter = (old + cycles) & 0xFFFF;
         if (this.serialCycles > 0) this.advanceSerial(cycles);
@@ -4221,6 +4513,7 @@ class IO {
             pos = this.reloadDelay;
             this.reloadDelay = 0;
             this.tima = this.tma;
+            this.reloadedAgo = cycles - pos;
             this.mmu.io[0x0F] |= 0x04;
         }
         if ((this.tac & 0x04) === 0) return;
@@ -4240,6 +4533,7 @@ class IO {
                 const reloadAt = e + 4;
                 if (reloadAt > cycles) { this.reloadDelay = reloadAt - cycles; return; }
                 this.tima = this.tma;
+                this.reloadedAgo = cycles - reloadAt;
                 this.mmu.io[0x0F] |= 0x04;
                 e += period; // the next edge is >= 16 cycles later, i.e. after the reload
             } else {
@@ -4257,8 +4551,11 @@ class IO {
         const cgb = this.cgb;
         this.sc = val & (cgb ? 0x83 : 0x81);
         if ((this.sc & 0x81) === 0x81) {
-            // Internal clock: the byte in SB starts being shifted out.
-            this.serialCycles = (cgb && (this.sc & 0x02)) ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            // Internal clock: the byte in SB starts being shifted out. The serial clock is
+            // derived from the divider (bit 8, or bit 3 for the CGB fast clock): the transfer
+            // ends on its 8th falling edge, so it is up to one bit period shorter than 8 bits.
+            const total = (cgb && (this.sc & 0x02)) ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            this.serialCycles = total - (this.divCounter & ((total >> 3) - 1));
             if (this.onSerialByte) this.onSerialByte(this.sb);
         } else {
             // Start bit clear aborts; external clock waits for a partner forever.
@@ -4317,10 +4614,14 @@ class IO {
             case 0xFF01: this.sb = val & 0xFF; return;
             case 0xFF02: this.writeSC(val); return;
             case 0xFF05:
+                if (this.reloadedAgo === 0) return; // reload cycle: TMA wins
                 this.tima = val & 0xFF;
                 this.reloadDelay = 0; // cancels a pending reload and its interrupt
                 return;
-            case 0xFF06: this.tma = val & 0xFF; return;
+            case 0xFF06:
+                this.tma = val & 0xFF;
+                if (this.reloadedAgo === 0) this.tima = this.tma; // reload cycle: new TMA goes through
+                return;
             case 0xFF07: this.writeTac(val); return;
             case 0xFF4D: // KEY1
                 this.prepareSpeedSwitch = (val & 0x01) !== 0;
@@ -4355,6 +4656,7 @@ class IO {
         this.prepareSpeedSwitch = !!data.prepareSpeedSwitch;
         this.doubleSpeed = !!data.doubleSpeed;
         this.reloadDelay = (data.reloadDelay ?? 0) & 7;
+        this.reloadedAgo = -1;
         this.sb = (data.sb ?? 0) & 0xFF;
         this.sc = (data.sc ?? 0) & 0x83;
         this.serialCycles = Math.max(0, data.serialCycles ?? 0);
@@ -4520,6 +4822,9 @@ class Gameboy {
         this.mmu.attachPPU(this.ppu);
         this.mmu.attachIO(this.io);
         this.mmu.attachAPU(this.apu);
+        // The CPU advances PPU, APU, timers/serial and OAM DMA itself, M-cycle by M-cycle;
+        // cpu.step() / cpu.idle() return the T-cycles they took and nothing else is stepped.
+        this.cpu.attachBus({ ppu: this.ppu, apu: this.apu, io: this.io });
 
         this.romLoaded = false;
         this.romName = null;
@@ -4824,11 +5129,8 @@ class Gameboy {
     step() {
         if (!this.romLoaded) return;
 
-        // Run one instruction
-        const cycles = this.cpu.step();
-        this.ppu.step(cycles);
-        this.apu.step(cycles);
-        this.io.updateTimers(cycles);
+        // Run one instruction (the CPU advances the rest of the machine itself)
+        this.cpu.step();
 
         this.dumpState();
     }
@@ -5038,7 +5340,6 @@ class Gameboy {
 
         const cpu = this.cpu;
         const ppu = this.ppu;
-        const apu = this.apu;
         const io = this.io;
         const mmu = this.mmu;
 
@@ -5066,17 +5367,8 @@ class Gameboy {
                 } else {
                     cycles = cpu.step();
                 }
+                // PPU, APU and timers have already been advanced by the CPU
                 cyclesRun += cycles;
-
-                // PPU and APU run at standard 4MHz clock (relative to wall time)
-                // In Double Speed (8MHz), 4 CPU cycles = 2 PPU cycles.
-                const sysCycles = (io.doubleSpeed) ? (cycles >> 1) : cycles;
-
-                ppu.step(sysCycles);
-                apu.step(sysCycles);
-
-                // IO Timers run at CPU speed (Double Speed = Faster Timer)
-                io.updateTimers(cycles);
 
                 if (ppu.frameComplete) {
                     ppu.frameComplete = false;

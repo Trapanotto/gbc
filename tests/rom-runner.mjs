@@ -64,6 +64,7 @@ export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {})
         const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
         mmu.verbose = false;
         mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu, apu, io }); // the CPU advances PPU/APU/timers/DMA itself
         mmu.loadRom(new Uint8Array(readFileSync(romPath)));
         if (model === 'dmg') mmu.cgbMode = false;
         cpu.reset(mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
@@ -110,9 +111,8 @@ export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {})
                     }
                 }
             }
-            const c = cpu.step();
+            const c = cpu.step(); // peripherals are already advanced by the CPU
             const sys = io.doubleSpeed ? (c >> 1) : c;
-            ppu.step(sys); apu.step(sys); io.updateTimers(c);
             ppu.frameComplete = false;
             cycles += sys;
         }

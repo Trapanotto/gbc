@@ -325,6 +325,22 @@ export class APU {
         this.rightHP = 0;
         this.prevLeft = 0;
         this.prevRight = 0;
+
+        this.setPostBootState();
+    }
+
+    // Register state the boot ROM leaves behind (its chime ran on channel 1, which is
+    // still enabled with the envelope decayed to 0): NR11=80 NR12=F3 NR50=77 NR51=F3 NR52=F1.
+    setPostBootState() {
+        this.writeByte(0xFF26, 0x80);
+        this.writeByte(0xFF11, 0x80);
+        this.writeByte(0xFF12, 0xF3);
+        this.writeByte(0xFF24, 0x77);
+        this.writeByte(0xFF25, 0xF3);
+        const ch1 = this.ch1;
+        ch1.enabled = true;
+        ch1.vol = 0;
+        ch1.envRunning = false;
     }
 
     step(cycles) {

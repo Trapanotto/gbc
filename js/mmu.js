@@ -34,6 +34,15 @@ const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0
 const RAM_SIZES = [0, 2048, 8192, 32768, 131072, 65536];
 const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp
 
+// MBC1M multicart detection: 1 MiB ROM whose bank 0x10 carries its own header logo.
+function isMbc1Multicart(rom) {
+    if (rom.length !== 0x100000) return false;
+    // the logo starts CE ED 66 66; blank headers do not count
+    if (rom[0x104] !== 0xCE || rom[0x105] !== 0xED || rom[0x106] !== 0x66 || rom[0x107] !== 0x66) return false;
+    for (let i = 0x104; i < 0x134; i++) if (rom[0x40000 + i] !== rom[i]) return false;
+    return true;
+}
+
 export class MMU {
     constructor() {
         this.verbose = true;
@@ -47,6 +56,7 @@ export class MMU {
 
         // MBC state
         this.mbcType = 0; // 0=None, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5
+        this.mbc1Shift = 5; // 4 on MBC1M multicart boards
         this.hasBattery = false;
         this.hasRtc = false;
         this.ramDirty = false;
@@ -87,6 +97,7 @@ export class MMU {
         this.ie = 0;
 
         this.ppu = null;
+        this.ppuBlocks = false;
         this.ioHandler = null;
         this.apu = null;
 
@@ -101,9 +112,21 @@ export class MMU {
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
+
+        // OAM DMA (FF46), stepped per M-cycle by stepDma()
+        this.dmaState = 0;      // 0 = idle (fast check for the CPU), 1 = starting and/or transferring
+        this.dmaStart = 0;      // M-cycles until a requested transfer starts (0 = none requested)
+        this.dmaPendingSrc = 0; // source of the requested transfer
+        this.dmaActive = false; // a transfer owns OAM: CPU reads FF, writes are ignored
+        this.dmaSrc = 0;        // source base of the running transfer
+        this.dmaIndex = 0;      // bytes copied by the running transfer (0..160)
     }
 
-    attachPPU(ppu) { this.ppu = ppu; }
+    attachPPU(ppu) {
+        this.ppu = ppu;
+        // PPU-mode VRAM/OAM access blocking (absent on simple test doubles)
+        this.ppuBlocks = !!ppu && typeof ppu.vramBlocked === 'function';
+    }
     attachIO(io) { this.ioHandler = io; }
     attachAPU(apu) { this.apu = apu; apu.mmu = this; }
 
@@ -123,6 +146,9 @@ export class MMU {
 
         this.hasBattery = BATTERY_TYPES.has(type);
         this.hasRtc = type === 0x0F || type === 0x10;
+        // MBC1M multicart (1 MiB, a second Nintendo logo at the start of bank 0x10): the
+        // board wires only 4 bits of the low bank register, and the 2-bit register is bits 4-5.
+        this.mbc1Shift = (this.mbcType === 1 && isMbc1Multicart(this.rom)) ? 4 : 5;
 
         // ROM geometry
         this.romBankCount = Math.max(1, Math.ceil(romData.length / 16384));
@@ -160,6 +186,7 @@ export class MMU {
         this.wram.fill(0);
         this.hram.fill(0);
         this.io.fill(0);
+        this.io[0x0F] = 0x01; // the boot ROM leaves the VBlank request pending (IF reads E1)
 
         this.vramBank = 0;
         this.vbk = 0;
@@ -176,6 +203,7 @@ export class MMU {
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
+        this.resetDma();
 
         this.updateBanks();
 
@@ -197,9 +225,10 @@ export class MMU {
         switch (this.mbcType) {
             case 1: {
                 if (this.mbc1Low === 0) this.mbc1Low = 1;
-                this.romBank = (this.mbc1High << 5) | this.mbc1Low;
+                const sh = this.mbc1Shift;
+                this.romBank = (this.mbc1High << sh) | (this.mbc1Low & ((1 << sh) - 1));
                 if (this.bankingMode) {
-                    bank0 = this.mbc1High << 5;
+                    bank0 = this.mbc1High << sh;
                     this.ramBank = this.mbc1High;
                 } else {
                     this.ramBank = 0;
@@ -246,7 +275,10 @@ export class MMU {
             const v = this.rom[this.romBankOffset + addr];
             return v === undefined ? 0xFF : v;
         }
-        if (addr < 0xA000) return this.vram[this.vramOffset + addr];
+        if (addr < 0xA000) {
+            if (this.ppuBlocks && this.ppu.vramBlocked()) return 0xFF;
+            return this.vram[this.vramOffset + addr];
+        }
         if (addr < 0xC000) return this.readExtRam(addr);
         if (addr < 0xD000) return this.wram[addr - 0xC000];
         if (addr < 0xE000) return this.wram[this.wramOffset + addr];
@@ -254,7 +286,10 @@ export class MMU {
             if (addr < 0xF000) return this.wram[addr - 0xE000];
             return this.wram[this.wramOffset + addr - 0x2000];
         }
-        if (addr < 0xFEA0) return this.oam[addr - 0xFE00];
+        if (addr < 0xFEA0) {
+            if (this.dmaActive || (this.ppuBlocks && this.ppu.oamBlocked())) return 0xFF;
+            return this.oam[addr - 0xFE00];
+        }
         if (addr < 0xFF00) {
             // Unusable area: 0 on DMG, repeating high-nibble pattern on CGB
             return this.cgbMode ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
@@ -276,6 +311,7 @@ export class MMU {
         if (addr === 0xFF0F) return this.io[0x0F] | 0xE0;
         if (addr === 0xFF46) return this.io[0x46]; // last value written to OAM DMA
         if ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) {
+            if (addr >= 0xFF68 && !this.cgbMode) return 0xFF; // CGB palettes
             if (this.ppu) return this.ppu.readByte(addr);
             return this.io[addr & 0x7F];
         }
@@ -298,8 +334,13 @@ export class MMU {
             case 0xFF55: return this.cgbMode ? this.hdma5 : 0xFF;
             case 0xFF6C: return this.cgbMode ? (this.opri | 0xFE) : 0xFF;
             case 0xFF51: case 0xFF52: case 0xFF53: case 0xFF54: return 0xFF; // write-only
-            case 0xFF4C: case 0xFF4E: case 0xFF71:
+            case 0xFF4C: case 0xFF4E: case 0xFF50: case 0xFF71:
                 return 0xFF;
+            // CGB-only registers (all read FF on DMG)
+            case 0xFF56: return this.cgbMode ? ((this.io[0x56] & 0xC1) | 0x3E) : 0xFF; // RP: no IR light
+            case 0xFF72: case 0xFF73: case 0xFF74: return this.cgbMode ? this.io[addr & 0x7F] : 0xFF;
+            case 0xFF75: return this.cgbMode ? (this.io[0x75] | 0x8F) : 0xFF;
+            case 0xFF76: case 0xFF77: return this.cgbMode ? 0x00 : 0xFF; // PCM amplitudes: silent
         }
         if ((addr >= 0xFF08 && addr <= 0xFF0E) ||
             (addr >= 0xFF57 && addr <= 0xFF67) ||
@@ -313,7 +354,11 @@ export class MMU {
     // ------------------------------------------------------------------
     writeByte(addr, val) {
         if (addr < 0x8000) { this.handleMBC(addr, val); return; }
-        if (addr < 0xA000) { this.vram[this.vramOffset + addr] = val; return; }
+        if (addr < 0xA000) {
+            if (this.ppuBlocks && this.ppu.vramWriteBlocked()) return;
+            this.vram[this.vramOffset + addr] = val;
+            return;
+        }
         if (addr < 0xC000) { this.writeExtRam(addr, val); return; }
         if (addr < 0xD000) { this.wram[addr - 0xC000] = val; return; }
         if (addr < 0xE000) { this.wram[this.wramOffset + addr] = val; return; }
@@ -322,7 +367,11 @@ export class MMU {
             else this.wram[this.wramOffset + addr - 0x2000] = val;
             return;
         }
-        if (addr < 0xFEA0) { this.oam[addr - 0xFE00] = val; return; }
+        if (addr < 0xFEA0) {
+            if (this.dmaActive || (this.ppuBlocks && this.ppu.oamWriteBlocked())) return;
+            this.oam[addr - 0xFE00] = val;
+            return;
+        }
         if (addr < 0xFF00) return;
         if (addr < 0xFF80) { this.writeIO(addr, val); return; }
         if (addr < 0xFFFF) { this.hram[addr - 0xFF80] = val; return; }
@@ -527,11 +576,47 @@ export class MMU {
     readWord(addr) { return this.readByte(addr & 0xFFFF) | (this.readByte((addr + 1) & 0xFFFF) << 8); }
     writeWord(addr, val) { this.writeByte(addr & 0xFFFF, val & 0xFF); this.writeByte((addr + 1) & 0xFFFF, (val >> 8) & 0xFF); }
 
+    // OAM DMA. The write requests a transfer; after one M-cycle of setup it
+    // copies one byte per M-cycle for 160 M-cycles, during which OAM belongs
+    // to the DMA (CPU reads FF, writes are ignored). OAM is released one
+    // M-cycle after the last byte. A new request while a transfer runs lets
+    // the old one continue through the setup cycle of the new one. Sources
+    // E0-FF read the echo of WRAM (C0-DF).
     startOamDma(value) {
         this.io[0x46] = value & 0xFF;
-        const start = value * 0x100;
-        for (let i = 0; i < 160; i++) {
-            this.oam[i] = this.readByte(start + i);
+        this.dmaPendingSrc = (value & 0xFF) << 8;
+        this.dmaStart = 2;
+        this.dmaState = 1;
+    }
+
+    resetDma() {
+        this.dmaState = 0;
+        this.dmaStart = 0;
+        this.dmaPendingSrc = 0;
+        this.dmaActive = false;
+        this.dmaSrc = 0;
+        this.dmaIndex = 0;
+    }
+
+    /** Advance OAM DMA by `mcycles` M-cycles (CPU clock). */
+    stepDma(mcycles) {
+        while (mcycles-- > 0 && this.dmaState !== 0) {
+            if (this.dmaStart > 0 && --this.dmaStart === 0) {
+                this.dmaSrc = this.dmaPendingSrc;
+                this.dmaIndex = 0;
+                this.dmaActive = true;
+            }
+            if (!this.dmaActive) continue;
+            const i = this.dmaIndex;
+            if (i < 160) {
+                let src = this.dmaSrc + i;
+                if (src >= 0xE000) src -= 0x2000;
+                this.oam[i] = this.readByte(src);
+                this.dmaIndex = i + 1;
+            } else {
+                this.dmaActive = false; // released one M-cycle after the last byte
+                if (this.dmaStart === 0) this.dmaState = 0;
+            }
         }
     }
 
@@ -630,7 +715,12 @@ export class MMU {
             hdmaActive: this.hdmaActive,
             hdmaSource: this.hdmaSource,
             hdmaDest: this.hdmaDest,
-            hdmaLength: this.hdmaLength
+            hdmaLength: this.hdmaLength,
+            dmaStart: this.dmaStart,
+            dmaPendingSrc: this.dmaPendingSrc,
+            dmaActive: this.dmaActive,
+            dmaSrc: this.dmaSrc,
+            dmaIndex: this.dmaIndex
         };
     }
 
@@ -691,6 +781,14 @@ export class MMU {
         this.hdmaSource = d(data.hdmaSource, 0);
         this.hdmaDest = 0x8000 | (d(data.hdmaDest, 0x8000) & 0x1FFF);
         this.hdmaLength = d(data.hdmaLength, 0);
+
+        // OAM DMA in flight (absent in older states: none)
+        this.dmaStart = d(data.dmaStart, 0) & 3;
+        this.dmaPendingSrc = d(data.dmaPendingSrc, 0) & 0xFF00;
+        this.dmaActive = !!data.dmaActive;
+        this.dmaSrc = d(data.dmaSrc, 0) & 0xFF00;
+        this.dmaIndex = Math.min(160, Math.max(0, d(data.dmaIndex, 0) | 0));
+        this.dmaState = (this.dmaStart > 0 || this.dmaActive) ? 1 : 0;
 
         this.updateBanks();
     }

@@ -222,7 +222,9 @@ test('reset clears timer and speed state', () => {
     const { io } = mk();
     io.writeByte(0xFF07, 0x05); run(io, 100); io.doubleSpeed = true;
     io.reset();
-    assert.deepEqual([io.divCounter, io.tima, io.tma, io.tac, io.doubleSpeed], [0, 0, 0, 0, false]);
+    // DMG post-boot divider phase (mooneye boot_div-dmgABCmgb); P1 reads CF after boot
+    assert.deepEqual([io.divCounter, io.tima, io.tma, io.tac, io.doubleSpeed], [0xABCC, 0, 0, 0, false]);
+    assert.equal(io.readByte(0xFF00), 0xCF);
 });
 
 // ---- Serial ----
@@ -287,8 +289,9 @@ test('serial: CGB fast clock is 128 cycles per byte; double speed does not chang
         assert.equal(IF(mmu) & 8, 0);
         run(io, 4);
         assert.equal(IF(mmu) & 8, 8);
-        // normal clock on CGB
+        // normal clock on CGB (started on a serial clock edge: DIV bits 0-8 clear)
         mmu.io[0x0F] = 0;
+        io.divCounter = 0;
         io.writeByte(0xFF02, 0x81);
         run(io, 4092);
         assert.equal(IF(mmu), 0);
@@ -300,6 +303,24 @@ test('serial: CGB fast clock is 128 cycles per byte; double speed does not chang
     io.writeByte(0xFF02, 0x83);
     run(io, 128);
     assert.equal(IF(mmu), 0);
+});
+
+test('serial: the internal clock is the divider, so a transfer started mid-period is shorter', () => {
+    const { io, mmu } = mk();
+    io.divCounter = 0x1CC;                // 0x34 cycles before the next falling edge of DIV bit 8
+    io.writeByte(0xFF02, 0x81);
+    run(io, 4096 - 0x1CC - 4);
+    assert.equal(IF(mmu) & 8, 0);
+    run(io, 4);
+    assert.equal(IF(mmu) & 8, 8);
+    // CGB fast clock follows DIV bit 3
+    mmu.io[0x0F] = 0; mmu.cgbMode = true;
+    io.divCounter = 0x0C;
+    io.writeByte(0xFF02, 0x83);
+    run(io, 116 - 4);
+    assert.equal(IF(mmu) & 8, 0);
+    run(io, 4);
+    assert.equal(IF(mmu) & 8, 8);
 });
 
 test('serial: external clock with no partner never completes and does not call the hook', () => {
@@ -567,4 +588,23 @@ test('cyclesUntilNextIrq: timer off and serial idle gives the large constant; al
     io.writeByte(0xFF05, 0);
     io.writeByte(0xFF07, 0x04);
     assert.equal(io.cyclesUntilNextIrq(), 0x10000); // overflow is >256k cycles away: capped
+});
+
+test('TIMA reload M-cycle: a TIMA write there is ignored, a TMA write also lands in TIMA', () => {
+    for (const reg of [0xFF05, 0xFF06]) {
+        const { io } = mk();
+        io.divCounter = 0;
+        io.writeByte(0xFF06, 0x20);
+        io.writeByte(0xFF05, 0xFF);
+        io.writeByte(0xFF07, 0x05);       // 16-cycle period
+        run(io, 16);                       // overflow: TIMA reads 00
+        assert.equal(io.readByte(0xFF05), 0);
+        run(io, 4);                        // reload M-cycle: TIMA = TMA
+        assert.equal(io.readByte(0xFF05), 0x20);
+        io.writeByte(reg, 0x77);           // write in the same M-cycle as the reload
+        assert.equal(io.readByte(0xFF05), reg === 0xFF05 ? 0x20 : 0x77);
+        run(io, 4);                        // one M-cycle later writes behave normally
+        io.writeByte(0xFF05, 0x55);
+        assert.equal(io.readByte(0xFF05), 0x55);
+    }
 });

@@ -19,6 +19,7 @@ function makePpu(cgb = false) {
     const mmu = makeMmu(cgb);
     const ppu = new PPU(mmu);
     ppu.reset();
+    ppu.writeByte(0xFF47, 0xE4); // identity BG palette (post-boot BGP is FC)
     return { mmu, ppu };
 }
 function run(ppu, cycles) {
@@ -179,7 +180,9 @@ function toPixel(ppu, ly, x) {
 }
 function finishLine(ppu) { stepUntil(ppu, () => ppu.mode === 0); }
 
-test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, 4 dots shorter', () => {
+// The first line after LCD on is a full 456 dots; LY reads 1 during its last 4 dots
+// (blargg oam_bug 1-lcd_sync, mooneye lcdon_timing-GS).
+test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, LY changes 4 dots early', () => {
     const { ppu, mmu } = makePpu();
     ppu.writeByte(0xFF40, 0x11);
     ppu.writeByte(0xFF45, 99);
@@ -189,8 +192,12 @@ test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, 4 dots shorter', (
     assert.equal(ppu.readByte(0xFF41) & 3, 0);
     assert.equal(mmu.io[0x0F] & 2, 0);
     let dots = 0;
-    while (ppu.ly === 0) { const n = ppu.cyclesUntilNextEvent(); ppu.step(n); dots += n; }
+    while (ppu.readByte(0xFF44) === 0) { ppu.step(4); dots += 4; }
     assert.equal(dots, 452);
+    assert.equal(ppu.readByte(0xFF41) & 3, 0); // still HBlank
+    assert.equal(ppu.readByte(0xFF41) & 4, 0); // LY=LYC flag reads 0 while LY changes
+    while (ppu.ly === 0) { const n = ppu.cyclesUntilNextEvent(); ppu.step(n); dots += n; }
+    assert.equal(dots, 456);
     assert.equal(ppu.mode, 2);
     assert.equal(mmu.io[0x0F] & 2, 2); // real HBlank of line 0 / OAM of line 1 do interrupt
 });

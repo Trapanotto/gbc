@@ -11,7 +11,8 @@ const TAC_BIT = [9, 3, 5, 7];
 // cycles, so they are the same in double-speed mode (the clock doubles too).
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
-const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
+const NEVER = 0x10000;
+const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div) // "nothing will fire" horizon for cyclesUntilNextIrq()
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
 
@@ -43,6 +44,9 @@ export class IO {
         // TIMA overflow delay: T-cycles until TMA is loaded and IF bit 2 is
         // requested (0 = no overflow pending). While > 0, TIMA reads 00.
         this.reloadDelay = 0;
+        // T-cycles since TMA was last reloaded into TIMA (-1: long ago). A CPU write
+        // in the M-cycle of the reload (reloadedAgo === 0) sees the reload window.
+        this.reloadedAgo = -1;
 
         // Serial port
         this.sb = 0;            // FF01
@@ -205,12 +209,15 @@ export class IO {
     }
 
     reset() {
-        this.joypadState = 0xFF;
-        this.divCounter = 0;
+        // Post-boot state: P1 reads CF (both groups selected); the internal divider
+        // is at ABCC when the DMG boot ROM hands over at 0100.
+        this.joypadState = 0xCF;
+        this.divCounter = this.cgb ? 0 : DMG_BOOT_DIV;
         this.tima = 0;
         this.tma = 0;
         this.tac = 0;
         this.reloadDelay = 0;
+        this.reloadedAgo = -1;
         this.sb = 0;
         this.sc = 0;
         this.serialCycles = 0;
@@ -274,16 +281,13 @@ export class IO {
         return (this.tac & 0x04) !== 0 && ((this.divCounter >> TAC_BIT[this.tac & 3]) & 1) !== 0;
     }
 
-    // TIMA overflow: it reads 00 for 4 T-cycles, then TMA is loaded and IF bit 2
-    // is requested (see timerAdvance). Edges during the delay are ignored.
-    //
-    // Granularity: updateTimers() is called once per instruction, so CPU
-    // accesses can only observe the delay at instruction boundaries. A TIMA
-    // write while reloadDelay > 0 cancels the reload and interrupt; the
-    // hardware quirk that a TIMA write on the exact reload cycle is ignored (TMA
-    // wins) cannot be distinguished at this granularity and is not modelled.
-    // A TMA write while the reload is pending is picked up, since TMA is read
-    // when the reload happens.
+    // TIMA overflow: it reads 00 for 4 T-cycles (one M-cycle), then TMA is loaded
+    // and IF bit 2 is requested (see timerAdvance). Edges during the delay are
+    // ignored. With the CPU accessing the bus at the end of each M-cycle:
+    //  - a TIMA write in the M-cycle after the overflow (reloadDelay > 0)
+    //    cancels the reload and the interrupt;
+    //  - in the M-cycle of the reload (reloadedAgo === 0) a TIMA write is
+    //    ignored (TMA wins) and a TMA write is copied into TIMA as well.
     incrementTima() {
         if (this.reloadDelay > 0) return;
         if (this.tima === 0xFF) {
@@ -312,6 +316,7 @@ export class IO {
     // Advance the divider and serial clock by `cycles` CPU T-cycles. Exact for
     // any `cycles`: one call of n equals n/4 calls of 4.
     updateTimers(cycles) {
+        if (this.reloadedAgo >= 0) this.reloadedAgo = this.reloadedAgo + cycles > 8 ? -1 : this.reloadedAgo + cycles;
         const old = this.divCounter;
         this.divCounter = (old + cycles) & 0xFFFF;
         if (this.serialCycles > 0) this.advanceSerial(cycles);
@@ -326,6 +331,7 @@ export class IO {
             pos = this.reloadDelay;
             this.reloadDelay = 0;
             this.tima = this.tma;
+            this.reloadedAgo = cycles - pos;
             this.mmu.io[0x0F] |= 0x04;
         }
         if ((this.tac & 0x04) === 0) return;
@@ -345,6 +351,7 @@ export class IO {
                 const reloadAt = e + 4;
                 if (reloadAt > cycles) { this.reloadDelay = reloadAt - cycles; return; }
                 this.tima = this.tma;
+                this.reloadedAgo = cycles - reloadAt;
                 this.mmu.io[0x0F] |= 0x04;
                 e += period; // the next edge is >= 16 cycles later, i.e. after the reload
             } else {
@@ -362,8 +369,11 @@ export class IO {
         const cgb = this.cgb;
         this.sc = val & (cgb ? 0x83 : 0x81);
         if ((this.sc & 0x81) === 0x81) {
-            // Internal clock: the byte in SB starts being shifted out.
-            this.serialCycles = (cgb && (this.sc & 0x02)) ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            // Internal clock: the byte in SB starts being shifted out. The serial clock is
+            // derived from the divider (bit 8, or bit 3 for the CGB fast clock): the transfer
+            // ends on its 8th falling edge, so it is up to one bit period shorter than 8 bits.
+            const total = (cgb && (this.sc & 0x02)) ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            this.serialCycles = total - (this.divCounter & ((total >> 3) - 1));
             if (this.onSerialByte) this.onSerialByte(this.sb);
         } else {
             // Start bit clear aborts; external clock waits for a partner forever.
@@ -422,10 +432,14 @@ export class IO {
             case 0xFF01: this.sb = val & 0xFF; return;
             case 0xFF02: this.writeSC(val); return;
             case 0xFF05:
+                if (this.reloadedAgo === 0) return; // reload cycle: TMA wins
                 this.tima = val & 0xFF;
                 this.reloadDelay = 0; // cancels a pending reload and its interrupt
                 return;
-            case 0xFF06: this.tma = val & 0xFF; return;
+            case 0xFF06:
+                this.tma = val & 0xFF;
+                if (this.reloadedAgo === 0) this.tima = this.tma; // reload cycle: new TMA goes through
+                return;
             case 0xFF07: this.writeTac(val); return;
             case 0xFF4D: // KEY1
                 this.prepareSpeedSwitch = (val & 0x01) !== 0;
@@ -460,6 +474,7 @@ export class IO {
         this.prepareSpeedSwitch = !!data.prepareSpeedSwitch;
         this.doubleSpeed = !!data.doubleSpeed;
         this.reloadDelay = (data.reloadDelay ?? 0) & 7;
+        this.reloadedAgo = -1;
         this.sb = (data.sb ?? 0) & 0xFF;
         this.sc = (data.sc ?? 0) & 0x83;
         this.serialCycles = Math.max(0, data.serialCycles ?? 0);

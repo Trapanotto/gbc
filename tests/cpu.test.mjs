@@ -429,7 +429,10 @@ test('RETI enables interrupts immediately', () => {
 });
 
 // ---- HALT ----
-test('HALT with IME=1: waits, then wakes and dispatches (24 cycles incl. wake-up)', () => {
+// The M-cycle in which HALT notices the interrupt is the first M-cycle of the dispatch
+// (IME=1) or the opcode fetch of the next instruction (IME=0): no extra wake-up cycle
+// (mooneye di_timing-GS, halt_ime1_timing2-GS, halt_ime0_nointr_timing).
+test('HALT with IME=1: waits, then wakes and dispatches (20 cycles, no extra wake-up cycle)', () => {
     const { cpu, mmu } = mk([0x76, 0x00]);
     cpu.ime = true; mmu.ie = 0x04;
     assert.equal(cpu.step(), 4);
@@ -437,7 +440,7 @@ test('HALT with IME=1: waits, then wakes and dispatches (24 cycles incl. wake-up
     for (let i = 0; i < 10; i++) assert.equal(cpu.step(), 4);
     assert.equal(cpu.pc, 0x101);
     mmu.io[0x0F] = 0x04;
-    assert.equal(cpu.step(), 24);
+    assert.equal(cpu.step(), 20);
     assert.equal(cpu.halted, false);
     assert.equal(cpu.pc, 0x50);
     assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x101); // returns after HALT
@@ -451,9 +454,8 @@ test('HALT with IME=0: wakes on IE&IF without dispatch and continues', () => {
     assert.equal(cpu.halted, true);
     cpu.step(); cpu.step();
     mmu.io[0x0F] = 0x01;
-    assert.equal(cpu.step(), 4); // wake-up cycle
+    assert.equal(cpu.step(), 4); // wakes and executes INC A in the same step
     assert.equal(cpu.halted, false);
-    cpu.step(); // INC A
     assert.equal(cpu.a, 1);
     assert.equal(cpu.pc, 0x102);
     assert.equal(mmu.io[0x0F], 0x01); // not acknowledged
@@ -577,7 +579,7 @@ test('idle(n) equals n/4 halted steps with no pending interrupt', () => {
     assert.equal(b.cpu.pc, a.cpu.pc);
     // wakes up normally afterwards
     b.mmu.io[0x0F] = 0x04;
-    assert.equal(b.cpu.step(), 24);
+    assert.equal(b.cpu.step(), 20);
     assert.equal(b.cpu.pc, 0x50);
 });
 
@@ -601,4 +603,101 @@ test('illegal opcodes lock the CPU until reset()', () => {
         cpu.reset(); console.log = log;
         assert.equal(cpu.locked, false);
     }
+});
+
+// ---- M-cycle bus timing (cpu.attachBus) ----
+// Code and stack live in 8000-9FFF, where every access syncs the peripherals first, so the
+// mock PPU's clock at each access is the exact time of that access. Times are relative to
+// the first opcode fetch.
+function mkBus(bytes, org = 0x8000) {
+    const { cpu, mmu } = mk(bytes, org);
+    mmu.dmaState = 0;
+    const ppu = { t: 0, step(c) { this.t += c; } };
+    const apu = { step() {} };
+    const io = { doubleSpeed: false, updateTimers() {} };
+    const log = [];
+    const rb = mmu.readByte.bind(mmu), wb = mmu.writeByte.bind(mmu);
+    mmu.readByte = (a) => { log.push(['r', a, ppu.t]); return rb(a); };
+    mmu.writeByte = (a, v) => { log.push(['w', a, ppu.t]); wb(a, v); };
+    cpu.attachBus({ ppu, apu, io });
+    cpu.sp = 0x9F00;
+    const rel = () => log.map(([k, a, t]) => [k, a, t - log[0][2]]);
+    return { cpu, mmu, ppu, log, rel };
+}
+
+test('bus timing: CALL nn reads, internal delay, then pushes high then low', () => {
+    const { cpu, rel } = mkBus([0xCD, 0x00, 0x90]);
+    assert.equal(cpu.step(), 24);
+    assert.deepEqual(rel(), [
+        ['r', 0x8000, 0], ['r', 0x8001, 4], ['r', 0x8002, 8],
+        ['w', 0x9EFF, 16], ['w', 0x9EFE, 20],
+    ]);
+});
+
+test('bus timing: PUSH, POP, RET, INC (HL), LD (nn),A and JR access order', () => {
+    const cases = [
+        { code: [0xC5], cycles: 16, acc: [['r', 0x8000, 0], ['w', 0x9EFF, 8], ['w', 0x9EFE, 12]] },
+        { code: [0xC1], cycles: 12, acc: [['r', 0x8000, 0], ['r', 0x9F00, 4], ['r', 0x9F01, 8]] },
+        { code: [0xC9], cycles: 16, acc: [['r', 0x8000, 0], ['r', 0x9F00, 4], ['r', 0x9F01, 8]] },
+        { code: [0x34], cycles: 12, acc: [['r', 0x8000, 0], ['r', 0x9000, 4], ['w', 0x9000, 8]], hl: 0x9000 },
+        { code: [0xCB, 0xC6], cycles: 16, acc: [['r', 0x8000, 0], ['r', 0x8001, 4], ['r', 0x9000, 8], ['w', 0x9000, 12]], hl: 0x9000 },
+        { code: [0xEA, 0x34, 0x92], cycles: 16, acc: [['r', 0x8000, 0], ['r', 0x8001, 4], ['r', 0x8002, 8], ['w', 0x9234, 12]] },
+        { code: [0x18, 0x05], cycles: 12, acc: [['r', 0x8000, 0], ['r', 0x8001, 4]] },
+    ];
+    for (const c of cases) {
+        const { cpu, rel } = mkBus(c.code);
+        if (c.hl) { cpu.h = c.hl >> 8; cpu.l = c.hl & 0xFF; }
+        assert.equal(cpu.step(), c.cycles, c.code.join(','));
+        assert.deepEqual(rel(), c.acc, c.code.join(','));
+    }
+});
+
+test('bus timing: peripherals advance by exactly the cycles step() returns, the next fetch prepaid', () => {
+    const { cpu, ppu, log } = mkBus([0x00, 0xC5, 0x00, 0x00]);
+    let total = 0;
+    for (let i = 0; i < 3; i++) total += cpu.step();
+    assert.equal(total, 4 + 16 + 4);
+    assert.equal(ppu.t, total);
+    // the peripherals were already advanced through the next opcode fetch M-cycle at the
+    // end of the previous step (interrupts are sampled there), so the fetch needs no sync
+    const before = ppu.t;
+    cpu.step();
+    assert.equal(log[log.length - 1][2], before);
+    assert.equal(ppu.t, before + 4);
+});
+
+test('interrupt dispatch: 5 M-cycles, PC pushed high then low, IF bit cleared', () => {
+    const { cpu, mmu, rel, log } = mkBus([0x00]);
+    cpu.ime = true; mmu.ie = 0x04; mmu.io[0x0F] = 0x04;
+    log.push(['x', 0, 0]); log.length = 0;
+    assert.equal(cpu.step(), 20);
+    assert.equal(cpu.pc, 0x50);
+    assert.equal(mmu.io[0x0F], 0);
+    assert.equal(cpu.ime, false);
+    const acc = rel().filter(([k]) => k === 'w');
+    assert.deepEqual(acc.map(([k, a]) => [k, a]), [['w', 0x9EFF], ['w', 0x9EFE]]);
+    assert.equal(acc[1][2] - acc[0][2], 4);
+});
+
+test('interrupt dispatch: pushing PC high into IE can cancel it (ie_push): PC=0000', () => {
+    const { cpu, mmu } = mkBus([0x00]);
+    cpu.sp = 0x0000;                  // the high byte of PC (0x80) lands in IE at FFFF
+    cpu.ime = true; mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
+    assert.equal(cpu.step(), 20);
+    assert.equal(cpu.pc, 0x0000);
+    assert.equal(mmu.ie, 0x80);
+    assert.equal(mmu.io[0x0F], 0x01); // not acknowledged
+});
+
+test('bus attached: HALT exit and idle() advance the peripherals by the cycles returned', () => {
+    const { cpu, mmu, ppu } = mkBus([0x76, 0x00]);
+    const start = ppu.t;
+    let total = cpu.step();           // HALT
+    total += cpu.idle(400);
+    for (let i = 0; i < 3; i++) total += cpu.step();
+    assert.equal(ppu.t - start, total);
+    mmu.ie = 1; mmu.io[0x0F] = 1;     // IME=0: wake and run the next instruction
+    total += cpu.step();
+    assert.equal(cpu.pc, 0x8002);
+    assert.equal(ppu.t - start, total);
 });
