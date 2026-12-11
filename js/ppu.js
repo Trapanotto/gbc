@@ -146,6 +146,7 @@ function newLineModel() {
         win0: false,   // window enabled in LCDC when mode 3 started
         insZero: false, // DMG window glitch pixel pending
         end: -1,       // dot after the last pixel
+        scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
         ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
         oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
         oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
@@ -228,6 +229,10 @@ export class PPU {
         this.selGlitch = 0;        // CGB TILE_SEL glitch data latch (see lmFetch)
         this.hdmaDue = false;      // CGB: this HBlank's DMA block has not been started yet
         this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
+        // CPU-CGB hardware revision modelled by the dot model: 'D' (default, also stands for E) or
+        // 'C'. Revision C re-reads SCY for each tile data fetch (see lmFetch), like the DMG.
+        // A hardware property: kept across reset(), saved in states (older states: 'D').
+        this.cgbRevision = 'D';
         this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
         this.mode3Len = MODE3_MIN; // length of the current line's mode 3
         this.winTriggered = false; // window drawn on the current line
@@ -897,6 +902,7 @@ export class PPU {
         m.win0 = (this.lcdc & 0x20) !== 0;
         m.insZero = false;
         m.end = -1;
+        m.scyNow = m.scyPrev = this.scy;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
         const ord = m.ord, spX = this.spX, n = this.spCount;
@@ -916,6 +922,7 @@ export class PPU {
         const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
+            m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
             const lcdc = this.lcdc;
             const outLcdc = mixLag ? m.outLcdc : lcdc;
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
@@ -1044,7 +1051,14 @@ export class PPU {
             m.stage++;
             if (dry) return;
             let row = m.fRow;
-            if (!m.fWin && !mmu.cgbHardware) row = (this.ly + this.scy) & 7; // DMG: SCY read per step
+            // DMG and CGB-C: SCY is read again for each bitplane; CGB-D/E use the row latched at the
+            // tile map read (SameBoy: fetcher_y for models > CGB_C). CGB-C takes SCY as of the dot
+            // before the data read, i.e. at the DMG read dot (mealybug m3_scy_change2 and
+            // m3_scy_change both match their cgb_c images with this rule).
+            if (!m.fWin) {
+                if (!mmu.cgbHardware) row = (this.ly + this.scy) & 7;
+                else if (this.cgbRevision === 'C') row = (this.ly + m.scyPrev) & 7;
+            }
             const attr = m.fAttr;
             if (attr & 0x40) row = 7 - row;
             const t = m.fTile;
@@ -1476,6 +1490,7 @@ export class PPU {
             winTriggered: this.winTriggered,
             lyWrapped: this.lyWrapped,
             lcdOnLine: this.lcdOnLine,
+            cgbRevision: this.cgbRevision,
             spH16: this.spH16,
             spO: Array.from(this.spO.subarray(0, this.spCount)),
             spX: Array.from(this.spX.subarray(0, this.spCount)),
@@ -1542,6 +1557,7 @@ export class PPU {
 
         this.lyWrapped = !!data.lyWrapped;
         this.lcdOnLine = !!data.lcdOnLine;
+        this.cgbRevision = data.cgbRevision === 'C' ? 'C' : 'D'; // absent in older states
         // absent in older states: their lines were completed when mode 3 ended
         this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
         this.selGlitch = 0;

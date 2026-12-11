@@ -99,9 +99,9 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : 'auto') },
     }))]);
     const exists = (f) => existsSync(f) ? f : null;
-    const shot = (file, model, ref, maxFrames = 300) => ({
-        key: `${rel(file)}@${model}`, file, ref,
-        opts: { model, maxFrames, stopOnLdBB: true, captureFrame: true, clock: 'emulated' },
+    const shot = (file, model, ref, maxFrames = 300, cgbRevision = 'D', keyModel = model) => ({
+        key: `${rel(file)}@${keyModel}`, file, ref,
+        opts: { model, maxFrames, stopOnLdBB: true, captureFrame: true, clock: 'emulated', cgbRevision },
     });
 
     // dmg-acid2 / cgb-acid2: LD B,B when done; DMG and CGB (compatibility mode) references for dmg-acid2.
@@ -116,24 +116,29 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     }
 
     // Mealybug Tearoom: screenshot at LD B,B. DMG reference = *_dmg_blob.png; CGB reference = *_cgb_d.png
-    // (closest to the CGB D/E this emulator models), else *_cgb_c.png. The DMG-CPU B variants (*_dmg_b)
-    // are not used. ROMs without any reference (win_without_bg) are skipped; the dma/ and mbc/ ROMs report
-    // Mooneye-style Fibonacci registers at LD B,B and run on CGB hardware.
+    // run on the CGB-D model (ppu.cgbRevision 'D', the default), else *_cgb_c.png run on the CGB-C model.
+    // ROMs with both CGB references also run on CGB-C against the C image (key suffix @cgb-c, own group).
+    // The DMG-CPU B variants (*_dmg_b) are not used. ROMs without any reference (win_without_bg) are
+    // skipped; the dma/ and mbc/ ROMs report Mooneye-style Fibonacci registers at LD B,B and run on CGB
+    // hardware.
     const mealybug = path.join(romsDir, 'mealybug-tearoom-tests');
-    const mbDmg = [], mbCgb = [], mbOther = [];
+    const mbDmg = [], mbCgb = [], mbCgbC = [], mbOther = [];
     for (const f of walk(mealybug)) {
         const base = f.replace(/\.gbc?$/, '');
         if (/[\\/]ppu[\\/]/.test(f)) {
             const dmgRef = exists(base + '_dmg_blob.png');
-            const cgbRef = exists(base + '_cgb_d.png') || exists(base + '_cgb_c.png');
+            const cgbD = exists(base + '_cgb_d.png'), cgbC = exists(base + '_cgb_c.png');
             if (dmgRef) mbDmg.push(shot(f, 'dmg', dmgRef));
-            if (cgbRef) mbCgb.push(shot(f, 'cgb', cgbRef));
+            if (cgbD) mbCgb.push(shot(f, 'cgb', cgbD));
+            else if (cgbC) mbCgb.push(shot(f, 'cgb', cgbC, 300, 'C'));
+            if (cgbD && cgbC) mbCgbC.push(shot(f, 'cgb', cgbC, 300, 'C', 'cgb-c'));
         } else {
             mbOther.push({ key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 1200, stopOnLdBB: true, clock: 'emulated' } });
         }
     }
     if (mbDmg.length) suites.push(['mealybug/ppu (dmg)', mbDmg]);
     if (mbCgb.length) suites.push(['mealybug/ppu (cgb)', mbCgb]);
+    if (mbCgbC.length) suites.push(['mealybug/ppu (cgb-c, extra)', mbCgbC]);
     if (mbOther.length) suites.push(['mealybug/dma+mbc (cgb)', mbOther]);
 
     // SameSuite: Fibonacci registers at LD B,B = pass. Run on CGB hardware (the suite targets CGB; some apu

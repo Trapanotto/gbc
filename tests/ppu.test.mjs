@@ -231,6 +231,39 @@ test('mid-line SCX write splits the line', () => {
     assert.deepEqual(px(ppu, 4, 11), shade(3));
 });
 
+// CGB-D/E latch the tile row at the tile map read; CGB-C (like the DMG) reads SCY again for each
+// bitplane (as of the dot before the data read), so a write between the two reads mixes rows.
+test('mid-line SCY write: CGB revision C re-reads SCY per bitplane, D latches the row', () => {
+    const shadesFor = (rev, x) => {
+        const { ppu, mmu } = makePpu(true);
+        mmu.cgbHardware = true;
+        ppu.cgbRevision = rev;
+        ppu.writeByte(0xFF68, 0x80);
+        for (const c of [0x7FFF, 0x001F, 0x03E0, 0x0000]) { ppu.writeByte(0xFF69, c & 0xFF); ppu.writeByte(0xFF69, c >> 8); }
+        const rows = Array.from({ length: 8 }, () => [0, 0]);
+        rows[0] = [0xFF, 0x00]; // SCY 0 on line 8: colour 1
+        rows[4] = [0x00, 0xFF]; // SCY 4: colour 2
+        setTile(mmu, 1, rows);
+        mmu.vram.fill(1, 0x1800, 0x1800 + 32 * 32);
+        toPixel(ppu, 8, x);
+        ppu.writeByte(0xFF42, 4);
+        stepUntil(ppu, () => ppu.mode === 0 && !ppu.linePending); // CGB: mode 0 starts 2 dots early
+        const col = { '255,255,255': 0, '255,0,0': 1, '0,255,0': 2, '0,0,0': 3 };
+        return Array.from({ length: 160 }, (_, i) => col[px(ppu, i, 8).slice(0, 3).join()]);
+    };
+    let mixedC = 0, lateC = 0;
+    for (let x = 40; x < 48; x++) {
+        const d = shadesFor('D', x), c = shadesFor('C', x);
+        assert.ok(d.every((v) => v === 1 || v === 2), 'D: whole tiles use one row');
+        assert.deepEqual(d.slice(0, 40), c.slice(0, 40));
+        assert.ok(c.slice(64).every((v) => v === 2));
+        if (c.some((v) => v === 0 || v === 3)) mixedC++;
+        if (c.some((v, i) => v === 2 && d[i] === 1)) lateC++;
+    }
+    assert.ok(mixedC > 0, 'C: a write between the bitplane reads mixes two rows');
+    assert.ok(lateC > 0, 'C: a write after the map read still changes the row');
+});
+
 test('mid-line BGP write changes the palette from that pixel on', () => {
     const { ppu, mmu } = makePpu();
     setTile(mmu, 1, solid(0xFF, 0x00)); // colour 1 everywhere
@@ -725,6 +758,12 @@ test('save/load round trip, including old savestates', () => {
     const third = makePpu(true);
     third.mmu.vram.set(mmu.vram);
     assert.doesNotThrow(() => third.ppu.load(old));
+    assert.equal(third.ppu.cgbRevision, 'D'); // no cgbRevision in old states
+    third.ppu.load({ ...saved, cgbRevision: 'C' });
+    assert.equal(third.ppu.cgbRevision, 'C');
+    assert.equal(third.ppu.save().cgbRevision, 'C');
+    third.ppu.load(old);
+    assert.equal(third.ppu.cgbRevision, 'D');
     frame(third.ppu);
     frame(third.ppu);
     assert.deepEqual(px(third.ppu, 0, 0), px(ppu, 0, 0));

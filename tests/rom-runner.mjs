@@ -70,11 +70,13 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  *   in IO.setButton: a b select start right left up down), applied when that frame begins.
  * @param {'wall'|'emulated'} [opts.clock] MBC3 RTC clock source: 'wall' (default, Date.now) or 'emulated'
  *   (derived from the emulated cycle count, deterministic).
+ * @param {'C'|'D'} [opts.cgbRevision] CPU-CGB revision modelled by the PPU (ppu.cgbRevision): 'D' (default) or 'C'.
  * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash'|'break'|'done', detail:string, frames:number,
  *   serial:string, cgbMode?:boolean, frame?:Uint8Array}>}
  */
 export async function runRom(romPath, {
     maxFrames = 3600, model = 'auto', stopOnLdBB = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
+    cgbRevision = 'D',
 } = {}) {
     const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
     console.log = console.warn = console.info = () => {};
@@ -94,6 +96,7 @@ export async function runRom(romPath, {
         // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
         if (model === 'cgb') mmu.cgbHardware = true;
         cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        ppu.cgbRevision = cgbRevision;
         if (captureFrame) ppu.setDmgColors(GREY_DMG_COLORS);
 
         const serialBytes = [];

@@ -3395,6 +3395,7 @@ function newLineModel() {
         win0: false,   // window enabled in LCDC when mode 3 started
         insZero: false, // DMG window glitch pixel pending
         end: -1,       // dot after the last pixel
+        scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
         ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
         oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
         oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
@@ -3477,6 +3478,10 @@ class PPU {
         this.selGlitch = 0;        // CGB TILE_SEL glitch data latch (see lmFetch)
         this.hdmaDue = false;      // CGB: this HBlank's DMA block has not been started yet
         this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
+        // CPU-CGB hardware revision modelled by the dot model: 'D' (default, also stands for E) or
+        // 'C'. Revision C re-reads SCY for each tile data fetch (see lmFetch), like the DMG.
+        // A hardware property: kept across reset(), saved in states (older states: 'D').
+        this.cgbRevision = 'D';
         this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
         this.mode3Len = MODE3_MIN; // length of the current line's mode 3
         this.winTriggered = false; // window drawn on the current line
@@ -4146,6 +4151,7 @@ class PPU {
         m.win0 = (this.lcdc & 0x20) !== 0;
         m.insZero = false;
         m.end = -1;
+        m.scyNow = m.scyPrev = this.scy;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
         const ord = m.ord, spX = this.spX, n = this.spCount;
@@ -4165,6 +4171,7 @@ class PPU {
         const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
+            m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
             const lcdc = this.lcdc;
             const outLcdc = mixLag ? m.outLcdc : lcdc;
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
@@ -4293,7 +4300,14 @@ class PPU {
             m.stage++;
             if (dry) return;
             let row = m.fRow;
-            if (!m.fWin && !mmu.cgbHardware) row = (this.ly + this.scy) & 7; // DMG: SCY read per step
+            // DMG and CGB-C: SCY is read again for each bitplane; CGB-D/E use the row latched at the
+            // tile map read (SameBoy: fetcher_y for models > CGB_C). CGB-C takes SCY as of the dot
+            // before the data read, i.e. at the DMG read dot (mealybug m3_scy_change2 and
+            // m3_scy_change both match their cgb_c images with this rule).
+            if (!m.fWin) {
+                if (!mmu.cgbHardware) row = (this.ly + this.scy) & 7;
+                else if (this.cgbRevision === 'C') row = (this.ly + m.scyPrev) & 7;
+            }
             const attr = m.fAttr;
             if (attr & 0x40) row = 7 - row;
             const t = m.fTile;
@@ -4725,6 +4739,7 @@ class PPU {
             winTriggered: this.winTriggered,
             lyWrapped: this.lyWrapped,
             lcdOnLine: this.lcdOnLine,
+            cgbRevision: this.cgbRevision,
             spH16: this.spH16,
             spO: Array.from(this.spO.subarray(0, this.spCount)),
             spX: Array.from(this.spX.subarray(0, this.spCount)),
@@ -4791,6 +4806,7 @@ class PPU {
 
         this.lyWrapped = !!data.lyWrapped;
         this.lcdOnLine = !!data.lcdOnLine;
+        this.cgbRevision = data.cgbRevision === 'C' ? 'C' : 'D'; // absent in older states
         // absent in older states: their lines were completed when mode 3 ended
         this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
         this.selGlitch = 0;
@@ -4876,6 +4892,7 @@ const SWEEP_CHECK_DELAY = 32;
 const NOISE_START_LOOKAHEAD = 4;
 const NOISE_START_LOOKAHEAD_FAST = 8;
 const NOISE_RESTART_EXTRA = 8;
+const NOISE_RELOAD_OFFSET = [2, 1, 0, 3]; // by (clk / 2) & 3, in 2-cycle units
 const SWEEP_TRIGGER_CHECK_DELAY = 36;
 const SWEEP_OVERFLOW_DELAY = 4;
 const SWEEP_TRIGGER_LOCK = 12;
@@ -5600,7 +5617,7 @@ class APU {
 
             case 0xFF20: this.nr41 = val; this.ch4.len = 64 - (val & 0x3F); break;
             case 0xFF21: this.nr42 = val; this.ch4.updateEnvelope(val); break;
-            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val); break;
+            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val, this.clk); break;
             case 0xFF23:
                 this.nr44 = val;
                 if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.clk);
@@ -6218,11 +6235,20 @@ class NoiseChannel {
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    updateFreq(val) {
+    updateFreq(val, clk = 0) {
         this.clockShift = (val >> 4) & 0xF;
         this.lfsrWidth = (val & 8) ? 1 : 0; // 0=15, 1=7
+        const reloaded = this.running && this.timer === this.getStage1();
         this.divisorCode = val & 7;
-        if (this.running) this.checkEdge(); // a different selected bit can produce an edge at once
+        // A write on the very cycle the counter ticked restarts the divider with the new period plus
+        // an offset that depends on the alignment (CGB-E); otherwise the running countdown finishes
+        // first and the new period applies from the next tick.
+        if (reloaded) {
+            this.timer = this.getStage1() + (this.divisorCode ? 2 * NOISE_RELOAD_OFFSET[(clk >> 1) & 3] : 0);
+        }
+        // Selecting a different counter bit never steps the LFSR at once (CGB-E): the edge detector
+        // just re-latches the newly selected bit.
+        if (this.running) this.prevBit = (this.counter >> this.clockShift) & 1;
     }
 
     // Cycles between counter increments

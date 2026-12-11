@@ -169,6 +169,42 @@ describe('noise channel period', () => {
     });
 });
 
+describe('noise NR43 write on a running channel', () => {
+    test('selecting a counter bit that is high does not step the LFSR at once', () => {
+        const apu = powerOn();
+        const ch4 = apu.ch4;
+        apu.writeByte(0xFF21, 0xF0);
+        apu.writeByte(0xFF22, 0x00);
+        apu.writeByte(0xFF23, 0x80);
+        ch4.step(100);
+        ch4.counter = 0x0F; // bits 0..3 high
+        ch4.prevBit = 1;
+        const lfsr = ch4.lfsr;
+        apu.writeByte(0xFF22, 0x30); // shift 3: bit 3 is high, bit 0 was high
+        assert.equal(ch4.lfsr, lfsr);
+        ch4.counter = 0x07; ch4.prevBit = 1;
+        apu.writeByte(0xFF22, 0x40); // shift 4: low bit; relatching must not produce an edge later
+        assert.equal(ch4.lfsr, lfsr);
+    });
+
+    test('a write on the tick cycle restarts the divider with the new period plus alignment offset', () => {
+        const apu = powerOn();
+        const ch4 = apu.ch4;
+        ch4.running = true; ch4.enabled = true;
+        ch4.timer = ch4.getStage1(); // just ticked
+        apu.clk = 0; // (clk >> 1) & 3 = 0 -> offset 2 units = 4 cycles
+        apu.writeByte(0xFF22, 0x02);
+        assert.equal(ch4.timer, 16 + 4);
+        ch4.timer = 3; // mid-countdown: the running countdown is kept
+        apu.writeByte(0xFF22, 0x03);
+        assert.equal(ch4.timer, 3);
+        ch4.timer = ch4.getStage1();
+        apu.clk = 4; // alignment 2 -> offset 0
+        apu.writeByte(0xFF22, 0x02);
+        assert.equal(ch4.timer, 16);
+    });
+});
+
 describe('noise 7-bit LFSR', () => {
     test('7-bit mode repeats its low 7 bits every 127 clocks', () => {
         const apu = powerOn();

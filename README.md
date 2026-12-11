@@ -62,7 +62,7 @@ node tools/fetch-test-roms.mjs
 Das Skript lädt außerdem dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite und rtc3test (Bildvergleiche
 gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/main.js`) mit einem nachgebauten DOM.
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 280 von 283); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 296 von 303: offen sind sechs Zusatzläufe für die CGB-Revision C und Blarggs `7-timing_effect`, das sich mit seiner eigenen Textausgabe überschreibt – dessen Prüfsumme prüft `tests/oam-bug-timing.test.mjs` getrennt); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 `docs.html` ist eine lokale Kopie der Pan Docs als Hardware-Referenz.

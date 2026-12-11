@@ -36,6 +36,7 @@ const SWEEP_CHECK_DELAY = 32;
 const NOISE_START_LOOKAHEAD = 4;
 const NOISE_START_LOOKAHEAD_FAST = 8;
 const NOISE_RESTART_EXTRA = 8;
+const NOISE_RELOAD_OFFSET = [2, 1, 0, 3]; // by (clk / 2) & 3, in 2-cycle units
 const SWEEP_TRIGGER_CHECK_DELAY = 36;
 const SWEEP_OVERFLOW_DELAY = 4;
 const SWEEP_TRIGGER_LOCK = 12;
@@ -760,7 +761,7 @@ export class APU {
 
             case 0xFF20: this.nr41 = val; this.ch4.len = 64 - (val & 0x3F); break;
             case 0xFF21: this.nr42 = val; this.ch4.updateEnvelope(val); break;
-            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val); break;
+            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val, this.clk); break;
             case 0xFF23:
                 this.nr44 = val;
                 if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.clk);
@@ -1378,11 +1379,20 @@ class NoiseChannel {
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    updateFreq(val) {
+    updateFreq(val, clk = 0) {
         this.clockShift = (val >> 4) & 0xF;
         this.lfsrWidth = (val & 8) ? 1 : 0; // 0=15, 1=7
+        const reloaded = this.running && this.timer === this.getStage1();
         this.divisorCode = val & 7;
-        if (this.running) this.checkEdge(); // a different selected bit can produce an edge at once
+        // A write on the very cycle the counter ticked restarts the divider with the new period plus
+        // an offset that depends on the alignment (CGB-E); otherwise the running countdown finishes
+        // first and the new period applies from the next tick.
+        if (reloaded) {
+            this.timer = this.getStage1() + (this.divisorCode ? 2 * NOISE_RELOAD_OFFSET[(clk >> 1) & 3] : 0);
+        }
+        // Selecting a different counter bit never steps the LFSR at once (CGB-E): the edge detector
+        // just re-latches the newly selected bit.
+        if (this.running) this.prevBit = (this.counter >> this.clockShift) & 1;
     }
 
     // Cycles between counter increments
