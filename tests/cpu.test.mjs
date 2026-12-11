@@ -1,0 +1,604 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { CPU } from '../js/cpu.js';
+
+// ---- helpers ----
+class FlatMMU {
+    constructor() {
+        this.mem = new Uint8Array(0x10000);
+        this.ie = 0;
+        this.io = new Uint8Array(128); // IF at io[0x0F]
+        this.cgbMode = false;
+        this.ioHandler = null;
+    }
+    readByte(a) {
+        a &= 0xFFFF;
+        if (a === 0xFFFF) return this.ie;
+        if (a === 0xFF0F) return this.io[0x0F];
+        return this.mem[a];
+    }
+    writeByte(a, v) {
+        a &= 0xFFFF; v &= 0xFF;
+        if (a === 0xFFFF) this.ie = v;
+        else if (a === 0xFF0F) this.io[0x0F] = v;
+        else this.mem[a] = v;
+    }
+    readWord(a) { return this.readByte(a) | (this.readByte(a + 1) << 8); }
+    writeWord(a, v) { this.writeByte(a, v & 0xFF); this.writeByte(a + 1, v >> 8); }
+}
+
+// CPU with `bytes` loaded at `org` (default 0x0100), PC there, SP=0xDFF0.
+function mk(bytes = [], org = 0x100) {
+    const mmu = new FlatMMU();
+    mmu.mem.set(bytes, org);
+    const cpu = new CPU(mmu);
+    cpu.a = cpu.f = cpu.b = cpu.c = cpu.d = cpu.e = cpu.h = cpu.l = 0;
+    cpu.sp = 0xDFF0;
+    cpu.pc = org;
+    return { cpu, mmu };
+}
+
+const Z = 0x80, N = 0x40, H = 0x20, C = 0x10;
+const flags = (z, n, h, c) => (z ? Z : 0) | (n ? N : 0) | (h ? H : 0) | (c ? C : 0);
+
+// ---- 8-bit ALU, exhaustive against straightforward reference formulas ----
+const aluRef = [
+    /* ADD */ (a, v) => { const r = a + v; return [r & 0xFF, flags((r & 0xFF) === 0, 0, (a & 15) + (v & 15) > 15, r > 0xFF)]; },
+    /* ADC */ (a, v, c) => { const r = a + v + c; return [r & 0xFF, flags((r & 0xFF) === 0, 0, (a & 15) + (v & 15) + c > 15, r > 0xFF)]; },
+    /* SUB */ (a, v) => { const r = a - v; return [r & 0xFF, flags((r & 0xFF) === 0, 1, (a & 15) < (v & 15), a < v)]; },
+    /* SBC */ (a, v, c) => { const r = a - v - c; return [r & 0xFF, flags((r & 0xFF) === 0, 1, (a & 15) < (v & 15) + c, a < v + c)]; },
+    /* AND */ (a, v) => { const r = a & v; return [r, flags(r === 0, 0, 1, 0)]; },
+    /* XOR */ (a, v) => { const r = a ^ v; return [r, flags(r === 0, 0, 0, 0)]; },
+    /* OR  */ (a, v) => { const r = a | v; return [r, flags(r === 0, 0, 0, 0)]; },
+    /* CP  */ (a, v) => { const r = a - v; return [a, flags((r & 0xFF) === 0, 1, (a & 15) < (v & 15), a < v)]; },
+];
+const aluNames = ['ADD', 'ADC', 'SUB', 'SBC', 'AND', 'XOR', 'OR', 'CP'];
+
+test('8-bit ALU immediate ops: result and flags for all A, n, carry-in', () => {
+    const { cpu, mmu } = mk();
+    for (let op = 0; op < 8; op++) {
+        const opcode = 0xC6 | (op << 3);
+        for (let cin = 0; cin < 2; cin++) {
+            for (let a = 0; a < 256; a++) {
+                for (let v = 0; v < 256; v++) {
+                    mmu.mem[0x100] = opcode; mmu.mem[0x101] = v;
+                    cpu.pc = 0x100; cpu.a = a; cpu.f = cin ? (C | N | H | Z) : 0;
+                    const cyc = cpu.step();
+                    const [ra, rf] = aluRef[op](a, v, cin);
+                    if (cpu.a !== ra || cpu.f !== rf || cyc !== 8 || cpu.pc !== 0x102) {
+                        assert.fail(`${aluNames[op]} a=${a} v=${v} c=${cin}: got a=${cpu.a} f=${cpu.f.toString(16)} cyc=${cyc}, want a=${ra} f=${rf.toString(16)}`);
+                    }
+                }
+            }
+        }
+    }
+});
+
+test('ALU register forms and (HL) form agree with reference, with correct timing', () => {
+    const { cpu, mmu } = mk();
+    for (let op = 0; op < 8; op++) {
+        for (let r = 0; r < 8; r++) {
+            const opcode = 0x80 | (op << 3) | r;
+            for (let t = 0; t < 200; t++) {
+                const a = (t * 37 + op) & 0xFF, v = (t * 101 + r * 7) & 0xFF, cin = t & 1;
+                cpu.pc = 0x100; mmu.mem[0x100] = opcode;
+                cpu.a = a; cpu.f = cin ? C : 0;
+                cpu.b = cpu.c = cpu.d = cpu.e = v; cpu.h = 0xC0; cpu.l = 0x12;
+                mmu.mem[0xC012] = v;
+                const operand = r === 4 ? 0xC0 : r === 5 ? 0x12 : r === 7 ? a : v;
+                const [ra, rf] = aluRef[op](a, operand, cin);
+                const cyc = cpu.step();
+                assert.equal(cpu.a, ra, `${aluNames[op]} r${r}`);
+                assert.equal(cpu.f, rf, `${aluNames[op]} r${r} flags`);
+                assert.equal(cyc, r === 6 ? 8 : 4);
+            }
+        }
+    }
+});
+
+test('INC r / DEC r: flags for all values, carry preserved', () => {
+    const { cpu, mmu } = mk();
+    for (const cin of [0, C]) {
+        for (let v = 0; v < 256; v++) {
+            mmu.mem[0x100] = 0x04; cpu.pc = 0x100; cpu.b = v; cpu.f = cin | N;
+            assert.equal(cpu.step(), 4);
+            const ri = (v + 1) & 0xFF;
+            assert.equal(cpu.b, ri);
+            assert.equal(cpu.f, flags(ri === 0, 0, (v & 15) === 15, 0) | cin);
+
+            mmu.mem[0x100] = 0x05; cpu.pc = 0x100; cpu.b = v; cpu.f = cin;
+            assert.equal(cpu.step(), 4);
+            const rd = (v - 1) & 0xFF;
+            assert.equal(cpu.b, rd);
+            assert.equal(cpu.f, flags(rd === 0, 1, (v & 15) === 0, 0) | cin);
+        }
+    }
+    // (HL) variants take 12 cycles
+    const t = mk([0x34, 0x35]);
+    t.cpu.h = 0xC0; t.cpu.l = 0x00; t.mmu.mem[0xC000] = 0xFF;
+    assert.equal(t.cpu.step(), 12);
+    assert.equal(t.mmu.mem[0xC000], 0x00);
+    assert.equal(t.cpu.f & Z, Z);
+    assert.equal(t.cpu.step(), 12);
+    assert.equal(t.mmu.mem[0xC000], 0xFF);
+});
+
+// ---- DAA ----
+function daaRef(a, f) {
+    let n = (f & N) !== 0, h = (f & H) !== 0, c = (f & C) !== 0;
+    if (!n) {
+        if (c || a > 0x99) { a += 0x60; c = true; }
+        if (h || (a & 0x0F) > 0x09) a += 0x06;
+    } else {
+        if (c) a -= 0x60;
+        if (h) a -= 0x06;
+    }
+    a &= 0xFF;
+    return [a, flags(a === 0, n, 0, c)];
+}
+
+test('DAA: all 256 A values x 16 flag combinations match reference formula', () => {
+    const { cpu, mmu } = mk();
+    for (let a = 0; a < 256; a++) {
+        for (let f = 0; f < 256; f += 0x10) {
+            mmu.mem[0x100] = 0x27; cpu.pc = 0x100; cpu.a = a; cpu.f = f;
+            assert.equal(cpu.step(), 4);
+            const [ra, rf] = daaRef(a, f);
+            assert.equal(cpu.a, ra, `DAA a=${a.toString(16)} f=${f.toString(16)}`);
+            assert.equal(cpu.f, rf, `DAA flags a=${a.toString(16)} f=${f.toString(16)}`);
+        }
+    }
+});
+
+test('DAA after ADD/SUB of BCD operands yields correct decimal result', () => {
+    const bcd = (x) => ((x / 10) | 0) * 16 + (x % 10);
+    for (let x = 0; x < 100; x++) {
+        for (let y = 0; y < 100; y++) {
+            // ADD A,n ; DAA
+            let { cpu } = mk([0xC6, bcd(y), 0x27]);
+            cpu.a = bcd(x);
+            cpu.step(); cpu.step();
+            assert.equal(cpu.a, bcd((x + y) % 100), `${x}+${y}`);
+            assert.equal(cpu.getC(), x + y >= 100);
+            // SUB n ; DAA
+            ({ cpu } = mk([0xD6, bcd(y), 0x27]));
+            cpu.a = bcd(x);
+            cpu.step(); cpu.step();
+            assert.equal(cpu.a, bcd((x - y + 100) % 100), `${x}-${y}`);
+            assert.equal(cpu.getC(), x < y);
+        }
+    }
+});
+
+// ---- 16-bit arithmetic ----
+test('ADD SP,e and LD HL,SP+e: flags from unsigned low-byte add, Z/N cleared', () => {
+    for (const sp of [0x0000, 0x000F, 0x00FF, 0x0FF8, 0x1234, 0xFFFF, 0xFFF0, 0x8001]) {
+        for (let e = 0; e < 256; e++) {
+            const sext = e < 128 ? e : e - 256;
+            const want = (sp + sext) & 0xFFFF;
+            const wf = flags(0, 0, (sp & 0xF) + (e & 0xF) > 0xF, (sp & 0xFF) + e > 0xFF);
+
+            let { cpu } = mk([0xE8, e]);
+            cpu.sp = sp; cpu.f = Z | N;
+            assert.equal(cpu.step(), 16);
+            assert.equal(cpu.sp, want);
+            assert.equal(cpu.f, wf, `ADD SP sp=${sp.toString(16)} e=${e}`);
+
+            ({ cpu } = mk([0xF8, e]));
+            cpu.sp = sp; cpu.f = Z | N;
+            assert.equal(cpu.step(), 12);
+            assert.equal(cpu.getHL(), want);
+            assert.equal(cpu.sp, sp);
+            assert.equal(cpu.f, wf, `LD HL,SP+e sp=${sp.toString(16)} e=${e}`);
+        }
+    }
+});
+
+test('ADD HL,rr: H from bit 11, C from bit 15, Z preserved, N cleared', () => {
+    const cases = [
+        [0x0FFF, 0x0001, 0x1000, H], [0xFFFF, 0x0001, 0x0000, H | C], [0x8000, 0x8000, 0x0000, C],
+        [0x1234, 0x1111, 0x2345, 0],
+    ];
+    for (const [hl, bc, res, fl] of cases) {
+        for (const z of [0, Z]) {
+            const { cpu } = mk([0x09]);
+            cpu.setHL(hl); cpu.setBC(bc); cpu.f = z | N;
+            assert.equal(cpu.step(), 8);
+            assert.equal(cpu.getHL(), res);
+            assert.equal(cpu.f, fl | z);
+        }
+    }
+});
+
+test('POP AF clears the low nibble of F; PUSH/POP round trip', () => {
+    const { cpu, mmu } = mk([0xF1, 0xC5, 0xD1]);
+    cpu.sp = 0xC000; mmu.mem[0xC000] = 0xFF; mmu.mem[0xC001] = 0x12;
+    assert.equal(cpu.step(), 12);
+    assert.equal(cpu.a, 0x12);
+    assert.equal(cpu.f, 0xF0);
+    assert.equal(cpu.sp, 0xC002);
+    cpu.setBC(0xBEEF);
+    assert.equal(cpu.step(), 16); // PUSH BC
+    assert.equal(cpu.sp, 0xC000);
+    assert.equal(mmu.mem[0xC001], 0xBE);
+    assert.equal(mmu.mem[0xC000], 0xEF);
+    assert.equal(cpu.step(), 12); // POP DE
+    assert.equal(cpu.getDE(), 0xBEEF);
+});
+
+test('rotate accumulator ops always clear Z; CB rotates set Z', () => {
+    let { cpu } = mk([0x07, 0x17, 0xCB, 0x07]);
+    cpu.a = 0x00; cpu.f = Z;
+    cpu.step();                 // RLCA of 0
+    assert.equal(cpu.f, 0);
+    cpu.a = 0x80; cpu.f = 0;
+    cpu.step();                 // RLA: A=0, C=1, Z stays 0
+    assert.equal(cpu.a, 0);
+    assert.equal(cpu.f, C);
+    cpu.a = 0; cpu.f = 0;
+    assert.equal(cpu.step(), 8); // RLC A
+    assert.equal(cpu.f, Z);
+});
+
+test('CB ops: results, flags and timings (reg 8, (HL) 16, BIT (HL) 12)', () => {
+    const { cpu, mmu } = mk();
+    const ref = (y, v, cin) => {
+        switch (y) {
+            case 0: return [((v << 1) | (v >> 7)) & 0xFF, v >> 7];
+            case 1: return [((v >> 1) | (v << 7)) & 0xFF, v & 1];
+            case 2: return [((v << 1) | cin) & 0xFF, v >> 7];
+            case 3: return [(v >> 1) | (cin << 7), v & 1];
+            case 4: return [(v << 1) & 0xFF, v >> 7];
+            case 5: return [(v >> 1) | (v & 0x80), v & 1];
+            case 6: return [((v << 4) | (v >> 4)) & 0xFF, 0];
+            default: return [v >> 1, v & 1];
+        }
+    };
+    const regs = ['b', 'c', 'd', 'e', 'h', 'l', null, 'a'];
+    for (let op = 0; op < 256; op++) {
+        const r = op & 7, y = (op >> 3) & 7, grp = op >> 6;
+        for (let t = 0; t < 32; t++) {
+            const v = (t * 73 + op) & 0xFF, cin = t & 1;
+            const fin = cin ? C : 0;
+            cpu.pc = 0x100; mmu.mem[0x100] = 0xCB; mmu.mem[0x101] = op;
+            cpu.f = fin;
+            if (r === 6) { cpu.h = 0xC1; cpu.l = 0x23; mmu.mem[0xC123] = v; }
+            else { cpu[regs[r]] = v; }
+            const cyc = cpu.step();
+            const got = r === 6 ? mmu.mem[0xC123] : cpu[regs[r]];
+            if (grp === 0) {
+                const [res, cout] = ref(y, v, cin);
+                assert.equal(got, res, `CB ${op.toString(16)}`);
+                assert.equal(cpu.f, flags(res === 0, 0, 0, cout), `CB ${op.toString(16)} flags`);
+                assert.equal(cyc, r === 6 ? 16 : 8);
+            } else if (grp === 1) {
+                assert.equal(got, v);
+                assert.equal(cpu.f, flags(((v >> y) & 1) === 0, 0, 1, 0) | fin);
+                assert.equal(cyc, r === 6 ? 12 : 8);
+            } else if (grp === 2) {
+                assert.equal(got, v & ~(1 << y));
+                assert.equal(cpu.f, fin);
+                assert.equal(cyc, r === 6 ? 16 : 8);
+            } else {
+                assert.equal(got, v | (1 << y));
+                assert.equal(cyc, r === 6 ? 16 : 8);
+            }
+            assert.equal(cpu.pc, 0x102);
+        }
+    }
+});
+
+// ---- Timing table for all base opcodes (conditional ones: condition false) ----
+// prettier-ignore
+const CYCLES = [
+    //0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F
+    4, 12, 8, 8, 4, 4, 8, 4, 20, 8, 8, 8, 4, 4, 8, 4,     // 0x
+    4, 12, 8, 8, 4, 4, 8, 4, 12, 8, 8, 8, 4, 4, 8, 4,     // 1x
+    8, 12, 8, 8, 4, 4, 8, 4, 8, 8, 8, 8, 4, 4, 8, 4,      // 2x
+    8, 12, 8, 8, 12, 12, 12, 4, 8, 8, 8, 8, 4, 4, 8, 4,   // 3x
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // 4x
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // 5x
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // 6x
+    8, 8, 8, 8, 8, 8, 4, 8, 4, 4, 4, 4, 4, 4, 8, 4,       // 7x
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // 8x
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // 9x
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // Ax
+    4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4, 4, 8, 4,       // Bx
+    8, 12, 12, 16, 12, 16, 8, 16, 8, 16, 12, 0, 12, 24, 8, 16,  // Cx
+    8, 12, 12, 0, 12, 16, 8, 16, 8, 16, 12, 0, 12, 0, 8, 16,    // Dx
+    12, 12, 8, 0, 0, 16, 8, 16, 16, 4, 16, 0, 0, 0, 8, 16,      // Ex
+    12, 12, 8, 4, 0, 16, 8, 16, 12, 8, 16, 4, 0, 0, 8, 16,      // Fx
+];
+const isConditional = (op) => (op & 0xE7) === 0x20 || (op & 0xE7) === 0xC0 || (op & 0xE7) === 0xC2 || (op & 0xE7) === 0xC4;
+
+test('base opcode timings (condition not met for conditional ops)', () => {
+    for (let op = 0; op < 256; op++) {
+        if (CYCLES[op] === 0) continue; // CB prefix and illegal opcodes
+        const { cpu, mmu } = mk([op, 0x00, 0xC0]);
+        cpu.setHL(0xC000);
+        if (isConditional(op)) {
+            const cc = (op >> 3) & 3; // NZ, Z, NC, C -> choose flags that make it false
+            cpu.f = [Z, 0, C, 0][cc];
+        }
+        assert.equal(cpu.step(), CYCLES[op], `opcode ${op.toString(16)}`);
+    }
+});
+
+test('conditional branch timings and targets when taken', () => {
+    const cases = [
+        // [opcode, f that makes the condition true, cycles]
+        [0x20, 0, 12], [0x28, Z, 12], [0x30, 0, 12], [0x38, C, 12],
+        [0xC2, 0, 16], [0xCA, Z, 16], [0xD2, 0, 16], [0xDA, C, 16],
+        [0xC4, 0, 24], [0xCC, Z, 24], [0xD4, 0, 24], [0xDC, C, 24],
+        [0xC0, 0, 20], [0xC8, Z, 20], [0xD0, 0, 20], [0xD8, C, 20],
+    ];
+    for (const [op, f, cyc] of cases) {
+        const { cpu, mmu } = mk([op, 0x10, 0x20]);
+        cpu.f = f;
+        cpu.sp = 0xC000; mmu.mem[0xC000] = 0x34; mmu.mem[0xC001] = 0x12;
+        assert.equal(cpu.step(), cyc, `opcode ${op.toString(16)}`);
+        if ((op & 0xE7) === 0x20) assert.equal(cpu.pc, 0x102 + 0x10);
+        else if ((op & 0xE7) === 0xC2) assert.equal(cpu.pc, 0x2010);
+        else if ((op & 0xE7) === 0xC4) {
+            assert.equal(cpu.pc, 0x2010);
+            assert.equal(cpu.sp, 0xBFFE);
+            assert.equal(mmu.mem[0xBFFE] | (mmu.mem[0xBFFF] << 8), 0x103);
+        } else assert.equal(cpu.pc, 0x1234);
+    }
+});
+
+test('JR backwards and PC wrap-around stay within 16 bits', () => {
+    let { cpu } = mk([0x18, 0xFE]); // JR -2 -> itself
+    assert.equal(cpu.step(), 12);
+    assert.equal(cpu.pc, 0x100);
+
+    ({ cpu } = mk([0x18, 0x05], 0xFFFE)); // JR +5 from 0x0000 after fetch -> 0x0005
+    cpu.mmu.ie = 0x05; // the mock maps 0xFFFF to IE
+    cpu.step();
+    assert.equal(cpu.pc, 0x0005);
+
+    ({ cpu } = mk([0x00], 0xFFFF)); // NOP at 0xFFFF
+    cpu.mmu.ie = 0; // 0xFFFF is IE in the mock; IE=0 is NOP
+    cpu.step();
+    assert.equal(cpu.pc, 0x0000);
+});
+
+// ---- Interrupts ----
+test('interrupt dispatch: priority, vector, IF ack, push, 20 cycles, clock', () => {
+    const vectors = [0x40, 0x48, 0x50, 0x58, 0x60];
+    for (let ifv = 1; ifv < 32; ifv++) {
+        const { cpu, mmu } = mk([0x00]);
+        cpu.ime = true; mmu.ie = 0x1F; mmu.io[0x0F] = ifv | 0xE0;
+        const t0 = cpu.clock.t;
+        assert.equal(cpu.step(), 20);
+        assert.equal(cpu.clock.t - t0, 20);
+        const bit = ifv & -ifv;
+        assert.equal(cpu.pc, vectors[Math.log2(bit)]);
+        assert.equal(mmu.io[0x0F], (ifv | 0xE0) & ~bit);
+        assert.equal(cpu.ime, false);
+        assert.equal(cpu.sp, 0xDFEE);
+        assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x100);
+    }
+    // IE masks requests
+    const { cpu, mmu } = mk([0x00]);
+    cpu.ime = true; mmu.ie = 0x04; mmu.io[0x0F] = 0x07;
+    cpu.step();
+    assert.equal(cpu.pc, 0x50);
+    assert.equal(mmu.io[0x0F], 0x03);
+});
+
+test('no dispatch with IME=0 even if requested', () => {
+    const { cpu, mmu } = mk([0x00]);
+    mmu.ie = 0x1F; mmu.io[0x0F] = 0x1F;
+    assert.equal(cpu.step(), 4);
+    assert.equal(cpu.pc, 0x101);
+    assert.equal(mmu.io[0x0F], 0x1F);
+});
+
+test('EI enables interrupts only after the following instruction', () => {
+    const { cpu, mmu } = mk([0xFB, 0x00, 0x00]); // EI; NOP; NOP
+    mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
+    cpu.step(); // EI
+    assert.equal(cpu.ime, false);
+    assert.equal(cpu.pc, 0x101);
+    assert.equal(cpu.step(), 4); // NOP still executes
+    assert.equal(cpu.pc, 0x102);
+    assert.equal(cpu.ime, true);
+    assert.equal(cpu.step(), 20); // now dispatch
+    assert.equal(cpu.pc, 0x40);
+    assert.equal(cpu.mmu.mem[0xDFEE], 0x02); // return address 0x0102
+});
+
+test('EI followed by DI never enables interrupts', () => {
+    const { cpu, mmu } = mk([0xFB, 0xF3, 0x00, 0x00]);
+    mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
+    cpu.step(); cpu.step(); cpu.step(); cpu.step();
+    assert.equal(cpu.ime, false);
+    assert.equal(cpu.pc, 0x104);
+});
+
+test('RETI enables interrupts immediately', () => {
+    const { cpu, mmu } = mk([0xD9]);
+    cpu.sp = 0xC000; mmu.mem[0xC000] = 0x00; mmu.mem[0xC001] = 0x20;
+    mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
+    assert.equal(cpu.step(), 16);
+    assert.equal(cpu.pc, 0x2000);
+    assert.equal(cpu.ime, true);
+    assert.equal(cpu.step(), 20);
+    assert.equal(cpu.pc, 0x40);
+});
+
+// ---- HALT ----
+test('HALT with IME=1: waits, then wakes and dispatches (24 cycles incl. wake-up)', () => {
+    const { cpu, mmu } = mk([0x76, 0x00]);
+    cpu.ime = true; mmu.ie = 0x04;
+    assert.equal(cpu.step(), 4);
+    assert.equal(cpu.halted, true);
+    for (let i = 0; i < 10; i++) assert.equal(cpu.step(), 4);
+    assert.equal(cpu.pc, 0x101);
+    mmu.io[0x0F] = 0x04;
+    assert.equal(cpu.step(), 24);
+    assert.equal(cpu.halted, false);
+    assert.equal(cpu.pc, 0x50);
+    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x101); // returns after HALT
+    assert.equal(mmu.io[0x0F], 0);
+});
+
+test('HALT with IME=0: wakes on IE&IF without dispatch and continues', () => {
+    const { cpu, mmu } = mk([0x76, 0x3C]); // HALT; INC A
+    mmu.ie = 0x01;
+    cpu.step();
+    assert.equal(cpu.halted, true);
+    cpu.step(); cpu.step();
+    mmu.io[0x0F] = 0x01;
+    assert.equal(cpu.step(), 4); // wake-up cycle
+    assert.equal(cpu.halted, false);
+    cpu.step(); // INC A
+    assert.equal(cpu.a, 1);
+    assert.equal(cpu.pc, 0x102);
+    assert.equal(mmu.io[0x0F], 0x01); // not acknowledged
+});
+
+test('HALT is not entered when IF is set but IE masks it', () => {
+    const { cpu, mmu } = mk([0x76, 0x3C]);
+    mmu.ie = 0x00; mmu.io[0x0F] = 0x1F;
+    cpu.step();
+    assert.equal(cpu.halted, true);
+    mmu.ie = 0x02;
+    cpu.step();
+    assert.equal(cpu.halted, false);
+});
+
+test('HALT bug: IME=0 with pending interrupt executes the next byte twice', () => {
+    const { cpu, mmu } = mk([0x76, 0x3C, 0x00]); // HALT; INC A; NOP
+    mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
+    cpu.step(); // HALT (does not halt)
+    assert.equal(cpu.halted, false);
+    cpu.step(); // INC A (PC not advanced)
+    assert.equal(cpu.pc, 0x101);
+    cpu.step(); // INC A again
+    assert.equal(cpu.a, 2);
+    assert.equal(cpu.pc, 0x102);
+});
+
+test('HALT with IME=1 and interrupt already pending services it immediately', () => {
+    const { cpu, mmu } = mk([0xFB, 0x76, 0x00]); // EI; HALT (IME becomes 1 before HALT)
+    mmu.ie = 0x01; mmu.io[0x0F] = 0x01;
+    cpu.step();
+    cpu.step();
+    assert.equal(cpu.halted, false);
+    assert.equal(cpu.step(), 20);
+    assert.equal(cpu.pc, 0x40);
+    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x102);
+});
+
+// ---- STOP / CGB speed switch ----
+test('STOP performs the CGB speed switch when armed and resets DIV', () => {
+    const { cpu, mmu } = mk([0x10, 0x00, 0x10, 0x00]);
+    let divResets = 0;
+    mmu.cgbMode = true;
+    mmu.ioHandler = { prepareSpeedSwitch: true, doubleSpeed: false, resetDiv() { divResets++; } };
+    assert.equal(cpu.step(), 4);
+    assert.equal(cpu.pc, 0x102);
+    assert.equal(mmu.ioHandler.doubleSpeed, true);
+    assert.equal(mmu.ioHandler.prepareSpeedSwitch, false);
+    cpu.step(); // not armed: no switch
+    assert.equal(mmu.ioHandler.doubleSpeed, true);
+    assert.equal(divResets, 2);
+    // DMG: no ioHandler at all is fine
+    const t = mk([0x10, 0x00]);
+    t.cpu.step();
+    assert.equal(t.cpu.pc, 0x102);
+});
+
+// ---- Misc ----
+test('LD (nn),SP and 16-bit immediates', () => {
+    const { cpu, mmu } = mk([0x31, 0x34, 0x12, 0x08, 0x00, 0xC0]);
+    assert.equal(cpu.step(), 12);
+    assert.equal(cpu.sp, 0x1234);
+    assert.equal(cpu.step(), 20);
+    assert.equal(mmu.mem[0xC000], 0x34);
+    assert.equal(mmu.mem[0xC001], 0x12);
+});
+
+test('SCF / CCF / CPL flags', () => {
+    const { cpu } = mk([0x37, 0x3F, 0x3F, 0x2F]);
+    cpu.f = Z | N | H;
+    cpu.step(); assert.equal(cpu.f, Z | C);
+    cpu.step(); assert.equal(cpu.f, Z);
+    cpu.step(); assert.equal(cpu.f, Z | C);
+    cpu.a = 0x5A;
+    cpu.step(); assert.equal(cpu.a, 0xA5); assert.equal(cpu.f, Z | N | H | C);
+});
+
+test('save/load round trip; old savestates without new fields load', () => {
+    const { cpu, mmu } = mk([0xFB, 0x76]);
+    cpu.a = 0x12; cpu.f = 0xB0; cpu.setBC(0x3456); cpu.setDE(0x789A); cpu.setHL(0xBCDE);
+    cpu.step(); // EI -> eiPending
+    const s = JSON.parse(JSON.stringify(cpu.save()));
+    const c2 = new CPU(mmu);
+    c2.load(s);
+    assert.deepEqual(c2.save(), cpu.save());
+    assert.equal(c2.eiPending, true);
+    assert.equal(c2.clock.t, 4);
+
+    const old = { a: 1, f: 0xB0, b: 0, c: 0x13, d: 0, e: 0xD8, h: 1, l: 0x4D, sp: 0xFFFE, pc: 0x100, ime: true, halted: false };
+    const c3 = new CPU(mmu);
+    c3.load(old);
+    assert.equal(c3.eiPending, false);
+    assert.equal(c3.haltBug, false);
+    assert.equal(c3.clock.t, 0);
+    assert.equal(c3.getAF(), 0x01B0);
+    assert.equal(c3.ime, true);
+});
+
+test('reset sets post-boot register values', () => {
+    const { cpu } = mk();
+    const log = console.log; console.log = () => {};
+    try {
+        cpu.reset(false);
+        assert.deepEqual([cpu.getAF(), cpu.getBC(), cpu.getDE(), cpu.getHL(), cpu.sp, cpu.pc], [0x01B0, 0x0013, 0x00D8, 0x014D, 0xFFFE, 0x100]);
+        cpu.reset(true);
+        assert.equal(cpu.a, 0x11);
+        assert.equal(cpu.clock.t, 0);
+        assert.equal(cpu.halted, false);
+    } finally { console.log = log; }
+});
+
+// ---- idle / illegal opcodes ----
+test('idle(n) equals n/4 halted steps with no pending interrupt', () => {
+    const a = mk([0x76, 0x00]); const b = mk([0x76, 0x00]);
+    a.cpu.ime = b.cpu.ime = true; a.mmu.ie = b.mmu.ie = 0x04;
+    a.cpu.step(); b.cpu.step();
+    for (let i = 0; i < 25; i++) assert.equal(a.cpu.step(), 4);
+    assert.equal(b.cpu.idle(100), 100);
+    assert.equal(b.cpu.ticks, a.cpu.ticks);
+    assert.equal(b.cpu.halted, true);
+    assert.equal(b.cpu.pc, a.cpu.pc);
+    // wakes up normally afterwards
+    b.mmu.io[0x0F] = 0x04;
+    assert.equal(b.cpu.step(), 24);
+    assert.equal(b.cpu.pc, 0x50);
+});
+
+test('illegal opcodes lock the CPU until reset()', () => {
+    for (const op of [0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD]) {
+        const { cpu, mmu } = mk([op, 0x3C, 0x3C]);
+        assert.equal(cpu.step(), 4, op.toString(16));
+        assert.equal(cpu.locked, true);
+        const pc = cpu.pc, a = cpu.a, t = cpu.ticks;
+        cpu.ime = true; mmu.ie = 0x1F; mmu.io[0x0F] = 0x1F; // even interrupts do not wake it
+        for (let i = 0; i < 10; i++) assert.equal(cpu.step(), 4);
+        assert.equal(cpu.pc, pc);
+        assert.equal(cpu.a, a);
+        assert.equal(cpu.ticks, t + 40);
+        // savestate keeps the lock
+        const c2 = new CPU(mmu); c2.load(JSON.parse(JSON.stringify(cpu.save())));
+        assert.equal(c2.locked, true);
+        assert.equal(c2.step(), 4);
+        assert.equal(c2.pc, pc);
+        const log = console.log; console.log = () => { };
+        cpu.reset(); console.log = log;
+        assert.equal(cpu.locked, false);
+    }
+});

@@ -1,0 +1,905 @@
+// Default DMG look (green LCD). Swap by editing this table or calling ppu.setDmgColors().
+// Index = shade 0 (lightest) .. 3 (darkest).
+export const DEFAULT_DMG_COLORS = [
+    [224, 248, 208],
+    [136, 192, 112],
+    [52, 104, 86],
+    [8, 24, 32]
+];
+
+// Packed pixel format for the Uint32Array view on the RGBA framebuffer.
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function pack(r, g, b) {
+    return LITTLE_ENDIAN
+        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
+        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
+}
+// 15-bit BGR555 -> packed pixel (x*255/31 scaling)
+function pack555(v) {
+    const r = ((v & 0x1F) * 255 / 31) | 0;
+    const g = (((v >> 5) & 0x1F) * 255 / 31) | 0;
+    const b = (((v >> 10) & 0x1F) * 255 / 31) | 0;
+    return pack(r, g, b);
+}
+
+const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREEZE
+
+// ---- Line timing (dots = T-cycles at single speed) ----------------------
+// Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
+// Mode 3 length follows Pan Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn
+// on the line + the per-OBJ penalty (6..11 dots, see computeMode3Len), capped at 289.
+// Set to false to get the old fixed 172/204 split (e.g. to bisect a timing regression).
+export const VARIABLE_MODE3 = true;
+const LINE_DOTS = 456;
+const MODE2_DOTS = 80;
+const MODE3_MIN = 172;
+const MODE3_MAX = 289;
+const FRAME_DOTS = 70224;
+// First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
+const LCD_ON_MODE0_DOTS = MODE2_DOTS - 4;
+// LY reads 153 only for this many dots of line 153, then 0.
+const LY153_DOTS = 4;
+// Pixel X = (dots into mode 3) - PIXEL_DOT_OFFSET - SCX%8. The first 12 dots of mode 3 are
+// the two initial tile fetches (Pan Docs footnote), then SCX%8 pixels are discarded.
+// OBJ/window FIFO stalls are not modelled in this mapping (they only lengthen mode 3).
+const PIXEL_DOT_OFFSET = 12;
+
+export class PPU {
+    constructor(mmu) {
+        this.mmu = mmu;
+
+        // Registers
+        this.lcdc = 0;
+        this.stat = 0;
+        this.scy = 0;
+        this.scx = 0;
+        this.ly = 0;
+        this.lyc = 0;
+        this.bgp = 0;
+        this.obp0 = 0;
+        this.obp1 = 0;
+        this.wy = 0;
+        this.wx = 0;
+        this.windowLine = 0;
+        this.windowEnableLatch = false;
+
+        // CGB Palettes (64 bytes each = 8 palettes x 4 colours x 2 bytes)
+        this.cgbBgPal = new Uint8Array(64);
+        this.cgbObjPal = new Uint8Array(64);
+        this.bgpi = 0; // FF68
+        this.obpi = 0; // FF6A
+
+        // Framebuffer: ImageData in the browser, plain RGBA buffer elsewhere (Node tests)
+        if (typeof ImageData !== 'undefined') {
+            this.frameBuffer = new ImageData(160, 144);
+        } else {
+            this.frameBuffer = { width: 160, height: 144, data: new Uint8ClampedArray(160 * 144 * 4) };
+        }
+        this.pix32 = new Uint32Array(this.frameBuffer.data.buffer);
+        this.canvas = (typeof document !== 'undefined') ? document.getElementById('screen') : null;
+        this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+
+        this.mode = 2;
+        this.cycles = 0;
+        this.frameComplete = false;
+        this.statLine = false; // STAT interrupt line (for rising-edge detection)
+
+        // DMG shades -> RGB (single place to change the look)
+        this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
+
+        // Precomputed packed palettes
+        this.colors32 = new Uint32Array(4);
+        this.dmgBg32 = new Uint32Array(4);
+        this.dmgObj32 = new Uint32Array(8);   // [0..3]=OBP0, [4..7]=OBP1
+        this.cgbBg32 = new Uint32Array(32);
+        this.cgbObj32 = new Uint32Array(32);
+
+        // Per-line scratch (preallocated)
+        this.bgIdx = new Uint8Array(160);     // BG colour index 0..3
+        this.bgPrio = new Uint8Array(160);    // CGB BG-attribute priority
+        this.sprDone = new Uint8Array(160);   // pixel already claimed by a sprite
+        // Sprites selected by the OAM scan of the current line (OAM index order)
+        this.spCount = 0;
+        this.spO = new Uint8Array(10);        // OAM byte offset (index * 4)
+        this.spX = new Int16Array(10);        // screen X of leftmost pixel
+        this.spRow = new Uint8Array(10);      // unflipped row within the object (0..15)
+        this.spOrder = new Uint8Array(10);    // priority order, winner first
+        this.spH16 = false;                   // object height at scan time
+        this.penOrder = new Uint8Array(10);   // scratch for computeMode3Len
+        this.penSeen = new Int16Array(10);
+
+        // Incremental line state
+        this.lineX = 0;            // pixels of the current line already drawn (0..160)
+        this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
+        this.mode3Len = MODE3_MIN; // length of the current line's mode 3
+        this.winTriggered = false; // window drawn on the current line
+        this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
+        this.lcdOnLine = false;    // first line after LCD turn-on (pseudo mode 0)
+
+        // SGB State
+        this.sgbMask = 0; // 0=Cancel, 1=Freeze, 2=Black, 3=Color0
+        this.sgbFreezeFrames = 0;
+        this.sgbPalettes = new Uint16Array(2048); // 4KB system palette memory (PAL_TRN)
+        this.sgbPalettesLoaded = false;
+        this.sgbPal = new Uint16Array(16);        // 4 palettes x 4 colours, BGR555
+        this.sgbColorEnabled = false;
+
+        this.rebuildAllPalettes();
+    }
+
+    reset() {
+        this.lcdc = 0x91;
+        this.scy = 0;
+        this.scx = 0;
+        this.ly = 0;
+        this.lyc = 0;
+        this.bgp = 0xE4;
+        this.obp0 = 0xE4;
+        this.obp1 = 0xE4;
+        this.wy = 0;
+        this.wx = 0;
+        this.windowLine = 0;
+        this.windowEnableLatch = false;
+        this.frameComplete = false;
+
+        this.bgpi = 0;
+        this.obpi = 0;
+
+        // CGB palettes start as a grayscale fallback (compat mode)
+        const grey = [0x7FFF, 0x56B5, 0x294A, 0x0000];
+        for (let i = 0; i < 8; i++) {
+            for (let c = 0; c < 4; c++) {
+                this.cgbBgPal[i * 8 + c * 2] = grey[c] & 0xFF;
+                this.cgbBgPal[i * 8 + c * 2 + 1] = grey[c] >> 8;
+                this.cgbObjPal[i * 8 + c * 2] = grey[c] & 0xFF;
+                this.cgbObjPal[i * 8 + c * 2 + 1] = grey[c] >> 8;
+            }
+        }
+
+        // SGB state
+        this.sgbMask = 0;
+        this.sgbFreezeFrames = 0;
+        this.sgbPalettes.fill(0);
+        this.sgbPalettesLoaded = false;
+        this.sgbPal.fill(0);
+        this.sgbColorEnabled = false;
+
+        this.cycles = 0;
+        this.mode = 2;
+        this.mode3Len = MODE3_MIN;
+        this.lineX = 0;
+        this.lineScx7 = 0;
+        this.winTriggered = false;
+        this.lyWrapped = false;
+        this.lcdOnLine = false;
+        this.spCount = 0;
+        this.stat = 0x80 | 2;       // writable bits clear, mode 2
+        this.statLine = false;
+        this.updateLycFlag();
+        this.updateStatLine(false);
+
+        this.rebuildAllPalettes();
+
+        // Blank screen (light shade of the DMG palette)
+        this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
+        if (this.ctx) this.renderFrame();
+    }
+
+    // ---- Palette caches ------------------------------------------------
+
+    setDmgColors(colors) {
+        this.colors = colors.map(c => c.slice());
+        this.rebuildDmgPalettes();
+    }
+
+    rebuildAllPalettes() {
+        this.rebuildDmgPalettes();
+        for (let i = 0; i < 32; i++) {
+            this.cgbBg32[i] = pack555(this.cgbBgPal[i * 2] | (this.cgbBgPal[i * 2 + 1] << 8));
+            this.cgbObj32[i] = pack555(this.cgbObjPal[i * 2] | (this.cgbObjPal[i * 2 + 1] << 8));
+        }
+    }
+
+    rebuildDmgPalettes() {
+        for (let s = 0; s < 4; s++) {
+            if (this.sgbColorEnabled) {
+                this.colors32[s] = pack555(this.sgbPal[s]);
+            } else {
+                const c = this.colors[s];
+                this.colors32[s] = pack(c[0], c[1], c[2]);
+            }
+        }
+        this.updateDmgPalette(0);
+        this.updateDmgPalette(1);
+        this.updateDmgPalette(2);
+    }
+
+    // which: 0=BGP 1=OBP0 2=OBP1
+    updateDmgPalette(which) {
+        const reg = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
+        const dst = which === 0 ? this.dmgBg32 : this.dmgObj32;
+        const off = which === 2 ? 4 : 0;
+        for (let i = 0; i < 4; i++) dst[off + i] = this.colors32[(reg >> (i * 2)) & 3];
+    }
+
+    updateCgbEntry(isObj, byteIdx) {
+        const pal = isObj ? this.cgbObjPal : this.cgbBgPal;
+        const i = byteIdx >> 1;
+        (isObj ? this.cgbObj32 : this.cgbBg32)[i] = pack555(pal[i * 2] | (pal[i * 2 + 1] << 8));
+    }
+
+    // ---- Registers ------------------------------------------------------
+
+    readByte(addr) {
+        switch (addr) {
+            case 0xFF40: return this.lcdc;
+            case 0xFF41: return this.stat | 0x80;
+            case 0xFF42: return this.scy;
+            case 0xFF43: return this.scx;
+            case 0xFF44: return this.ly;
+            case 0xFF45: return this.lyc;
+            case 0xFF47: return this.bgp;
+            case 0xFF48: return this.obp0;
+            case 0xFF49: return this.obp1;
+            case 0xFF4A: return this.wy;
+            case 0xFF4B: return this.wx;
+
+            case 0xFF68: return this.bgpi;
+            case 0xFF69: return this.cgbBgPal[this.bgpi & 0x3F];
+            case 0xFF6A: return this.obpi;
+            case 0xFF6B: return this.cgbObjPal[this.obpi & 0x3F];
+        }
+        return 0xFF;
+    }
+
+    // Registers that affect pixels call catchUp() BEFORE the new value is applied, so the
+    // part of the current line up to "now" is drawn with the old value.
+    //
+    // Timing caveat: the main loop calls step() after each whole CPU instruction, so during
+    // a write `this.cycles` still points at the START of the writing instruction, while the
+    // real write happens in its last M-cycle (typically 4..12 dots later; more if the caller
+    // batches several instructions per step()). Mid-line effects therefore land up to one
+    // instruction too far left. Fixing this needs the CPU to sync the PPU before I/O writes
+    // (outside this file); no bias is applied here, so the error is bounded and predictable.
+    writeByte(addr, val) {
+        switch (addr) {
+            case 0xFF40: {
+                if (this.mode === 3) this.catchUp();
+                const wasOn = (this.lcdc & 0x80) !== 0;
+                this.lcdc = val;
+                const isOn = (val & 0x80) !== 0;
+                if (wasOn && !isOn) {
+                    // LCD off: LY=0, mode 0, no STAT line. this.cycles now paces blank frames.
+                    this.ly = 0;
+                    this.cycles = 0;
+                    this.mode = 0;
+                    this.stat &= ~0x07;
+                    this.windowLine = 0;
+                    this.windowEnableLatch = false;
+                    this.statLine = false;
+                    this.lyWrapped = false;
+                    this.lcdOnLine = false;
+                } else if (!wasOn && isOn) {
+                    // LCD on: line 0 starts without OAM scan, reported as mode 0 (no mode-2 or
+                    // mode-0 STAT source on this pseudo mode 0), and is 4 dots shorter.
+                    this.cycles = 0;
+                    this.windowLine = 0;
+                    this.windowEnableLatch = (this.wy === 0);
+                    this.lyWrapped = false;
+                    this.lcdOnLine = true;
+                    this.mode3Len = MODE3_MIN;
+                    this.enter(0, 0);
+                }
+                break;
+            }
+            case 0xFF41:
+                this.stat = (this.stat & 0x07) | (val & 0x78);
+                this.updateStatLine(true);
+                break;
+            case 0xFF42: if (this.mode === 3) this.catchUp(); this.scy = val; break;
+            case 0xFF43: if (this.mode === 3) this.catchUp(); this.scx = val; break;
+            case 0xFF44: break;
+            case 0xFF45:
+                this.lyc = val;
+                if (this.lcdc & 0x80) {
+                    this.updateLycFlag();
+                    this.updateStatLine(true);
+                }
+                break;
+            case 0xFF47: if (this.mode === 3) this.catchUp(); this.bgp = val; this.updateDmgPalette(0); break;
+            case 0xFF48: if (this.mode === 3) this.catchUp(); this.obp0 = val; this.updateDmgPalette(1); break;
+            case 0xFF49: if (this.mode === 3) this.catchUp(); this.obp1 = val; this.updateDmgPalette(2); break;
+            case 0xFF4A: if (this.mode === 3) this.catchUp(); this.wy = val; break;
+            case 0xFF4B: if (this.mode === 3) this.catchUp(); this.wx = val; break;
+
+            case 0xFF68: this.bgpi = val; break;
+            case 0xFF69: {
+                if (this.mode === 3) this.catchUp();
+                const i = this.bgpi & 0x3F;
+                this.cgbBgPal[i] = val;
+                this.updateCgbEntry(false, i);
+                if (this.bgpi & 0x80) this.bgpi = (this.bgpi & 0x80) | ((this.bgpi + 1) & 0x3F);
+                break;
+            }
+            case 0xFF6A: this.obpi = val; break;
+            case 0xFF6B: {
+                if (this.mode === 3) this.catchUp();
+                const i = this.obpi & 0x3F;
+                this.cgbObjPal[i] = val;
+                this.updateCgbEntry(true, i);
+                if (this.obpi & 0x80) this.obpi = (this.obpi & 0x80) | ((this.obpi + 1) & 0x3F);
+                break;
+            }
+        }
+    }
+
+    // ---- STAT line ------------------------------------------------------
+
+    updateLycFlag() {
+        if (this.ly === this.lyc) this.stat |= 0x04; else this.stat &= ~0x04;
+    }
+
+    // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
+    updateStatLine(raise = true) {
+        let line = false;
+        if (this.lcdc & 0x80) {
+            const s = this.stat;
+            switch (this.mode) {
+                case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
+                case 1: line = (s & 0x10) !== 0; break;
+                case 2: line = (s & 0x20) !== 0; break;
+            }
+            if (!line && (s & 0x40) && (s & 0x04)) line = true;
+        }
+        if (line && !this.statLine && raise) this.mmu.io[0x0F] |= 2;
+        this.statLine = line;
+    }
+
+    // Set LY and mode together, then evaluate the STAT line once.
+    enter(ly, mode) {
+        this.ly = ly;
+        this.mode = mode;
+        this.stat = (this.stat & 0xFC) | mode;
+        this.updateLycFlag();
+        this.updateStatLine(true);
+    }
+
+    setMode(mode) {
+        this.mode = mode;
+        this.stat = (this.stat & 0xFC) | mode;
+        this.updateStatLine(true);
+    }
+
+    checkLYC() {
+        if (!(this.lcdc & 0x80)) return;
+        this.updateLycFlag();
+        this.updateStatLine(true);
+    }
+
+    // ---- Timing ---------------------------------------------------------
+
+    // `this.cycles` counts dots since the start of the current mode (mode 1: of the current
+    // line). With the LCD off it counts dots towards the next blank frame.
+    step(cycles) {
+        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
+            this.cycles += cycles;
+            while (this.cycles >= FRAME_DOTS) {
+                this.cycles -= FRAME_DOTS;
+                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
+                this.frameComplete = true;
+            }
+            return;
+        }
+
+        this.cycles += cycles;
+
+        for (;;) {
+            switch (this.mode) {
+                case 2: // OAM Search (80 cycles)
+                    if (this.cycles < MODE2_DOTS) return;
+                    this.cycles -= MODE2_DOTS;
+                    this.startMode3();
+                    break;
+                case 3: // Pixel Transfer (mode3Len cycles)
+                    if (this.cycles < this.mode3Len) return;
+                    this.cycles -= this.mode3Len;
+                    this.finishLine();
+                    this.setMode(0);
+                    if (this.mmu.cgbMode) this.mmu.stepHDMA(); // HBlank DMA
+                    break;
+                case 0: { // HBlank (376 - mode3Len cycles)
+                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
+                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
+                        this.cycles -= LCD_ON_MODE0_DOTS;
+                        this.lcdOnLine = false;
+                        this.startMode3();
+                        break;
+                    }
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len;
+                    if (this.cycles < len) return;
+                    this.cycles -= len;
+                    const ly = this.ly + 1;
+                    if (ly >= 144) {
+                        this.enter(ly, 1);
+                        this.mmu.io[0x0F] |= 1; // VBlank IRQ
+                        this.frameComplete = true;
+                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
+                            this.sgbMask = 0;
+                            this.sgbFreezeFrames = 0;
+                        }
+                    } else {
+                        this.enter(ly, 2);
+                        if (ly === this.wy) this.windowEnableLatch = true;
+                    }
+                    break;
+                }
+                case 1: { // VBlank (10 lines x 456)
+                    if (this.ly === 153 && !this.lyWrapped) {
+                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
+                        if (this.cycles < LY153_DOTS) return;
+                        this.lyWrapped = true;
+                        this.ly = 0;
+                        this.updateLycFlag();
+                        this.updateStatLine(true);
+                    }
+                    if (this.cycles < LINE_DOTS) return;
+                    this.cycles -= LINE_DOTS;
+                    if (this.lyWrapped) {
+                        this.lyWrapped = false;
+                        this.windowLine = 0;
+                        this.windowEnableLatch = (this.wy === 0);
+                        this.enter(0, 2);
+                    } else {
+                        this.enter(this.ly + 1, 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // T-cycles until the next mode change, LY change, STAT/VBlank request, frameComplete or
+    // HDMA step; step(n) with n <= this value triggers nothing before its final cycle, and
+    // exactly this value triggers the transition. LCD off: <= 456 (next blank-frame tick).
+    cyclesUntilNextEvent() {
+        let r;
+        if (!(this.lcdc & 0x80)) {
+            r = FRAME_DOTS - this.cycles;
+            return r >= LINE_DOTS ? LINE_DOTS : (r > 0 ? r : 1);
+        }
+        switch (this.mode) {
+            case 2: r = MODE2_DOTS - this.cycles; break;
+            case 3: r = this.mode3Len - this.cycles; break;
+            case 0: r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len) - this.cycles; break;
+            default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
+        }
+        return r > 0 ? r : 1;
+    }
+
+    // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
+    startMode3() {
+        this.setMode(3);
+        this.lineX = 0;
+        this.lineScx7 = this.scx & 7;
+        this.winTriggered = false;
+        this.scanSprites();
+        this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
+    }
+
+    // Draw the current line up to the pixel the beam has reached ("now" = this.cycles).
+    catchUp() {
+        if (this.mode !== 3) return;
+        let x = this.cycles - PIXEL_DOT_OFFSET - this.lineScx7;
+        if (x <= this.lineX) return;
+        if (x > 160) x = 160;
+        this.renderRange(this.lineX, x);
+        this.lineX = x;
+    }
+
+    // End of mode 3: draw the rest of the line, advance the window line counter.
+    finishLine() {
+        if (this.lineX < 160) this.renderRange(this.lineX, 160);
+        this.lineX = 160;
+        if (this.winTriggered) this.windowLine++;
+    }
+
+    // OAM scan: first 10 objects on this line in OAM order, plus priority order.
+    scanSprites() {
+        const oam = this.mmu.oam;
+        const y = this.ly;
+        const h16 = (this.lcdc & 0x04) !== 0;
+        const height = h16 ? 16 : 8;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow, order = this.spOrder;
+        let count = 0;
+        for (let i = 0; i < 40 && count < 10; i++) {
+            const o = i << 2;
+            const sy = oam[o] - 16;
+            if (y < sy || y >= sy + height) continue;
+            spO[count] = o;
+            spX[count] = oam[o + 1] - 8;
+            spRow[count] = y - sy;
+            order[count] = count;
+            count++;
+        }
+        this.spCount = count;
+        this.spH16 = h16;
+        if (count === 0) return;
+        this.sprDone.fill(0);
+
+        // Priority order, winner first. Entries are already in OAM index order.
+        // CGB (OPRI bit0 = 0): OAM index. DMG / OPRI=1: smaller X, then OAM index.
+        if (!this.mmu.cgbMode || (this.mmu.opri & 1)) {
+            for (let i = 1; i < count; i++) {
+                const v = order[i];
+                const vx = spX[v];
+                let j = i - 1;
+                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
+                order[j + 1] = v;
+            }
+        }
+    }
+
+    // Pan Docs "Mode 3 length" approximation (registers as at the start of mode 3).
+    computeMode3Len() {
+        let len = MODE3_MIN + this.lineScx7;
+        const lcdc = this.lcdc;
+        const wx = this.wx;
+        let winStart = 999;
+        if ((lcdc & 0x20) && this.windowEnableLatch && wx <= 166) {
+            len += 6;
+            winStart = wx < 7 ? 0 : wx - 7;
+        }
+        const count = this.spCount;
+        if (count && (lcdc & 0x02)) {
+            // objects in X order (insertion sort of <= 10 entries)
+            const spX = this.spX, ord = this.penOrder, seen = this.penSeen;
+            for (let i = 0; i < count; i++) {
+                let j = i - 1;
+                while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
+                ord[j + 1] = i;
+            }
+            let nSeen = 0;
+            const scx = this.scx;
+            for (let k = 0; k < count; k++) {
+                const x = spX[ord[k]];       // screen X of the leftmost pixel (-8..247)
+                if (x >= 160) continue;      // OAM X >= 168: not drawn, no penalty
+                if (x === -8) { len += 11; continue; }
+                let key, rem;
+                if (x >= winStart) {
+                    const c = x - wx + 7;    // window coordinate
+                    key = 0x100 | ((c >> 3) & 0xFF);
+                    rem = 7 - (c & 7);
+                } else {
+                    const c = x + scx;       // background coordinate (may be < 0 near x=0)
+                    key = (c >> 3) & 0xFF;
+                    rem = 7 - (c & 7);
+                }
+                let dup = false;
+                for (let s = 0; s < nSeen; s++) if (seen[s] === key) { dup = true; break; }
+                if (!dup) {
+                    seen[nSeen++] = key;
+                    if (rem > 2) len += rem - 2;
+                }
+                len += 6;
+            }
+        }
+        return len > MODE3_MAX ? MODE3_MAX : len;
+    }
+
+    // ---- SGB hooks ------------------------------------------------------
+
+    setSgbMask(mode) {
+        this.sgbMask = mode & 3;
+        this.sgbFreezeFrames = 0;
+    }
+
+    // PAL_TRN: capture 4KB of tile data currently in VRAM as system palette memory.
+    sgbPaletteTransfer() {
+        const vram = this.mmu.vram;
+        const base = (this.lcdc & 0x10) ? 0x0000 : 0x0800;
+        for (let i = 0; i < 2048; i++) {
+            this.sgbPalettes[i] = vram[base + i * 2] | (vram[base + i * 2 + 1] << 8);
+        }
+        this.sgbPalettesLoaded = true;
+    }
+
+    // Set SGB palette idx (0..3) to four BGR555 colours. Only palette 0 is used for display
+    // (no attribute files), applied to the whole DMG screen.
+    setSgbPalette(idx, colors) {
+        if (!colors || idx < 0 || idx > 3) return;
+        for (let i = 0; i < 4; i++) this.sgbPal[idx * 4 + i] = colors[i] & 0x7FFF;
+        this.sgbColorEnabled = true;
+        this.rebuildDmgPalettes();
+    }
+
+    // PAL_SET: pick four palettes out of the system palette memory
+    sgbPaletteSet(ids) {
+        if (!this.sgbPalettesLoaded) return;
+        for (let p = 0; p < 4; p++) {
+            const base = (ids[p] & 0x1FF) * 4;
+            this.setSgbPalette(p, [this.sgbPalettes[base], this.sgbPalettes[base + 1],
+                this.sgbPalettes[base + 2], this.sgbPalettes[base + 3]]);
+        }
+    }
+
+    // ---- Rendering ------------------------------------------------------
+
+    // Draw pixels [x0, x1) of the current line with the current register values.
+    renderRange(x0, x1) {
+        // Window state must advance even when the SGB mask hides the picture.
+        const winStart = this.windowStartIn(x0, x1);
+        const mask = this.sgbMask;
+        if (mask === 1) return; // Freeze: keep previous frame
+        if (mask === 2 || mask === 3) {
+            const base = this.ly * 160;
+            this.pix32.fill(mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255), base + x0, base + x1);
+            return;
+        }
+        this.renderBackground(x0, x1, winStart);
+        this.renderSprites(x0, x1);
+    }
+
+    // First pixel in [x0, x1) that shows the window (x1 if none). The window starts when the
+    // beam reaches WX-7 while it is enabled; once started on a line it may be switched off
+    // and on again (LCDC bit 5) and resumes at the same window coordinates.
+    windowStartIn(x0, x1) {
+        const wx = this.wx;
+        if (!(this.lcdc & 0x20) || wx > 166 || !this.windowEnableLatch) return x1;
+        const start = wx < 7 ? 0 : wx - 7;
+        if (start >= x1) return x1;
+        if (start < x0) {
+            if (!this.winTriggered) return x1; // enabled after WX was passed: not this line
+            return x0;
+        }
+        this.winTriggered = true;
+        return start;
+    }
+
+    renderBackground(x0 = 0, x1 = 160, winStart = this.windowStartIn(x0, x1)) {
+        const mmu = this.mmu;
+        const vram = mmu.vram;
+        const cgb = !!mmu.cgbMode;
+        const lcdc = this.lcdc;
+        const y = this.ly;
+        const out = this.pix32;
+        const lineBase = y * 160;
+        const bgIdx = this.bgIdx;
+        const bgPrio = this.bgPrio;
+        const wx = this.wx;
+        const winY = this.windowLine;
+
+        // DMG with BG/window disabled: blank of shade 0
+        if (!cgb && !(lcdc & 0x01)) {
+            out.fill(this.colors32[0], lineBase + x0, lineBase + x1);
+            bgIdx.fill(0, x0, x1);
+            bgPrio.fill(0, x0, x1);
+            return;
+        }
+
+        const pal32 = cgb ? this.cgbBg32 : this.dmgBg32;
+        const signed = !(lcdc & 0x10);
+
+        // Segment 1: background [x0, winStart); Segment 2: window [winStart, x1)
+        for (let seg = 0; seg < 2; seg++) {
+            let x, xe, coordX0, mapBase, rowOff, fineY;
+            if (seg === 0) {
+                x = x0; xe = winStart;
+                coordX0 = this.scx;
+                mapBase = (lcdc & 0x08) ? 0x1C00 : 0x1800;
+                const yy = y + this.scy;
+                rowOff = ((yy >> 3) & 0x1F) << 5;
+                fineY = yy & 7;
+            } else {
+                x = winStart; xe = x1;
+                coordX0 = 7 - wx;
+                mapBase = (lcdc & 0x40) ? 0x1C00 : 0x1800;
+                rowOff = ((winY >> 3) & 0x1F) << 5;
+                fineY = winY & 7;
+            }
+
+            while (x < xe) {
+                const cx = coordX0 + x;
+                const fx = cx & 7;
+                let n = 8 - fx;
+                if (n > xe - x) n = xe - x;
+                const mapOff = mapBase + rowOff + ((cx >> 3) & 0x1F);
+                let tileId = vram[mapOff];
+                let ty = fineY, bankOff = 0, palBase = 0, xFlip = false, prio = 0;
+                if (cgb) {
+                    const attr = vram[mapOff + 0x2000];
+                    palBase = (attr & 7) << 2;
+                    bankOff = (attr & 0x08) ? 0x2000 : 0;
+                    xFlip = (attr & 0x20) !== 0;
+                    if (attr & 0x40) ty = 7 - ty;
+                    prio = (attr & 0x80) ? 1 : 0;
+                }
+                if (signed && tileId > 127) tileId -= 256;
+                const tOff = (signed ? 0x1000 : 0) + tileId * 16 + ty * 2 + bankOff;
+                const b1 = vram[tOff];
+                const b2 = vram[tOff + 1];
+                for (let i = 0; i < n; i++) {
+                    const bit = xFlip ? (fx + i) : (7 - fx - i);
+                    const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+                    bgIdx[x] = col;
+                    bgPrio[x] = prio;
+                    out[lineBase + x] = pal32[palBase + col];
+                    x++;
+                }
+            }
+        }
+    }
+
+    // Objects selected by scanSprites(), clipped to pixels [x0, x1). Tile number, attributes
+    // and tile data are read now (current OAM/VRAM/palettes); LCDC bit 1 is checked per range.
+    renderSprites(x0 = 0, x1 = 160) {
+        const lcdc = this.lcdc;
+        const count = this.spCount;
+        if (!(lcdc & 0x02) || count === 0) return;
+
+        const mmu = this.mmu;
+        const oam = mmu.oam;
+        const vram = mmu.vram;
+        const cgb = !!mmu.cgbMode;
+        const h16 = this.spH16;
+        const height = h16 ? 16 : 8;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow, order = this.spOrder;
+
+        // Resolve per pixel: first sprite in priority order with an opaque pixel wins,
+        // then BG priority is applied to that winner only. sprDone is cleared per line.
+        const out = this.pix32;
+        const lineBase = this.ly * 160;
+        const bgIdx = this.bgIdx, bgPrio = this.bgPrio, done = this.sprDone;
+        const masterPrio = cgb && !(lcdc & 0x01); // CGB: BG loses all priority
+        const obj32 = cgb ? this.cgbObj32 : this.dmgObj32;
+
+        for (let k = 0; k < count; k++) {
+            const s = order[k];
+            const sx0 = spX[s];
+            if (sx0 >= x1 || sx0 + 8 <= x0) continue;
+            const o = spO[s];
+            const attr = oam[o + 3];
+            let py = spRow[s];
+            if (attr & 0x40) py = height - 1 - py;
+            let t = oam[o + 2];
+            if (h16) t &= 0xFE;
+            if (py >= 8) { py -= 8; t += 1; }
+            const addr = ((cgb && (attr & 0x08)) ? 0x2000 : 0) + t * 16 + py * 2;
+            const b1 = vram[addr], b2 = vram[addr + 1];
+            const xFlip = (attr & 0x20) !== 0;
+            const behind = (attr & 0x80) !== 0;
+            const palBase = cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0);
+            const pe = x1 - sx0 < 8 ? x1 - sx0 : 8;
+            for (let px = x0 > sx0 ? x0 - sx0 : 0; px < pe; px++) {
+                const sx = sx0 + px;
+                if (done[sx]) continue;
+                const bit = xFlip ? px : (7 - px);
+                const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+                if (col === 0) continue;
+                done[sx] = 1;
+                if (!masterPrio && bgIdx[sx] !== 0 && (bgPrio[sx] || behind)) continue;
+                out[lineBase + sx] = obj32[palBase + col];
+            }
+        }
+    }
+
+    renderFrame() {
+        if (this.ctx) this.ctx.putImageData(this.frameBuffer, 0, 0);
+    }
+
+    // ---- Save states ----------------------------------------------------
+
+    save() {
+        return {
+            lcdc: this.lcdc,
+            stat: this.stat,
+            scy: this.scy,
+            scx: this.scx,
+            ly: this.ly,
+            lyc: this.lyc,
+            bgp: this.bgp,
+            obp0: this.obp0,
+            obp1: this.obp1,
+            wy: this.wy,
+            wx: this.wx,
+            cgbBgPal: Array.from(this.cgbBgPal),
+            cgbObjPal: Array.from(this.cgbObjPal),
+            bgpi: this.bgpi,
+            obpi: this.obpi,
+            mode: this.mode,
+            cycles: this.cycles,
+            frameComplete: this.frameComplete,
+            statLine: this.statLine,
+            windowLine: this.windowLine,
+            windowEnableLatch: this.windowEnableLatch,
+            sgbMask: this.sgbMask,
+            sgbFreezeFrames: this.sgbFreezeFrames,
+            sgbColorEnabled: this.sgbColorEnabled,
+            sgbPal: Array.from(this.sgbPal),
+            sgbPalettesLoaded: this.sgbPalettesLoaded,
+            sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
+            // incremental line state (absent in older states)
+            mode3Len: this.mode3Len,
+            lineX: this.lineX,
+            lineScx7: this.lineScx7,
+            winTriggered: this.winTriggered,
+            lyWrapped: this.lyWrapped,
+            lcdOnLine: this.lcdOnLine,
+            spH16: this.spH16,
+            spO: Array.from(this.spO.subarray(0, this.spCount)),
+            spX: Array.from(this.spX.subarray(0, this.spCount)),
+            spRow: Array.from(this.spRow.subarray(0, this.spCount)),
+            spOrder: Array.from(this.spOrder.subarray(0, this.spCount)),
+            // pixels of a partly drawn line (not otherwise part of the state)
+            linePixels: (this.mode === 3 && this.lineX > 0 && this.ly < 144)
+                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + this.lineX)) : null
+        };
+    }
+
+    load(data) {
+        if (!data) return;
+        this.lcdc = data.lcdc ?? 0;
+        this.stat = data.stat ?? 0;
+        this.scy = data.scy ?? 0;
+        this.scx = data.scx ?? 0;
+        this.ly = data.ly ?? 0;
+        this.lyc = data.lyc ?? 0;
+        this.bgp = data.bgp ?? 0;
+        this.obp0 = data.obp0 ?? 0;
+        this.obp1 = data.obp1 ?? 0;
+        this.wy = data.wy ?? 0;
+        this.wx = data.wx ?? 0;
+        if (data.cgbBgPal) this.cgbBgPal.set(data.cgbBgPal.slice(0, 64));
+        if (data.cgbObjPal) this.cgbObjPal.set(data.cgbObjPal.slice(0, 64));
+        this.bgpi = data.bgpi ?? 0;
+        this.obpi = data.obpi ?? 0;
+        this.mode = data.mode ?? 2;
+        this.cycles = data.cycles ?? 0;
+        this.frameComplete = !!data.frameComplete;
+        this.windowLine = data.windowLine || 0;
+        this.windowEnableLatch = !!data.windowEnableLatch;
+        this.sgbMask = data.sgbMask || 0;
+        this.sgbFreezeFrames = data.sgbFreezeFrames || 0;
+        this.sgbColorEnabled = !!data.sgbColorEnabled;
+        this.sgbPal.fill(0);
+        if (data.sgbPal) this.sgbPal.set(data.sgbPal.slice(0, 16));
+        this.sgbPalettes.fill(0);
+        this.sgbPalettesLoaded = !!(data.sgbPalettesLoaded && data.sgbPalettes);
+        if (this.sgbPalettesLoaded) this.sgbPalettes.set(data.sgbPalettes.slice(0, 2048));
+
+        this.rebuildAllPalettes();
+
+        this.lyWrapped = !!data.lyWrapped;
+        this.lcdOnLine = !!data.lcdOnLine;
+        if (typeof data.mode3Len === 'number') {
+            this.mode3Len = data.mode3Len;
+            this.lineX = data.lineX || 0;
+            this.lineScx7 = data.lineScx7 || 0;
+            this.winTriggered = !!data.winTriggered;
+            this.spH16 = !!data.spH16;
+            const n = Math.min(10, (data.spO && data.spO.length) || 0);
+            this.spCount = n;
+            if (n) {
+                this.spO.set(data.spO.slice(0, n));
+                this.spX.set(data.spX.slice(0, n));
+                this.spRow.set(data.spRow.slice(0, n));
+                this.spOrder.set(data.spOrder.slice(0, n));
+            }
+            this.sprDone.fill(0);
+            if (this.mode === 3 && this.lineX > 0 && data.linePixels && this.ly < 144) {
+                this.pix32.set(data.linePixels.slice(0, this.lineX), this.ly * 160);
+            }
+        } else {
+            // Old state: it was timed with the fixed 172/204 split; finish this line that way.
+            this.mode3Len = MODE3_MIN;
+            this.lineX = 0;
+            this.lineScx7 = this.scx & 7;
+            this.winTriggered = false;
+            this.spCount = 0;
+            if (this.mode === 3 && this.ly < 144) this.scanSprites();
+        }
+
+        // Restore STAT line state without raising a spurious interrupt
+        if (typeof data.statLine === 'boolean') this.statLine = data.statLine;
+        else this.updateStatLine(false);
+    }
+}

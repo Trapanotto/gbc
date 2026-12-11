@@ -1,0 +1,467 @@
+// Joypad (FF00), serial port (FF01/FF02), timer (FF04-FF07), gamepad polling
+// and CGB speed switch (FF4D).
+
+// TIMA is clocked by the falling edge of one bit of the internal 16-bit
+// divider counter, selected by TAC bits 0-1 (00: 4096 Hz, 01: 262144 Hz,
+// 10: 65536 Hz, 11: 16384 Hz at the normal-speed CPU clock).
+const TAC_BIT = [9, 3, 5, 7];
+
+// Serial transfer length in CPU T-cycles (8 bits). The bit clock is 8192 Hz
+// normally and 262144 Hz with the CGB fast clock; both are expressed in CPU
+// cycles, so they are the same in double-speed mode (the clock doubles too).
+const SERIAL_CYCLES_NORMAL = 4096;
+const SERIAL_CYCLES_FAST = 128;
+const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
+
+const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
+
+const KEY_MAP = {
+    'ArrowRight': 'right', 'ArrowLeft': 'left', 'ArrowUp': 'up', 'ArrowDown': 'down',
+    'z': 'b', 'Z': 'b', 'y': 'b', 'Y': 'b', 's': 'b', 'S': 'b',
+    'x': 'a', 'X': 'a', 'a': 'a', 'A': 'a',
+    'Enter': 'start', 'Shift': 'select'
+};
+
+export class IO {
+    constructor(cpu, mmu, sgb) {
+        this.cpu = cpu;
+        this.mmu = mmu;
+        this.sgb = sgb; // SGB
+
+        // Joypad: P1 select lines (bits 4-5, active low) as last written.
+        this.joypadState = 0xFF;
+        this.buttons = {
+            right: false, left: false, up: false, down: false,
+            a: false, b: false, select: false, start: false
+        };
+
+        // Timer
+        this.divCounter = 0; // internal 16-bit counter; DIV (FF04) is its upper byte
+        this.tima = 0;       // FF05
+        this.tma = 0;        // FF06
+        this.tac = 0;        // FF07 (3 bits)
+        // TIMA overflow delay: T-cycles until TMA is loaded and IF bit 2 is
+        // requested (0 = no overflow pending). While > 0, TIMA reads 00.
+        this.reloadDelay = 0;
+
+        // Serial port
+        this.sb = 0;            // FF01
+        this.sc = 0;            // FF02 bits 7, 1, 0 as written
+        this.serialCycles = 0;  // T-cycles left in a running internal-clock transfer (0 = none)
+        this.onSerialByte = null; // (byte) => void, called when a transfer starts being clocked out
+        this.serialIn = null;     // () => byte shifted in; null = no partner (0xFF)
+
+        // Joypad sources: which sources (keys, touch, gamepad) hold each button.
+        this.holders = {};
+        for (const n of BUTTON_NAMES) this.holders[n] = new Set();
+        this.padMask = 0; // last polled gamepad state, bit i = BUTTON_NAMES[i]
+
+        // CGB Speed (KEY1)
+        this.prepareSpeedSwitch = false;
+        this.doubleSpeed = false;
+
+        if (typeof document !== 'undefined') this.bindEvents();
+    }
+
+    // Set a button's state on behalf of `source` (keyboard key, 'touch',
+    // 'gamepad', ...). A button stays down until every source holding it has
+    // released it. The joypad interrupt is requested on a released -> pressed
+    // transition when the button's group is currently selected in P1.
+    setButton(name, pressed, source = 'default') {
+        const set = this.holders[name];
+        if (!set) return;
+        const was = this.buttons[name];
+        if (pressed) set.add(source); else set.delete(source);
+        const now = set.size > 0;
+        this.buttons[name] = now;
+        if (now && !was) {
+            const bit = (this.joypadState & ((name === 'a' || name === 'b' || name === 'select' || name === 'start') ? 0x20 : 0x10));
+            if (bit === 0) this.mmu.io[0x0F] |= 0x10;
+        }
+    }
+
+    // Poll the first connected gamepad (call once per animation frame).
+    pollGamepad() {
+        const nav = globalThis.navigator;
+        if (!nav || typeof nav.getGamepads !== 'function') return;
+        const pads = nav.getGamepads();
+        let pad = null;
+        if (pads) {
+            for (let i = 0; i < pads.length; i++) {
+                const p = pads[i];
+                if (p && p.connected !== false) {
+                    if (p.mapping === 'standard') { pad = p; break; }
+                    if (!pad) pad = p;
+                }
+            }
+        }
+        let mask = 0;
+        if (pad) {
+            const b = pad.buttons, ax = pad.axes;
+            const on = (k) => { const x = b[k]; return x !== undefined && x !== null && (x.pressed === true || x === true); };
+            const x = ax && ax.length > 0 ? ax[0] : 0;
+            const y = ax && ax.length > 1 ? ax[1] : 0;
+            if (on(15) || x > 0.5) mask |= 1;   // right
+            if (on(14) || x < -0.5) mask |= 2;  // left
+            if (on(12) || y < -0.5) mask |= 4;  // up
+            if (on(13) || y > 0.5) mask |= 8;   // down
+            if (on(0) || on(3)) mask |= 16;     // a
+            if (on(1) || on(2)) mask |= 32;     // b
+            if (on(8)) mask |= 64;              // select
+            if (on(9)) mask |= 128;             // start
+        }
+        const diff = mask ^ this.padMask;
+        if (diff === 0) return;
+        this.padMask = mask;
+        for (let i = 0; i < 8; i++) {
+            if (diff & (1 << i)) this.setButton(BUTTON_NAMES[i], (mask & (1 << i)) !== 0, 'gamepad');
+        }
+    }
+
+    bindEvents() {
+        document.addEventListener('keydown', (e) => {
+            const key = KEY_MAP[e.key];
+            if (key) {
+                e.preventDefault(); // Prevent scrolling
+                this.setButton(key, true, 'key:' + e.key);
+            }
+        });
+
+        document.addEventListener('keyup', (e) => {
+            const key = KEY_MAP[e.key];
+            if (key) {
+                e.preventDefault();
+                this.setButton(key, false, 'key:' + e.key);
+            }
+        });
+
+        // Touch bindings for mobile gamepad
+        // Non-Directional Buttons (Click/Tap style)
+        const actionBtns = {
+            'btn-a': 'a', 'btn-b': 'b', 'btn-start': 'start', 'btn-select': 'select'
+        };
+
+        Object.entries(actionBtns).forEach(([id, key]) => {
+            const btn = document.getElementById(id);
+            if (btn) {
+                const handlePress = (e) => {
+                    e.preventDefault();
+                    this.setButton(key, true, 'touch');
+                    btn.classList.add('active');
+                };
+                const handleRelease = (e) => {
+                    e.preventDefault();
+                    this.setButton(key, false, 'touch');
+                    btn.classList.remove('active');
+                };
+                btn.addEventListener('touchstart', handlePress, { passive: false });
+                btn.addEventListener('touchend', handleRelease, { passive: false });
+                btn.addEventListener('touchcancel', handleRelease, { passive: false });
+                btn.addEventListener('mousedown', handlePress);
+                btn.addEventListener('mouseup', handleRelease);
+                btn.addEventListener('mouseleave', handleRelease);
+            }
+        });
+
+        // Directional Buttons (Touch & Drag / Multi-touch style)
+        const dpadIds = { 'btn-up': 'up', 'btn-down': 'down', 'btn-left': 'left', 'btn-right': 'right' };
+        const dpadContainer = document.querySelector('.dpad');
+
+        if (dpadContainer) {
+            const handleDpad = (e) => {
+                e.preventDefault();
+                const next = { up: false, down: false, left: false, right: false };
+
+                // Check all active touches against each button
+                const touches = e.touches;
+                for (const id of Object.keys(dpadIds)) {
+                    const el = document.getElementById(id);
+                    if (!el) continue;
+                    const rect = el.getBoundingClientRect();
+                    // Expand rect slightly for better "diagonal" feel between buttons
+                    const buffer = 10;
+                    let hit = false;
+                    for (let i = 0; i < touches.length; i++) {
+                        const x = touches[i].clientX;
+                        const y = touches[i].clientY;
+                        if (x >= rect.left - buffer && x <= rect.right + buffer &&
+                            y >= rect.top - buffer && y <= rect.bottom + buffer) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) next[dpadIds[id]] = true;
+                    el.classList.toggle('active', hit);
+                }
+
+                for (const key of Object.keys(next)) this.setButton(key, next[key], 'touch');
+            };
+
+            dpadContainer.addEventListener('touchstart', handleDpad, { passive: false });
+            dpadContainer.addEventListener('touchmove', handleDpad, { passive: false });
+            dpadContainer.addEventListener('touchend', handleDpad, { passive: false });
+            dpadContainer.addEventListener('touchcancel', handleDpad, { passive: false });
+        }
+    }
+
+    reset() {
+        this.joypadState = 0xFF;
+        this.divCounter = 0;
+        this.tima = 0;
+        this.tma = 0;
+        this.tac = 0;
+        this.reloadDelay = 0;
+        this.sb = 0;
+        this.sc = 0;
+        this.serialCycles = 0;
+        this.prepareSpeedSwitch = false;
+        this.doubleSpeed = false;
+        if (this.sgb) this.sgb.reset();
+    }
+
+    // Kept for compatibility: unconditionally requests the joypad interrupt.
+    updateJoypadInt() {
+        this.mmu.io[0x0F] |= 0x10;
+    }
+
+    readJoypad() {
+        const selectAction = (this.joypadState & 0x20) === 0;
+        const selectDirection = (this.joypadState & 0x10) === 0;
+        const btn = this.buttons;
+
+        let out = 0x0F;
+
+        if (selectAction) {
+            if (btn.a) out &= ~0x01;
+            if (btn.b) out &= ~0x02;
+            if (btn.select) out &= ~0x04;
+            if (btn.start) out &= ~0x08;
+        }
+
+        if (selectDirection) {
+            if (btn.right) out &= ~0x01;
+            if (btn.left) out &= ~0x02;
+            if (btn.up) out &= ~0x04;
+            if (btn.down) out &= ~0x08;
+        }
+
+        // Bits 6-7 are unused and read as 1.
+        return 0xC0 | (this.joypadState & 0x30) | out;
+    }
+
+    writeJoypad(val) {
+        const old = this.joypadState;
+        this.joypadState = (val & 0x30) | 0xCF;
+        // Newly selecting a group (select line goes low) in which a button is
+        // already held pulls an input line low: joypad interrupt.
+        const newly = old & ~this.joypadState; // select lines that went 1 -> 0
+        if (newly !== 0) {
+            const b = this.buttons;
+            if (((newly & 0x20) && (b.a || b.b || b.select || b.start)) ||
+                ((newly & 0x10) && (b.right || b.left || b.up || b.down))) {
+                this.mmu.io[0x0F] |= 0x10;
+            }
+        }
+
+        // Pass to SGB
+        if (this.sgb) this.sgb.handleJoypadWrite(val);
+    }
+
+    // ---- Timer ----
+
+    // Selected divider bit is currently 1 and the timer is enabled.
+    timerSignal() {
+        return (this.tac & 0x04) !== 0 && ((this.divCounter >> TAC_BIT[this.tac & 3]) & 1) !== 0;
+    }
+
+    // TIMA overflow: it reads 00 for 4 T-cycles, then TMA is loaded and IF bit 2
+    // is requested (see timerAdvance). Edges during the delay are ignored.
+    //
+    // Granularity: updateTimers() is called once per instruction, so CPU
+    // accesses can only observe the delay at instruction boundaries. A TIMA
+    // write while reloadDelay > 0 cancels the reload and interrupt; the
+    // hardware quirk that a TIMA write on the exact reload cycle is ignored (TMA
+    // wins) cannot be distinguished at this granularity and is not modelled.
+    // A TMA write while the reload is pending is picked up, since TMA is read
+    // when the reload happens.
+    incrementTima() {
+        if (this.reloadDelay > 0) return;
+        if (this.tima === 0xFF) {
+            this.tima = 0;
+            this.reloadDelay = 4;
+        } else {
+            this.tima++;
+        }
+    }
+
+    // Writing DIV (or executing STOP) clears the whole internal counter. If
+    // the selected bit was 1 this is a falling edge and TIMA ticks.
+    resetDiv() {
+        if (this.timerSignal()) this.incrementTima();
+        this.divCounter = 0;
+    }
+
+    writeTac(val) {
+        const before = this.timerSignal();
+        this.tac = val & 0x07;
+        // Disabling the timer or switching to a bit that is 0 while the old
+        // signal was 1 produces a falling edge (DMG behaviour).
+        if (before && !this.timerSignal()) this.incrementTima();
+    }
+
+    // Advance the divider and serial clock by `cycles` CPU T-cycles. Exact for
+    // any `cycles`: one call of n equals n/4 calls of 4.
+    updateTimers(cycles) {
+        const old = this.divCounter;
+        this.divCounter = (old + cycles) & 0xFFFF;
+        if (this.serialCycles > 0) this.advanceSerial(cycles);
+        if (this.reloadDelay > 0 || (this.tac & 0x04) !== 0) this.timerAdvance(old, cycles);
+    }
+
+    // Timer part of updateTimers. `old` is the divider value before the call.
+    timerAdvance(old, cycles) {
+        let pos = 0; // cycle offset up to which edges are ignored (reload delay)
+        if (this.reloadDelay > 0) {
+            if (cycles < this.reloadDelay) { this.reloadDelay -= cycles; return; }
+            pos = this.reloadDelay;
+            this.reloadDelay = 0;
+            this.tima = this.tma;
+            this.mmu.io[0x0F] |= 0x04;
+        }
+        if ((this.tac & 0x04) === 0) return;
+
+        // Falling edges of the selected bit occur whenever the counter reaches
+        // a multiple of `period` (which divides 65536, so wrap is harmless).
+        const period = 2 << TAC_BIT[this.tac & 3];
+        let e = period - (old & (period - 1)); // offset of the first edge, 1..period
+        if (e <= pos) e += period * (((pos - e) / period | 0) + 1);
+        if (e > cycles) return;
+        const ticks = ((cycles - e) / period | 0) + 1;
+        if (this.tima + ticks <= 0xFF) { this.tima += ticks; return; }
+
+        while (e <= cycles) {
+            if (this.tima === 0xFF) {
+                this.tima = 0;
+                const reloadAt = e + 4;
+                if (reloadAt > cycles) { this.reloadDelay = reloadAt - cycles; return; }
+                this.tima = this.tma;
+                this.mmu.io[0x0F] |= 0x04;
+                e += period; // the next edge is >= 16 cycles later, i.e. after the reload
+            } else {
+                this.tima++;
+                e += period;
+            }
+        }
+    }
+
+    // ---- Serial ----
+
+    get cgb() { return !!this.mmu.cgbMode; }
+
+    writeSC(val) {
+        const cgb = this.cgb;
+        this.sc = val & (cgb ? 0x83 : 0x81);
+        if ((this.sc & 0x81) === 0x81) {
+            // Internal clock: the byte in SB starts being shifted out.
+            this.serialCycles = (cgb && (this.sc & 0x02)) ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            if (this.onSerialByte) this.onSerialByte(this.sb);
+        } else {
+            // Start bit clear aborts; external clock waits for a partner forever.
+            this.serialCycles = 0;
+        }
+    }
+
+    advanceSerial(cycles) {
+        this.serialCycles -= cycles;
+        if (this.serialCycles > 0) return;
+        this.serialCycles = 0;
+        this.sb = this.serialIn ? (this.serialIn() & 0xFF) : 0xFF;
+        this.sc &= 0x7F;
+        this.mmu.io[0x0F] |= 0x08;
+    }
+
+    // Number of T-cycles N >= 1 such that updateTimers(k) for any k < N (in one
+    // or several calls) requests no timer/serial interrupt; the interrupt may
+    // be requested exactly at k = N. Returns 0x10000 when nothing can fire.
+    // Register writes by the CPU can change the answer; call it again after
+    // any instruction executed in between.
+    cyclesUntilNextIrq() {
+        let n = NEVER;
+        if (this.serialCycles > 0 && this.serialCycles < n) n = this.serialCycles;
+        if (this.reloadDelay > 0) {
+            if (this.reloadDelay < n) n = this.reloadDelay;
+        } else if ((this.tac & 0x04) !== 0) {
+            const period = 2 << TAC_BIT[this.tac & 3];
+            const first = period - (this.divCounter & (period - 1));
+            // The (256 - TIMA)-th edge overflows; the interrupt follows 4 cycles later.
+            const t = first + (255 - this.tima) * period + 4;
+            if (t < n) n = t;
+        }
+        return n;
+    }
+
+    readByte(addr) {
+        switch (addr) {
+            case 0xFF00: return this.readJoypad();
+            case 0xFF04: return this.divCounter >> 8;
+            case 0xFF05: return this.tima;
+            case 0xFF06: return this.tma;
+            case 0xFF07: return this.tac | 0xF8;
+            case 0xFF4D: // KEY1
+                return (this.doubleSpeed ? 0x80 : 0x00) | (this.prepareSpeedSwitch ? 0x01 : 0x00) | 0x7E;
+            case 0xFF01: return this.sb;
+            case 0xFF02: return this.sc | (this.cgb ? 0x7C : 0x7E);
+        }
+        return 0xFF;
+    }
+
+    writeByte(addr, val) {
+        switch (addr) {
+            case 0xFF00: this.writeJoypad(val); return;
+            case 0xFF04: this.resetDiv(); return;
+            case 0xFF01: this.sb = val & 0xFF; return;
+            case 0xFF02: this.writeSC(val); return;
+            case 0xFF05:
+                this.tima = val & 0xFF;
+                this.reloadDelay = 0; // cancels a pending reload and its interrupt
+                return;
+            case 0xFF06: this.tma = val & 0xFF; return;
+            case 0xFF07: this.writeTac(val); return;
+            case 0xFF4D: // KEY1
+                this.prepareSpeedSwitch = (val & 0x01) !== 0;
+                return;
+        }
+    }
+
+    save() {
+        return {
+            joypadState: this.joypadState,
+            tima: this.tima,
+            tma: this.tma,
+            tac: this.tac,
+            divCounter: this.divCounter,
+            prepareSpeedSwitch: this.prepareSpeedSwitch,
+            doubleSpeed: this.doubleSpeed,
+            reloadDelay: this.reloadDelay,
+            sb: this.sb,
+            sc: this.sc,
+            serialCycles: this.serialCycles
+        };
+    }
+
+    load(data) {
+        if (!data) return;
+        this.joypadState = (data.joypadState ?? 0xFF) & 0xFF;
+        this.tima = (data.tima ?? 0) & 0xFF;
+        this.tma = (data.tma ?? 0) & 0xFF;
+        this.tac = (data.tac ?? 0) & 0x07;
+        // Old savestates stored an unbounded counter; only the low 16 bits matter.
+        this.divCounter = (data.divCounter ?? 0) & 0xFFFF;
+        this.prepareSpeedSwitch = !!data.prepareSpeedSwitch;
+        this.doubleSpeed = !!data.doubleSpeed;
+        this.reloadDelay = (data.reloadDelay ?? 0) & 7;
+        this.sb = (data.sb ?? 0) & 0xFF;
+        this.sc = (data.sc ?? 0) & 0x83;
+        this.serialCycles = Math.max(0, data.serialCycles ?? 0);
+    }
+}

@@ -1,0 +1,11 @@
+# Game ROMs are copyrighted and stay local
+*.gb
+*.gbc
+*.rom
+*.sav
+
+# Downloaded accuracy test ROMs (node tools/fetch-test-roms.mjs)
+tests/roms/
+
+node_modules/
+.claude/

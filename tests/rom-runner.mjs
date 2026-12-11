@@ -1,0 +1,133 @@
+// Headless ROM runner for test ROMs (Blargg, Mooneye). Used by tests/roms.test.mjs.
+import { readFileSync } from 'node:fs';
+
+// The emulator modules touch `document`/`ImageData` at construction time; stub once.
+if (!globalThis.document) {
+    const ctx = { fillRect() {}, putImageData() {}, fillStyle: '' };
+    globalThis.document = {
+        getElementById: (id) => (id === 'screen' ? { getContext: () => ctx } : null),
+        addEventListener() {}, querySelector: () => null,
+    };
+}
+if (!globalThis.ImageData) {
+    globalThis.ImageData = class {
+        constructor(w, h) { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); }
+    };
+}
+
+const { CPU } = await import('../js/cpu.js');
+const { MMU } = await import('../js/mmu.js');
+const { PPU } = await import('../js/ppu.js');
+const { APU } = await import('../js/apu.js');
+const { IO } = await import('../js/io.js');
+const { SGB } = await import('../js/sgb.js');
+
+const CYCLES_PER_FRAME = 70224;
+const GRACE_CYCLES = 10 * CYCLES_PER_FRAME; // keep running briefly after a verdict to collect text
+
+// Blargg's console draws text with tile index == ASCII code; read it back from the BG maps.
+function screenText(vram) {
+    const lines = [];
+    for (const base of [0x1800, 0x1C00]) {
+        for (let y = 0; y < 32; y++) {
+            let line = '';
+            for (let x = 0; x < 32; x++) {
+                const t = vram[base + y * 32 + x];
+                line += t >= 32 && t < 127 ? String.fromCharCode(t) : ' ';
+            }
+            line = line.trimEnd();
+            if (line.trim()) lines.push(line.trim());
+        }
+    }
+    return lines.join(' | ');
+}
+
+function asciiText(bytes) {
+    let s = '';
+    for (const b of bytes) s += b === 10 || b === 13 ? '\n' : b >= 32 && b < 127 ? String.fromCharCode(b) : '';
+    return s;
+}
+
+/**
+ * @param {string} romPath
+ * @param {{maxFrames?: number, model?: 'auto'|'dmg'|'cgb'}} opts
+ *   model: 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode.
+ * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash', detail:string, frames:number, serial:string}>}
+ */
+export async function runRom(romPath, { maxFrames = 3600, model = 'auto' } = {}) {
+    const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
+    console.log = console.warn = console.info = () => {};
+    let serial = '';
+    let cycles = 0;
+    try {
+        const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+        const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+        mmu.verbose = false;
+        mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        mmu.loadRom(new Uint8Array(readFileSync(romPath)));
+        if (model === 'dmg') mmu.cgbMode = false;
+        cpu.reset(mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+
+        const serialBytes = [];
+        io.onSerialByte = (b) => { serialBytes.push(b & 0xFF); serial += String.fromCharCode(b & 0xFF); };
+
+        let verdict = null;      // { status, detail }
+        let verdictAt = 0;
+        const limit = maxFrames * CYCLES_PER_FRAME;
+        let nextBlarggPoll = 0, nextScreenPoll = 0;
+
+        const setVerdict = (status, detail) => { verdict = { status, detail }; verdictAt = cycles; };
+
+        while (cycles < limit) {
+            if (verdict) {
+                if (cycles - verdictAt > GRACE_CYCLES) break;
+            } else {
+                // Mooneye: LD B,B with Fibonacci (pass) or 0x42 (fail) in the registers.
+                if (cpu.b === 3 && cpu.c === 5 && cpu.d === 8 && cpu.e === 13 && cpu.h === 21 && cpu.l === 34) {
+                    if (mmu.readByte(cpu.pc) === 0x40) { setVerdict('pass', 'mooneye: Fibonacci registers'); break; }
+                } else if (cpu.b === 0x42 && cpu.c === 0x42 && cpu.d === 0x42 && cpu.e === 0x42 && cpu.h === 0x42 && cpu.l === 0x42) {
+                    if (mmu.readByte(cpu.pc) === 0x40) { setVerdict('fail', 'mooneye: 0x42 registers'); break; }
+                }
+                // Blargg serial output
+                if (serial.length && /Passed|Failed/.test(serial)) {
+                    setVerdict(/Failed/.test(serial) ? 'fail' : 'pass', '');
+                }
+                // Blargg screen text (ROMs that only draw their result, e.g. halt_bug)
+                if (!verdict && cycles >= nextScreenPoll) {
+                    nextScreenPoll = cycles + 20 * CYCLES_PER_FRAME;
+                    const t = screenText(mmu.vram);
+                    if (/(Passed|Failed)/.test(t)) setVerdict(/Failed/.test(t) ? 'fail' : 'pass', 'screen: ' + t);
+                }
+                // Blargg cartridge-RAM protocol (polled, ~every frame)
+                if (!verdict && cycles >= nextBlarggPoll) {
+                    nextBlarggPoll = cycles + CYCLES_PER_FRAME;
+                    const r = mmu.eram;
+                    if (r && r.length > 4 && r[1] === 0xDE && r[2] === 0xB0 && r[3] === 0x61 && r[0] !== 0x80) {
+                        let end = 4;
+                        while (end < r.length && r[end] !== 0) end++;
+                        const text = asciiText(r.subarray(4, end));
+                        setVerdict(r[0] === 0 ? 'pass' : 'fail', `blargg ram status ${r[0].toString(16).padStart(2, '0')}\n${text}`);
+                    }
+                }
+            }
+            const c = cpu.step();
+            const sys = io.doubleSpeed ? (c >> 1) : c;
+            ppu.step(sys); apu.step(sys); io.updateTimers(c);
+            ppu.frameComplete = false;
+            cycles += sys;
+        }
+
+        const frames = Math.round(cycles / CYCLES_PER_FRAME);
+        const text = serial.replace(/\r/g, '').trim();
+        if (verdict) {
+            // Prefer the cartridge-RAM text (Blargg), else serial output, else the mooneye note.
+            const detail = verdict.detail.startsWith('blargg ram') || verdict.detail.startsWith('screen:') || verdict.detail.startsWith('mooneye') ? verdict.detail : (text || verdict.detail || 'ok');
+            return { status: verdict.status, detail, frames, serial: text };
+        }
+        return { status: 'timeout', detail: text || `no verdict after ${maxFrames} frames`, frames, serial: text };
+    } catch (e) {
+        return { status: 'crash', detail: (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : String(e)), frames: Math.round(cycles / CYCLES_PER_FRAME), serial: serial.trim() };
+    } finally {
+        console.log = savedLog; console.warn = savedWarn; console.info = savedInfo;
+    }
+}

@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TrapanottoGBC - Gameboy Color Emulator</title>
+    <link rel="stylesheet" href="style.css">
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+    <link rel="icon"
+        href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect x=%2225%22 y=%2210%22 width=%2250%22 height=%2280%22 rx=%225%22 fill=%22%23ccc%22/><rect x=%2230%22 y=%2220%22 width=%2240%22 height=%2230%22 fill=%22%239c9%22/><circle cx=%2265%22 cy=%2265%22 r=%224%22 fill=%22%23f00%22/><circle cx=%2255%22 cy=%2270%22 r=%224%22 fill=%22%23f00%22/><rect x=%2232%22 y=%2265%22 width=%2212%22 height=%224%22 fill=%22%23333%22/><rect x=%2236%22 y=%2261%22 width=%224%22 height=%2212%22 fill=%22%23333%22/></svg>">
+</head>
+
+<body>
+    <div class="main-layout">
+        <!-- Mobile ROM Selection Header -->
+        <div class="mobile-header">
+            <select id="mobile-game-selector" class="game-select mobile">
+                <option value="" disabled selected>Choose Game</option>
+                <option value="tetris.gb">Tetris</option>
+                <option value="supermarioland.gb">Super Mario Land DX</option>
+                <option value="supermarioland2.gb">Super Mario Land 2 DX</option>
+                <option value="supermarioland3.gb">Wario Land: Super Mario Land 3</option>
+                <option value="pokemonrot.gb">Pokémon Rot</option>
+                <option value="zeldadx.gbc">Zelda: Link’s Awakening DX</option>
+            </select>
+            <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD</label>
+            <input type="file" id="mobile-rom-file" accept=".gb,.gbc,.rom" style="display:none;">
+        </div>
+
+        <div class="screen-column">
+            <div class="screen-wrapper">
+                <canvas id="screen" width="160" height="144"></canvas>
+                <span id="fps-counter" style="display:none;">FPS: 0</span>
+            </div>
+            <!-- Debug Output Area -->
+            <!-- Debug Output Area Moved to Sidebar -->
+        </div>
+
+        <div class="sidebar-column">
+            <div class="header-section">
+                <h1 class="logo">TrapanottoGBC</h1>
+            </div>
+
+            <div class="system-controls">
+                <label class="section-label">GAMES</label>
+                <select id="game-selector" class="game-select">
+                    <option value="" disabled selected>Select a Game</option>
+                    <option value="tetris.gb">Tetris</option>
+                    <option value="supermarioland.gb">Super Mario Land DX</option>
+                    <option value="supermarioland2.gb">Super Mario Land 2 DX</option>
+                    <option value="supermarioland3.gb">Wario Land: Super Mario Land 3</option>
+                    <option value="pokemonrot.gb">Pokémon Rot</option>
+                    <option value="zeldadx.gbc">The Legend of Zelda: Link’s Awakening DX</option>
+                </select>
+            </div>
+
+            <div class="load-wrapper">
+                <label for="rom-file" class="file-btn">📂 Load ROM</label>
+                <input type="file" id="rom-file" accept=".gb,.gbc,.rom">
+            </div>
+
+            <div class="controls-text">
+                <div class="control-row">
+                    <span class="key">ARROWS</span> <span class="arrow">→</span> <span class="action">D-PAD</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">Y / X</span> <span class="arrow">→</span> <span class="action">B / A</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">ENTER</span> <span class="arrow">→</span> <span class="action">START</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">SHIFT</span> <span class="arrow">→</span> <span class="action">SELECT</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">NUM 0</span> <span class="arrow">→</span> <span class="action">TURBO</span>
+                </div>
+                <div class="control-row">
+                    <span class="key">GAMEPAD</span> <span class="arrow">→</span> <span class="action">SUPPORTED</span>
+                </div>
+            </div>
+
+            <div class="system-controls">
+                <label class="section-label">SYSTEM</label>
+                <div class="sys-btn-row">
+                    <button id="btn-pause" class="sys-btn">PAUSE</button>
+                    <button id="btn-reset" class="sys-btn">RESET</button>
+                </div>
+                <div class="sys-btn-row">
+                    <button id="btn-save" class="sys-btn">SAVE STATE</button>
+                    <button id="btn-load" class="sys-btn">LOAD STATE</button>
+                </div>
+                <div class="sys-btn-row">
+                    <button id="btn-debug" class="sys-btn">DEBUG</button>
+                    <button id="btn-turbo" class="sys-btn">TURBO: OFF</button>
+                </div>
+            </div>
+
+            <div id="debug-area" class="debug-panel" style="display:none;">
+                <textarea id="debug-log" readonly rows="10"></textarea>
+                <button id="btn-copy" class="sys-btn" style="width: 100%; margin-top: 5px;">COPY LOG</button>
+            </div>
+
+            <div class="status-area">
+                <p>Status: <span id="status-text">Ready</span></p>
+            </div>
+        </div>
+
+        <div class="mobile-controls" id="mobile-gamepad">
+            <div class="mobile-savestate-controls">
+                <button id="btn-save-mobile" class="sys-btn-mobile-state">SAVE</button>
+                <button id="btn-load-mobile" class="sys-btn-mobile-state">LOAD</button>
+                <button id="btn-turbo-mobile" class="sys-btn-mobile-state">TURBO</button>
+            </div>
+            <div class="controls-upper">
+                <div class="dpad">
+                    <button id="btn-up" class="dpad-btn up">▲</button>
+                    <button id="btn-left" class="dpad-btn left">◀</button>
+                    <div class="dpad-center"></div>
+                    <button id="btn-right" class="dpad-btn right">▶</button>
+                    <button id="btn-down" class="dpad-btn down">▼</button>
+                </div>
+
+                <div class="action-buttons">
+                    <button id="btn-b" class="action-btn b">B</button>
+                    <button id="btn-a" class="action-btn a">A</button>
+                </div>
+            </div>
+
+            <div class="system-buttons">
+                <button id="btn-select" class="sys-btn-mobile">SELECT</button>
+                <button id="btn-start" class="sys-btn-mobile">START</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Core Modules -->
+    <script type="module" src="js/main.js"></script>
+</body>
+
+</html>

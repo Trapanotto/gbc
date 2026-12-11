@@ -1,0 +1,733 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PPU, DEFAULT_DMG_COLORS } from '../js/ppu.js';
+import { SGB } from '../js/sgb.js';
+
+function makeMmu(cgb = false) {
+    return {
+        vram: new Uint8Array(16384),
+        oam: new Uint8Array(160),
+        io: new Uint8Array(256),
+        rom: new Uint8Array(0x8000),
+        cgbMode: cgb,
+        opri: 0,
+        hdma: 0,
+        stepHDMA() { this.hdma++; },
+    };
+}
+function makePpu(cgb = false) {
+    const mmu = makeMmu(cgb);
+    const ppu = new PPU(mmu);
+    ppu.reset();
+    return { mmu, ppu };
+}
+function run(ppu, cycles) {
+    for (let c = 0; c < cycles; c += 4) ppu.step(4);
+}
+function frame(ppu) {
+    ppu.frameComplete = false;
+    run(ppu, 70224);
+}
+function px(ppu, x, y) {
+    const d = ppu.frameBuffer.data, i = (y * 160 + x) * 4;
+    return [d[i], d[i + 1], d[i + 2], d[i + 3]];
+}
+const shade = (n) => [...DEFAULT_DMG_COLORS[n], 255];
+function setTile(mmu, id, rows, bank = 0) {
+    // rows: 8 [lo, hi] pairs, unsigned addressing (0x8000 base)
+    for (let r = 0; r < 8; r++) {
+        mmu.vram[bank * 0x2000 + id * 16 + r * 2] = rows[r][0];
+        mmu.vram[bank * 0x2000 + id * 16 + r * 2 + 1] = rows[r][1];
+    }
+}
+const solid = (lo, hi) => Array.from({ length: 8 }, () => [lo, hi]);
+function setSprite(mmu, i, x, y, tile, attr) {
+    mmu.oam.set([y + 16, x + 8, tile, attr], i * 4);
+}
+
+test('frame timing: 70224 cycles, LY progression, VBlank IF', () => {
+    const { ppu, mmu } = makePpu();
+    assert.equal(ppu.ly, 0);
+    run(ppu, 456 * 10);
+    assert.equal(ppu.ly, 10);
+    run(ppu, 456 * 134 - 4);
+    assert.equal(ppu.ly, 143);
+    assert.equal(mmu.io[0x0F] & 1, 0);
+    assert.equal(ppu.frameComplete, false);
+    run(ppu, 4 + 200); // into line 144
+    assert.equal(ppu.ly, 144);
+    assert.equal(ppu.mode, 1);
+    assert.equal(ppu.readByte(0xFF41) & 3, 1);
+    assert.equal(mmu.io[0x0F] & 1, 1);
+    assert.equal(ppu.frameComplete, true);
+    run(ppu, 70224 - 456 * 144 - 200);
+    assert.equal(ppu.ly, 0);
+    assert.equal(ppu.mode, 2);
+});
+
+test('large step values advance multiple states', () => {
+    const { ppu } = makePpu();
+    ppu.step(70224);
+    assert.equal(ppu.ly, 0);
+    assert.equal(ppu.frameComplete, true);
+});
+
+test('HDMA is stepped once per visible line in CGB mode only', () => {
+    let { ppu, mmu } = makePpu(true);
+    frame(ppu);
+    assert.equal(mmu.hdma, 144);
+    ({ ppu, mmu } = makePpu(false));
+    frame(ppu);
+    assert.equal(mmu.hdma, 0);
+});
+
+test('reset leaves STAT and mode consistent', () => {
+    const { ppu } = makePpu();
+    assert.equal(ppu.mode, 2);
+    assert.equal(ppu.readByte(0xFF41) & 3, 2);
+    assert.equal(ppu.readByte(0xFF41) & 4, 4); // LY==LYC==0
+});
+
+test('STAT: LYC interrupt raised once on rising edge', () => {
+    const { ppu, mmu } = makePpu();
+    ppu.writeByte(0xFF45, 5);
+    ppu.writeByte(0xFF41, 0x40);
+    run(ppu, 456 * 5 - 4);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    run(ppu, 8);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+    mmu.io[0x0F] = 0;
+    ppu.writeByte(0xFF41, 0x40); // line still high: no new edge
+    ppu.writeByte(0xFF45, 5);
+    run(ppu, 400);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    // changing LYC to something else and back is a new edge
+    ppu.writeByte(0xFF45, 9);
+    assert.equal(ppu.readByte(0xFF41) & 4, 0);
+    ppu.writeByte(0xFF45, ppu.ly);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+});
+
+test('STAT blocking: mode0 source does not re-trigger while LYC line is high', () => {
+    const { ppu, mmu } = makePpu();
+    ppu.writeByte(0xFF45, 3);
+    ppu.writeByte(0xFF41, 0x40 | 0x08);
+    // First HBlank of lines 0..2 raises the IRQ
+    run(ppu, 456 * 3 - 4);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+    mmu.io[0x0F] = 0;
+    // Enter line 3: HBlank (high) -> OAM with LYC=LY: line stays high, no edge
+    run(ppu, 8);
+    assert.equal(ppu.ly, 3);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    // Through to HBlank of line 3: still high (LYC), so no new IRQ
+    run(ppu, 300);
+    assert.equal(ppu.mode, 0);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    // Line 4: low during mode 2/3, HBlank gives a fresh edge
+    run(ppu, 456);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+});
+
+test('STAT: mode 2, 1 interrupts and no interrupt when disabled', () => {
+    let { ppu, mmu } = makePpu();
+    run(ppu, 456 * 20);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    ppu.writeByte(0xFF41, 0x20);
+    run(ppu, 456 * 2);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+    ({ ppu, mmu } = makePpu());
+    ppu.writeByte(0xFF41, 0x10);
+    run(ppu, 456 * 143 + 460);
+    assert.equal(ppu.ly, 144);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+});
+
+test('LCD off: LY=0, mode 0, no stepping; LCD on restarts at line 0 and rechecks LYC', () => {
+    const { ppu, mmu } = makePpu();
+    run(ppu, 456 * 30 + 100);
+    ppu.writeByte(0xFF40, 0x11);
+    assert.equal(ppu.ly, 0);
+    assert.equal(ppu.mode, 0);
+    assert.equal(ppu.readByte(0xFF41) & 3, 0);
+    run(ppu, 5000);
+    assert.equal(ppu.ly, 0);
+    ppu.writeByte(0xFF45, 0);
+    ppu.writeByte(0xFF41, 0x40);
+    mmu.io[0x0F] = 0;
+    ppu.writeByte(0xFF40, 0x91);
+    assert.equal(ppu.ly, 0);
+    assert.equal(ppu.mode, 0); // first line after turn-on reports mode 0 (no OAM scan)
+    assert.equal(ppu.readByte(0xFF41) & 4, 4);
+    assert.equal(mmu.io[0x0F] & 2, 2); // LYC=LY=0 evaluated at power on
+});
+
+// --- helpers for timing / mid-line tests ----------------------------------
+
+// Step exactly to the next event (mode/LY change) until `pred` holds.
+function stepUntil(ppu, pred, limit = 5000) {
+    for (let i = 0; i < limit && !pred(); i++) ppu.step(ppu.cyclesUntilNextEvent());
+    assert.ok(pred(), 'condition not reached');
+}
+// Position at the start of mode 3 of line `ly`, then advance to pixel x (pixel x is drawn at
+// mode-3 dot 12 + SCX%8 + x).
+function toPixel(ppu, ly, x) {
+    stepUntil(ppu, () => ppu.ly === ly && ppu.mode === 3);
+    assert.equal(ppu.cycles, 0);
+    const d = 12 + (ppu.scx & 7) + x;
+    if (d) ppu.step(d);
+}
+function finishLine(ppu) { stepUntil(ppu, () => ppu.mode === 0); }
+
+test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, 4 dots shorter', () => {
+    const { ppu, mmu } = makePpu();
+    ppu.writeByte(0xFF40, 0x11);
+    ppu.writeByte(0xFF45, 99);
+    ppu.writeByte(0xFF41, 0x20 | 0x08); // mode 2 + mode 0 sources
+    mmu.io[0x0F] = 0;
+    ppu.writeByte(0xFF40, 0x91);
+    assert.equal(ppu.readByte(0xFF41) & 3, 0);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    let dots = 0;
+    while (ppu.ly === 0) { const n = ppu.cyclesUntilNextEvent(); ppu.step(n); dots += n; }
+    assert.equal(dots, 452);
+    assert.equal(ppu.mode, 2);
+    assert.equal(mmu.io[0x0F] & 2, 2); // real HBlank of line 0 / OAM of line 1 do interrupt
+});
+
+test('mid-line SCX write splits the line', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 1, solid(0xF0, 0xF0)); // left half colour 3
+    mmu.vram.fill(1, 0x1800, 0x1800 + 32 * 32);
+    toPixel(ppu, 10, 80);
+    ppu.writeByte(0xFF43, 4);
+    finishLine(ppu);
+    assert.deepEqual(px(ppu, 0, 10), shade(3));  // old SCX=0
+    assert.deepEqual(px(ppu, 79, 10), shade(0));
+    assert.deepEqual(px(ppu, 80, 10), shade(0)); // new SCX=4: (80+4)&7 = 4 -> light
+    assert.deepEqual(px(ppu, 84, 10), shade(3));
+    // next line uses SCX=4 throughout
+    stepUntil(ppu, () => ppu.ly === 11 && ppu.mode === 0);
+    assert.deepEqual(px(ppu, 0, 11), shade(0));
+    assert.deepEqual(px(ppu, 4, 11), shade(3));
+});
+
+test('mid-line BGP write changes the palette from that pixel on', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 1, solid(0xFF, 0x00)); // colour 1 everywhere
+    mmu.vram.fill(1, 0x1800, 0x1800 + 32 * 32);
+    toPixel(ppu, 20, 50);
+    ppu.writeByte(0xFF47, 0x0C); // colour 1 -> shade 3
+    finishLine(ppu);
+    assert.deepEqual(px(ppu, 49, 20), shade(1));
+    assert.deepEqual(px(ppu, 50, 20), shade(3));
+    assert.deepEqual(px(ppu, 159, 20), shade(3));
+    assert.deepEqual(px(ppu, 0, 19), shade(1));
+    // CGB palette RAM writes split too
+    const c = makePpu(true);
+    setTile(c.mmu, 1, solid(0xFF, 0x00));
+    c.mmu.vram.fill(1, 0x1800, 0x1800 + 32 * 32);
+    c.ppu.writeByte(0xFF68, 0x82); c.ppu.writeByte(0xFF69, 0x1F); c.ppu.writeByte(0xFF69, 0x00); // red
+    toPixel(c.ppu, 5, 100);
+    c.ppu.writeByte(0xFF68, 0x82); c.ppu.writeByte(0xFF69, 0xE0); c.ppu.writeByte(0xFF69, 0x03); // green
+    finishLine(c.ppu);
+    assert.deepEqual(px(c.ppu, 99, 5), [255, 0, 0, 255]);
+    assert.deepEqual(px(c.ppu, 100, 5), [0, 255, 0, 255]);
+});
+
+test('mid-line LCDC: sprite enable and window enable toggles', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 9, solid(0xFF, 0xFF));
+    setSprite(mmu, 0, 20, 30, 9, 0);
+    setSprite(mmu, 1, 100, 30, 9, 0);
+    ppu.writeByte(0xFF40, 0x93);
+    toPixel(ppu, 30, 60);
+    ppu.writeByte(0xFF40, 0x91); // OBJ off from x=60
+    finishLine(ppu);
+    assert.deepEqual(px(ppu, 20, 30), shade(3));
+    assert.deepEqual(px(ppu, 100, 30), shade(0));
+
+    // Window covering the whole line, switched off at x=80 -> BG resumes
+    const w = makePpu();
+    setTile(w.mmu, 2, solid(0xFF, 0xFF));
+    w.mmu.vram.fill(2, 0x1C00, 0x2000); // window map 0x9C00 all colour 3, BG map blank
+    w.ppu.writeByte(0xFF4A, 0);
+    w.ppu.writeByte(0xFF4B, 7);
+    w.ppu.writeByte(0xFF40, 0x91 | 0x20 | 0x40);
+    frame(w.ppu); // WY=0 is latched at the start of the next frame
+    toPixel(w.ppu, 3, 80);
+    assert.equal(w.ppu.windowLine, 3);
+    w.ppu.writeByte(0xFF40, 0x91 | 0x40);
+    finishLine(w.ppu);
+    assert.deepEqual(px(w.ppu, 79, 3), shade(3));
+    assert.deepEqual(px(w.ppu, 80, 3), shade(0));
+    assert.equal(w.ppu.windowLine, 4); // drawn on this line: counted once
+    // Enabled again mid-line after WX was passed: not drawn on this line, counter unchanged
+    toPixel(w.ppu, 4, 40);
+    w.ppu.writeByte(0xFF40, 0x91 | 0x20 | 0x40);
+    finishLine(w.ppu);
+    assert.deepEqual(px(w.ppu, 100, 4), shade(0));
+    assert.equal(w.ppu.windowLine, 4);
+    stepUntil(w.ppu, () => w.ppu.ly === 5 && w.ppu.mode === 0);
+    assert.deepEqual(px(w.ppu, 100, 5), shade(3));
+    assert.equal(w.ppu.windowLine, 5);
+});
+
+test('cyclesUntilNextEvent: exact amount triggers the transition, one less does not', () => {
+    for (const cgb of [false, true]) {
+        const { ppu, mmu } = makePpu(cgb);
+        for (let i = 0; i < 10; i++) setSprite(mmu, i, i * 15 - 3, 40, 0, 0);
+        ppu.writeByte(0xFF43, 5);
+        ppu.writeByte(0xFF4A, 60); ppu.writeByte(0xFF4B, 50);
+        ppu.writeByte(0xFF40, 0x93 | 0x20);
+        ppu.writeByte(0xFF45, 77);
+        ppu.writeByte(0xFF41, 0x78);
+        const snap = () => [ppu.mode, ppu.ly, mmu.io[0x0F], ppu.frameComplete, mmu.hdma].join();
+        let total = 0, odd = 0;
+        while (total < 70224 * 2 + 1000) {
+            let n = ppu.cyclesUntilNextEvent();
+            assert.ok(Number.isInteger(n) && n >= 1);
+            if (n > 2 && (odd++ & 1)) { ppu.step(1); total++; n = ppu.cyclesUntilNextEvent(); } // split steps
+            const before = snap();
+            if (n > 1) { ppu.step(n - 1); assert.equal(snap(), before); }
+            ppu.step(1);
+            assert.notEqual(snap(), before);
+            mmu.io[0x0F] = 0;
+            ppu.frameComplete = false;
+            total += n;
+        }
+        // LCD off: <= 456 and the blank-frame tick lands exactly
+        ppu.writeByte(0xFF40, 0x13);
+        let n, t = 0;
+        while (!ppu.frameComplete) { n = ppu.cyclesUntilNextEvent(); assert.ok(n >= 1 && n <= 456); ppu.step(n); t += n; }
+        assert.equal(t, 70224);
+    }
+});
+
+test('every line is 456 dots; sprites, SCX and window lengthen mode 3 only', () => {
+    const { ppu, mmu } = makePpu();
+    for (let i = 0; i < 10; i++) setSprite(mmu, i, 8 + i * 9, 20, 0, 0);
+    setSprite(mmu, 10, -8, 50, 0, 0); // OAM X = 0: flat 11-dot penalty
+    ppu.writeByte(0xFF4A, 60); ppu.writeByte(0xFF4B, 87);
+    ppu.writeByte(0xFF40, 0x93 | 0x20);
+    assert.ok(ppu.ly === 0 && ppu.mode === 2 && ppu.cycles === 0);
+    const m3 = new Array(154).fill(0);
+    let dots = 0, lines = 0;
+    while (dots < 70224) {
+        const n = ppu.cyclesUntilNextEvent();
+        const mode = ppu.mode, ly = ppu.ly;
+        ppu.step(n);
+        dots += n;
+        if (mode === 3) m3[ly] = n;
+        // every new line begins on a 456 boundary (LY 153 -> 0 after 4 dots is not a new line;
+        // the following frame start is, although LY stays 0)
+        const newLine = ppu.ly === ly + 1 || (mode === 1 && ppu.mode === 2);
+        if (newLine) { lines++; assert.equal(dots % 456, 0, `line ${ly}`); }
+    }
+    assert.equal(dots, 70224);
+    assert.equal(lines, 154);
+    assert.ok(ppu.ly === 0 && ppu.mode === 2 && ppu.cycles === 0);
+    assert.equal(m3[10], 172);
+    assert.ok(m3[20] > 172 + 60, `sprite line mode 3 = ${m3[20]}`);
+    assert.ok(m3[20] <= 289);
+    assert.equal(m3[50], 172 + 11);
+    assert.equal(m3[70], 172 + 6); // window line
+    ppu.writeByte(0xFF43, 3);
+    stepUntil(ppu, () => ppu.ly === 10 && ppu.mode === 0);
+    assert.equal(ppu.mode3Len, 175);
+});
+
+test('LY=153 quirk: LY reads 153 for 4 dots, then 0; LYC=0 matches on line 153', () => {
+    const { ppu, mmu } = makePpu();
+    ppu.writeByte(0xFF45, 0);
+    ppu.writeByte(0xFF41, 0x40);
+    stepUntil(ppu, () => ppu.ly === 153);
+    mmu.io[0x0F] = 0;
+    assert.equal(ppu.readByte(0xFF44), 153);
+    assert.equal(ppu.readByte(0xFF41) & 4, 0);
+    ppu.step(3);
+    assert.equal(ppu.readByte(0xFF44), 153);
+    ppu.step(1);
+    assert.equal(ppu.readByte(0xFF44), 0);
+    assert.equal(ppu.mode, 1);
+    assert.equal(ppu.readByte(0xFF41) & 4, 4);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+    mmu.io[0x0F] = 0;
+    ppu.step(452); // line 0 starts: LY still 0, no new LYC edge
+    assert.equal(ppu.ly, 0);
+    assert.equal(ppu.mode, 2);
+    assert.equal(mmu.io[0x0F] & 2, 0);
+    // LYC=153 only matches during those first 4 dots
+    ppu.writeByte(0xFF45, 153);
+    stepUntil(ppu, () => ppu.ly === 153);
+    assert.equal(ppu.readByte(0xFF41) & 4, 4);
+    ppu.step(4);
+    assert.equal(ppu.readByte(0xFF41) & 4, 0);
+});
+
+test('LCD off: a blank frame is presented every 70224 cycles', () => {
+    for (const cgb of [false, true]) {
+        const { ppu, mmu } = makePpu(cgb);
+        setTile(mmu, 1, solid(0xFF, 0xFF));
+        mmu.vram.fill(1, 0x1800, 0x1C00);
+        frame(ppu);
+        assert.notDeepEqual(px(ppu, 5, 5), shade(0));
+        ppu.writeByte(0xFF40, 0x11);
+        ppu.frameComplete = false;
+        run(ppu, 70220);
+        assert.equal(ppu.frameComplete, false);
+        run(ppu, 4);
+        assert.equal(ppu.frameComplete, true);
+        assert.deepEqual(px(ppu, 5, 5), cgb ? [255, 255, 255, 255] : shade(0));
+        ppu.frameComplete = false;
+        ppu.step(70224 * 2);
+        assert.equal(ppu.frameComplete, true);
+        assert.equal(ppu.ly, 0);
+    }
+});
+
+test('save/load in the middle of a split line resumes exactly', () => {
+    const { ppu, mmu } = makePpu(true);
+    setTile(mmu, 1, solid(0xF0, 0x0F));
+    mmu.vram.fill(1, 0x1800, 0x1C00);
+    setTile(mmu, 9, solid(0xFF, 0xFF));
+    setSprite(mmu, 0, 70, 40, 9, 0);
+    setSprite(mmu, 1, 120, 40, 9, 0);
+    ppu.writeByte(0xFF40, 0x93);
+    toPixel(ppu, 40, 90);
+    ppu.writeByte(0xFF43, 3); // split at x=90
+    ppu.step(5);
+    const saved = JSON.parse(JSON.stringify(ppu.save()));
+    assert.equal(saved.mode, 3);
+    assert.equal(saved.lineX, 90);
+
+    const other = makePpu(true);
+    other.mmu.vram.set(mmu.vram);
+    other.mmu.oam.set(mmu.oam);
+    other.ppu.load(saved);
+    assert.deepEqual(other.ppu.save(), ppu.save());
+    ppu.writeByte(0xFF47, 0); other.ppu.writeByte(0xFF47, 0); // another catch-up point
+    ppu.writeByte(0xFF43, 1); other.ppu.writeByte(0xFF43, 1);
+    finishLine(ppu); finishLine(other.ppu);
+    const line = (p) => Array.from(p.frameBuffer.data.subarray(40 * 640, 41 * 640));
+    assert.deepEqual(line(other.ppu), line(ppu));
+    assert.deepEqual(other.ppu.save(), ppu.save());
+    run(ppu, 70224); run(other.ppu, 70224);
+    assert.deepEqual(Array.from(other.ppu.frameBuffer.data), Array.from(ppu.frameBuffer.data));
+});
+
+test('render: BG pattern and scroll', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 1, solid(0xAA, 0x00)); // colour 1 on even pixels
+    mmu.vram[0x1800] = 1;
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), shade(1));
+    assert.deepEqual(px(ppu, 1, 0), shade(0));
+    assert.deepEqual(px(ppu, 6, 7), shade(1));
+    assert.deepEqual(px(ppu, 8, 0), shade(0)); // map entry 1 is tile 0 (blank)
+    ppu.writeByte(0xFF43, 1);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), shade(0));
+    assert.deepEqual(px(ppu, 1, 0), shade(1)); // tile pixels 2,4,6 -> x=1,3,5
+});
+
+test('render: BGP palette mapping and BG disabled', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 1, solid(0xFF, 0x00)); // colour 1 everywhere
+    mmu.vram[0x1800] = 1;
+    ppu.writeByte(0xFF47, 0x0C); // colour1 -> shade 3
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), shade(3));
+    ppu.writeByte(0xFF40, 0x90); // BG off
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), shade(0));
+});
+
+test('render: window position, WX<7 and line counter', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 2, solid(0xFF, 0xFF)); // colour 3
+    setTile(mmu, 3, solid(0xFF, 0x00)); // colour 1
+    mmu.vram[0x1C00] = 2; // window map 0x9C00 (0,0)
+    mmu.vram[0x1C20] = 3; // window map row 1 (tile y=1)
+    ppu.writeByte(0xFF40, 0x91 | 0x20 | 0x40);
+    ppu.writeByte(0xFF4A, 4);
+    ppu.writeByte(0xFF4B, 7 + 16);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 15, 4), shade(0));
+    assert.deepEqual(px(ppu, 16, 4), shade(3));
+    assert.deepEqual(px(ppu, 23, 4), shade(3));
+    assert.deepEqual(px(ppu, 16, 3), shade(0)); // above WY
+    assert.deepEqual(px(ppu, 16, 4 + 8), shade(1)); // window row counter: second tile row
+    // WX < 7: window covers the whole line
+    ppu.writeByte(0xFF4B, 3);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 4), shade(3));
+    assert.deepEqual(px(ppu, 159, 4), shade(0)); // x=159 -> window col 163 -> tile 20 (blank)
+    // Window disabled mid-frame keeps line counter from advancing on hidden lines
+    ppu.writeByte(0xFF4B, 7);
+    frame(ppu);
+    run(ppu, 456 * 4 + 300); // lines 0..4 rendered; window started at line 4
+    ppu.writeByte(0xFF40, 0x91 | 0x40);
+    run(ppu, 456 * 4);
+    ppu.writeByte(0xFF40, 0x91 | 0x20 | 0x40);
+    assert.equal(ppu.windowLine, 1);
+});
+
+test('render: window with DMG LCDC bit0 clear is blank', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 2, solid(0xFF, 0xFF));
+    mmu.vram.fill(2, 0x1800, 0x1C00);
+    mmu.vram.fill(2, 0x1C00, 0x2000);
+    ppu.writeByte(0xFF40, 0x90 | 0x20);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 10, 10), shade(0));
+});
+
+test('render: sprite flips', () => {
+    const { ppu, mmu } = makePpu();
+    const rows = Array.from({ length: 8 }, () => [0x00, 0x00]);
+    rows[0] = [0x80, 0x00]; // only top-left pixel, colour 1
+    setTile(mmu, 5, rows);
+    setSprite(mmu, 0, 20, 30, 5, 0x00);
+    setSprite(mmu, 1, 40, 30, 5, 0x20); // X flip
+    setSprite(mmu, 2, 60, 30, 5, 0x40); // Y flip
+    setSprite(mmu, 3, 80, 30, 5, 0x60); // both
+    ppu.writeByte(0xFF40, 0x93);
+    frame(ppu);
+    const on = shade(1), off = shade(0);
+    assert.deepEqual(px(ppu, 20, 30), on);
+    assert.deepEqual(px(ppu, 27, 30), off);
+    assert.deepEqual(px(ppu, 47, 30), on);
+    assert.deepEqual(px(ppu, 40, 30), off);
+    assert.deepEqual(px(ppu, 60, 37), on);
+    assert.deepEqual(px(ppu, 60, 30), off);
+    assert.deepEqual(px(ppu, 87, 37), on);
+});
+
+test('render: 8x16 sprites use consecutive tiles', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 6, solid(0x00, 0x00));
+    setTile(mmu, 7, solid(0xFF, 0x00));
+    setSprite(mmu, 0, 20, 30, 7, 0); // tile index low bit ignored
+    ppu.writeByte(0xFF40, 0x93 | 0x04);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 22, 31), shade(0));
+    assert.deepEqual(px(ppu, 22, 40), shade(1));
+});
+
+test('render: sprite behind BG, and winner resolved before BG priority (DMG)', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 1, solid(0xFF, 0x00)); // BG colour 1 where used
+    setTile(mmu, 9, solid(0xFF, 0xFF)); // sprite colour 3
+    mmu.vram[0x1800] = 1; // BG tile (0,0) opaque; tile (1,0) blank
+    ppu.writeByte(0xFF48, 0xE4); // OBP0: 3 -> shade 3
+    ppu.writeByte(0xFF49, 0x00); // OBP1: everything shade 0
+    // A (OAM0): high priority, behind BG, OBP0.  B (OAM1): same X, in front, OBP1.
+    setSprite(mmu, 0, 4, 2, 9, 0x80);
+    setSprite(mmu, 1, 4, 2, 9, 0x10);
+    // Over BG colour 1 area (x 4..7) A is hidden and B must NOT show through.
+    // Over BG colour 0 area (x 8..11) A is visible.
+    ppu.writeByte(0xFF40, 0x93);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 5, 2), shade(1));
+    assert.deepEqual(px(ppu, 9, 2), shade(3));
+});
+
+test('render: DMG sprite priority by X then OAM index', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 9, solid(0xFF, 0xFF));
+    ppu.writeByte(0xFF48, 0xE4);
+    ppu.writeByte(0xFF49, 0x00);
+    setSprite(mmu, 0, 14, 20, 9, 0x00); // OBP0, x=14
+    setSprite(mmu, 1, 10, 20, 9, 0x10); // OBP1, x=10 (smaller X wins)
+    setSprite(mmu, 2, 40, 20, 9, 0x00); // equal X, lower index wins
+    setSprite(mmu, 3, 40, 20, 9, 0x10);
+    ppu.writeByte(0xFF40, 0x93);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 10, 20), shade(0)); // sprite 1 only
+    assert.deepEqual(px(ppu, 15, 20), shade(0)); // overlap: sprite 1 wins (OBP1 -> shade 0)
+    assert.deepEqual(px(ppu, 19, 20), shade(3)); // sprite 0 only
+    assert.deepEqual(px(ppu, 42, 20), shade(3)); // sprite 2 wins
+});
+
+test('render: 10 sprites per line limit', () => {
+    const { ppu, mmu } = makePpu();
+    setTile(mmu, 9, solid(0xFF, 0xFF));
+    for (let i = 0; i < 11; i++) setSprite(mmu, i, 8 + i * 12, 50, 9, 0);
+    ppu.writeByte(0xFF40, 0x93);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 8 + 9 * 12, 50), shade(3));
+    assert.deepEqual(px(ppu, 8 + 10 * 12, 50), shade(0));
+});
+
+test('render: CGB palette, bank and flip attributes', () => {
+    const { ppu, mmu } = makePpu(true);
+    // BG palette 2, colour 1 = pure red; colour 2 = pure blue
+    ppu.writeByte(0xFF68, 0x80 | (2 * 8 + 2));
+    ppu.writeByte(0xFF69, 0x1F); ppu.writeByte(0xFF69, 0x00); // 0x001F
+    ppu.writeByte(0xFF69, 0x00); ppu.writeByte(0xFF69, 0x7C); // 0x7C00
+    assert.equal(ppu.readByte(0xFF68), 0x80 | (2 * 8 + 6));
+    setTile(mmu, 1, solid(0x80, 0x00), 1); // bank 1: colour 1 at leftmost pixel
+    setTile(mmu, 1, solid(0x01, 0x00), 0);
+    mmu.vram[0x1800] = 1;
+    mmu.vram[0x2000 + 0x1800] = 0x02 | 0x08; // pal 2, bank 1
+    mmu.vram[0x1801] = 1;
+    mmu.vram[0x2000 + 0x1801] = 0x02 | 0x08 | 0x20; // + xflip
+    mmu.vram[0x1802] = 1;
+    mmu.vram[0x2000 + 0x1802] = 0x02; // bank 0: colour 1 at rightmost pixel
+    ppu.writeByte(0xFF40, 0x91);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), [255, 0, 0, 255]);
+    assert.deepEqual(px(ppu, 1, 0), px(ppu, 2, 0)); // transparent pixels share the palette colour 0
+    assert.deepEqual(px(ppu, 15, 0), [255, 0, 0, 255]); // xflip, bank 1
+    assert.deepEqual(px(ppu, 23, 0), [255, 0, 0, 255]); // bank 0 tile
+    // Palette write after render changes colour immediately
+    ppu.writeByte(0xFF68, 2 * 8 + 2);
+    ppu.writeByte(0xFF69, 0xE0); ppu.writeByte(0xFF68, 2 * 8 + 3); ppu.writeByte(0xFF69, 0x03); // 0x03E0 green
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), [0, 255, 0, 255]);
+});
+
+test('render: CGB sprite uses OBJ palette; LCDC bit0 clear gives sprites priority', () => {
+    const { ppu, mmu } = makePpu(true);
+    setTile(mmu, 1, solid(0xFF, 0x00));
+    setTile(mmu, 9, solid(0xFF, 0x00));
+    mmu.vram[0x1800] = 1; // BG colour 1
+    mmu.vram[0x2000 + 0x1800] = 0x80; // BG attr priority
+    ppu.writeByte(0xFF6A, 0x80 | (3 * 8 + 2));
+    ppu.writeByte(0xFF6B, 0x1F); ppu.writeByte(0xFF6B, 0x00); // pal 3 colour 1 red
+    setSprite(mmu, 0, 0, 0, 9, 0x03);
+    ppu.writeByte(0xFF40, 0x93);
+    frame(ppu);
+    assert.notDeepEqual(px(ppu, 0, 0), [255, 0, 0, 255]); // BG priority hides sprite
+    ppu.writeByte(0xFF40, 0x92);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), [255, 0, 0, 255]);
+});
+
+test('render: CGB sprite priority follows OAM index, OPRI bit 0 switches to X', () => {
+    const { ppu, mmu } = makePpu(true);
+    setTile(mmu, 9, solid(0xFF, 0x00));
+    ppu.writeByte(0xFF6A, 0x80);
+    // pal0 colour1 = red, pal1 colour1 = green
+    ppu.writeByte(0xFF6A, 0x82); ppu.writeByte(0xFF6B, 0x1F); ppu.writeByte(0xFF6B, 0x00);
+    ppu.writeByte(0xFF6A, 0x8A); ppu.writeByte(0xFF6B, 0xE0); ppu.writeByte(0xFF6B, 0x03);
+    setSprite(mmu, 0, 20, 10, 9, 0x00); // red, higher X, lower index
+    setSprite(mmu, 1, 16, 10, 9, 0x01); // green, lower X
+    ppu.writeByte(0xFF40, 0x93);
+    frame(ppu);
+    assert.deepEqual(px(ppu, 22, 10), [255, 0, 0, 255]);
+    mmu.opri = 1;
+    frame(ppu);
+    assert.deepEqual(px(ppu, 22, 10), [0, 255, 0, 255]);
+});
+
+test('works without document/ImageData and exposes RGBA 160x144 buffer', () => {
+    const { ppu } = makePpu();
+    assert.equal(ppu.frameBuffer.data.length, 160 * 144 * 4);
+    assert.doesNotThrow(() => ppu.renderFrame());
+});
+
+test('save/load round trip, including old savestates', () => {
+    const { ppu, mmu } = makePpu(true);
+    setTile(mmu, 1, solid(0xFF, 0x00));
+    mmu.vram[0x1800] = 1;
+    ppu.writeByte(0xFF68, 0x80 | 10);
+    ppu.writeByte(0xFF69, 0x1F); ppu.writeByte(0xFF69, 0x00);
+    ppu.writeByte(0xFF47, 0x1B);
+    ppu.writeByte(0xFF4A, 12);
+    ppu.writeByte(0xFF4B, 30);
+    ppu.writeByte(0xFF40, 0x91 | 0x20);
+    run(ppu, 456 * 40 + 100);
+    const saved = JSON.parse(JSON.stringify(ppu.save()));
+    assert.equal(Object.keys(saved).length, new Set(Object.keys(saved)).size);
+
+    const other = makePpu(true);
+    other.mmu.vram.set(mmu.vram);
+    other.ppu.load(saved);
+    assert.deepEqual(other.ppu.save(), ppu.save());
+    run(ppu, 70224); run(other.ppu, 70224);
+    assert.deepEqual(Array.from(other.ppu.frameBuffer.data), Array.from(ppu.frameBuffer.data));
+
+    // old-style state (no new fields) loads and rebuilds palette caches
+    const old = { ...saved };
+    for (const k of ['statLine', 'sgbFreezeFrames', 'sgbColorEnabled', 'sgbPal', 'sgbPalettes', 'sgbPalettesLoaded', 'windowLine', 'windowEnableLatch']) delete old[k];
+    const third = makePpu(true);
+    third.mmu.vram.set(mmu.vram);
+    assert.doesNotThrow(() => third.ppu.load(old));
+    frame(third.ppu);
+    frame(third.ppu);
+    assert.deepEqual(px(third.ppu, 0, 0), px(ppu, 0, 0));
+    third.ppu.load(undefined);
+});
+
+// --- SGB ----------------------------------------------------------------
+
+function sendPacket(sgb, bytes) {
+    sgb.handleJoypadWrite(0x00);
+    sgb.handleJoypadWrite(0x30);
+    for (let i = 0; i < 128; i++) {
+        const bit = (bytes[i >> 3] >> (i & 7)) & 1;
+        sgb.handleJoypadWrite(bit ? 0x10 : 0x20);
+        sgb.handleJoypadWrite(0x30);
+    }
+    sgb.handleJoypadWrite(0x20); // stop bit
+    sgb.handleJoypadWrite(0x30);
+}
+function makeSgb(supported) {
+    const { ppu, mmu } = makePpu();
+    if (supported) { mmu.rom[0x146] = 0x03; mmu.rom[0x14B] = 0x33; }
+    const sgb = new SGB(ppu);
+    sgb.reset();
+    return { ppu, sgb };
+}
+
+test('SGB: MASK_EN packet is received when ROM supports SGB', () => {
+    const { ppu, sgb } = makeSgb(true);
+    const p = new Uint8Array(16); p[0] = (0x17 << 3) | 1; p[1] = 2;
+    sendPacket(sgb, p);
+    assert.equal(sgb.active, true);
+    assert.equal(ppu.sgbMask, 2);
+    const q = new Uint8Array(16); q[0] = (0x17 << 3) | 1; q[1] = 0;
+    sendPacket(sgb, q);
+    assert.equal(ppu.sgbMask, 0);
+});
+
+test('SGB: ignored for non-SGB ROMs; OBJ_TRN and unknown commands do not throw', () => {
+    let { ppu, sgb } = makeSgb(false);
+    const p = new Uint8Array(16); p[0] = (0x17 << 3) | 1; p[1] = 1;
+    sendPacket(sgb, p);
+    assert.equal(sgb.active, false);
+    assert.equal(ppu.sgbMask, 0);
+    ({ ppu, sgb } = makeSgb(true));
+    const o = new Uint8Array(16); o[0] = (0x18 << 3) | 1; o[1] = 1;
+    assert.doesNotThrow(() => sendPacket(sgb, o));
+    const u = new Uint8Array(16); u[0] = (0x1E << 3) | 1;
+    assert.doesNotThrow(() => sendPacket(sgb, u));
+});
+
+test('SGB: multi-packet command and PAL01 colourises DMG output', () => {
+    const { ppu, sgb } = makeSgb(true);
+    const p = new Uint8Array(16);
+    p[0] = (0x00 << 3) | 1;
+    const w = (i, v) => { p[i] = v & 0xFF; p[i + 1] = v >> 8; };
+    w(1, 0x7FFF); w(3, 0x001F); w(5, 0x03E0); w(7, 0x7C00);
+    sendPacket(sgb, p);
+    setTile(ppu.mmu, 1, solid(0xFF, 0x00));
+    ppu.mmu.vram[0x1800] = 1;
+    frame(ppu);
+    assert.deepEqual(px(ppu, 0, 0), [255, 0, 0, 255]);
+    // two-packet command is only dispatched after both packets
+    const a = new Uint8Array(16); a[0] = (0x17 << 3) | 2; a[1] = 2;
+    sendPacket(sgb, a);
+    assert.equal(ppu.sgbMask, 0);
+    sendPacket(sgb, new Uint8Array(16));
+    assert.equal(ppu.sgbMask, 2);
+});
+
+test('SGB: FREEZE is released after a timeout', () => {
+    const { ppu } = makeSgb(true);
+    ppu.setSgbMask(1);
+    for (let i = 0; i < 400; i++) frame(ppu);
+    assert.equal(ppu.sgbMask, 0);
+});
