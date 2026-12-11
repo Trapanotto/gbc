@@ -57,7 +57,7 @@ __modules["settings"] = (function () {
 
 // Joypad buttons (handled by IO.setButton) and extra emulator actions (handled by main.js).
 const BUTTON_ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start', 'select'];
-const EXTRA_ACTIONS = ['turbo', 'rewind', 'pause', 'quicksave', 'quickload', 'nextslot', 'fullscreen', 'mute'];
+const EXTRA_ACTIONS = ['turbo', 'rewind', 'pause', 'quicksave', 'quickload', 'nextslot', 'fullscreen', 'mute', 'screenshot'];
 const ACTIONS = [...BUTTON_ACTIONS, ...EXTRA_ACTIONS];
 // Actions that can also be bound to a gamepad button.
 const PAD_ACTIONS = [...BUTTON_ACTIONS, 'turbo', 'rewind', 'pause'];
@@ -67,6 +67,7 @@ const DEFAULT_KEYS = {
     a: ['x', 'a'], b: ['z', 'y', 's'], start: ['Enter'], select: ['Shift'],
     turbo: ['Numpad0'], rewind: ['Backspace'], pause: ['p'],
     quicksave: ['F5'], quickload: ['F7'], nextslot: ['F8'], fullscreen: ['f'], mute: ['m'],
+    screenshot: ['F2'],
 };
 
 // Standard-mapping gamepad button indices.
@@ -81,6 +82,7 @@ const ACTION_LABELS = {
     a: 'A', b: 'B', start: 'START', select: 'SELECT',
     turbo: 'TURBO', rewind: 'REWIND (HOLD)', pause: 'PAUSE', quicksave: 'QUICK SAVE',
     quickload: 'QUICK LOAD', nextslot: 'NEXT SLOT', fullscreen: 'FULLSCREEN', mute: 'MUTE',
+    screenshot: 'SCREENSHOT',
 };
 
 // Identifies a physical key press by a short string: keypad keys by e.code ("Numpad0"),
@@ -522,6 +524,144 @@ class RecentRoms {
 }
 
 return { RECENT_LIMITS, RecentRoms };
+})();
+
+// ---- js/cheats.js ----
+__modules["cheats"] = (function () {
+// Game Genie / GameShark cheat code parsing and application.
+// Pure logic: no DOM, no imports.
+
+const HEX_RE = /^[0-9A-F]+$/;
+
+function parseCheat(text) {
+  if (typeof text !== 'string') return null;
+  // Ignore case, surrounding whitespace and dash placement.
+  const s = text.replace(/[\s-]/g, '').toUpperCase();
+  if (!HEX_RE.test(s)) return null;
+  if (s.length === 6 || s.length === 9) return parseGameGenie(s);
+  if (s.length === 8) return parseGameShark(s);
+  return null;
+}
+
+function parseGameGenie(s) {
+  const d = [...s].map((c) => parseInt(c, 16));
+  const [A, B, C, D, E, F] = d;
+  const value = (A << 4) | B;
+  const addr = ((F ^ 0xF) << 12) | (C << 8) | (D << 4) | E;
+  if (addr >= 0x8000) return null;
+
+  let code = `${s.slice(0, 3)}-${s.slice(3, 6)}`;
+  let compare = null;
+  if (s.length === 9) {
+    const G = d[6];
+    const I = d[8];
+    const t = (G << 4) | I;
+    // Rotate right by 2 bits within 8 bits.
+    const rotated = ((t >> 2) | (t << 6)) & 0xFF;
+    compare = rotated ^ 0xBA;
+    code += `-${s.slice(6, 9)}`;
+  }
+  return { type: 'gg', code, addr, value, compare };
+}
+
+function parseGameShark(s) {
+  const byte = (i) => parseInt(s.slice(i, i + 2), 16);
+  const bank = byte(0);
+  const value = byte(2);
+  const addr = (byte(6) << 8) | byte(4);
+  if (addr < 0xA000 || addr > 0xDFFF) return null;
+  return { type: 'gs', code: s, bank, value, addr };
+}
+
+class CheatSet {
+  constructor() {
+    this.list = [];
+    this._romMap = new Map();
+  }
+
+  // Rebuild the addr -> entries lookup for enabled Game Genie entries.
+  _rebuild() {
+    const map = new Map();
+    for (const entry of this.list) {
+      if (entry.type !== 'gg' || !entry.enabled) continue;
+      let arr = map.get(entry.addr);
+      if (!arr) {
+        arr = [];
+        map.set(entry.addr, arr);
+      }
+      arr.push(entry);
+    }
+    this._romMap = map;
+  }
+
+  add(text, label = '') {
+    const parsed = parseCheat(text);
+    if (!parsed) return null;
+    if (this.list.some((e) => e.code === parsed.code)) return null;
+    const entry = { ...parsed, label: String(label), enabled: true };
+    this.list.push(entry);
+    this._rebuild();
+    return entry;
+  }
+
+  remove(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= this.list.length) return;
+    this.list.splice(index, 1);
+    this._rebuild();
+  }
+
+  toggle(index) {
+    const entry = this.list[index];
+    if (!entry) return;
+    entry.enabled = !entry.enabled;
+    this._rebuild();
+  }
+
+  clear() {
+    this.list = [];
+    this._rebuild();
+  }
+
+  get hasRomPatches() {
+    return this.list.some((e) => e.type === 'gg' && e.enabled);
+  }
+
+  // Called on every ROM read; returns the patched value or `value` unchanged.
+  romPatch(addr, value) {
+    const entries = this._romMap.get(addr);
+    if (entries) {
+      for (const entry of entries) {
+        if (entry.compare === null || entry.compare === value) return entry.value;
+      }
+    }
+    return value;
+  }
+
+  applyRam(write) {
+    for (const entry of this.list) {
+      if (entry.type === 'gs' && entry.enabled) write(entry.addr, entry.value);
+    }
+  }
+
+  toJSON() {
+    return this.list.map((e) => ({ code: e.code, label: e.label, enabled: e.enabled }));
+  }
+
+  static fromJSON(arr) {
+    const set = new CheatSet();
+    if (!Array.isArray(arr)) return set;
+    for (const item of arr) {
+      if (!item || typeof item.code !== 'string') continue;
+      const label = typeof item.label === 'string' ? item.label : '';
+      const entry = set.add(item.code, label);
+      if (entry && item.enabled === false) entry.enabled = false;
+    }
+    set._rebuild();
+    return set;
+  }
+}
+
+return { parseCheat, CheatSet };
 })();
 
 // ---- js/cpu.js ----
@@ -1603,6 +1743,10 @@ class MMU {
         this.verbose = true;
 
         this.rom = new Uint8Array(0);
+        // Cheats (js/cheats.js CheatSet) or null. Only the CPU-visible ROM reads are patched:
+        // the ROM image, header parsing and savestates never see it. Non-enumerable so the
+        // "every field is saved" guard in tests/savestate.test.mjs does not count it as state.
+        Object.defineProperty(this, 'cheats', { value: null, writable: true, enumerable: false, configurable: true });
         this.romBankCount = 1;
         this.romBankMask = 0;      // bankCount-1 when power of two, else -1
         this.romBank = 1;          // effective switchable ROM bank number (unwrapped)
@@ -1843,10 +1987,12 @@ class MMU {
     readByte(addr) {
         if (addr < 0x4000) {
             const v = this.rom[this.romBank0Offset + addr];
+            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
             return v === undefined ? 0xFF : v;
         }
         if (addr < 0x8000) {
             const v = this.rom[this.romBankOffset + addr];
+            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
             return v === undefined ? 0xFF : v;
         }
         if (addr < 0xA000) {
@@ -3363,6 +3509,11 @@ const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_c
 const LAT_LCDC = 0, LAT_SCROLL = 0, LAT_PAL = 0, LAT_WIN = 1;
 const LAT_WX_DMG = 2; // DMG: WX is written a dot later than LCDC (m3_wx_5_change)
 const CGB_LAT_EXTRA = 2; // CGB: LCDC/scroll/window register writes reach the PPU later
+// CGB-C: BGP/OBP0/OBP1 writes reach the pixel output a dot later than on CGB-D. Empirical (fitted
+// from the Mealybug *_cgb_c reference images: m3_bgp_change(_sprites), m3_obp0_change,
+// m3_lcdc_obj_en_change_variant, m3_window_timing(_wx_0) are all their CGB-D image shifted right
+// by exactly one pixel); SameBoy does not model this difference.
+const CGB_C_PAL_LATE = 1;
 // Bit-reversed bytes (horizontal flip of a tile row)
 const REV8 = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {
@@ -4108,7 +4259,7 @@ class PPU {
     // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
     // palette reads as old | new.
     m3PalWrite(which, val) {
-        this.m3Sync(LAT_PAL, false);
+        this.m3Sync(this.mmu.cgbHardware && this.cgbRevision === 'C' ? LAT_PAL + CGB_C_PAL_LATE : LAT_PAL, false);
         if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
         const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
         if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
@@ -9522,6 +9673,7 @@ const { Utils } = __modules["utils"];
 const { StateStore } = __modules["storage"];
 const { RecentRoms } = __modules["recent"];
 const { RewindBuffer } = __modules["rewind"];
+const { CheatSet, parseCheat } = __modules["cheats"];
 const { Settings, ACTIONS, PAD_ACTIONS, ACTION_LABELS, keyToken, keyLabel, padLabel } = __modules["settings"];
 // SGB / colour
 const { DMG_PALETTES, COLOR_CORRECTION_LABELS } = __modules["settings"];
@@ -9537,6 +9689,7 @@ const REWIND_INTERVAL = 4;       // emulated frames between rewind snapshots (~1
 const REWIND_MAX_SNAPSHOTS = 600; // ~40 s of history
 const REWIND_EVERY = 2;          // one snapshot restored per 2 display frames: ~2x real time backwards
 const FRAME_SECONDS = 70224 / 4194304;
+const CHEAT_ROWS = 10;           // rows in the CHEATS list (index.html)
 const IGNORED_BIND_KEYS = new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
 
 const $ = (id) => document.getElementById(id);
@@ -9568,6 +9721,12 @@ class Gameboy {
         this.lastFrameTime = 0; // timestamp of the last completed frame (LCD-off safety)
         this.stateStore = new StateStore();
         this.recents = new RecentRoms(this.stateStore);
+
+        // Cheats of the loaded game (stored per ROM name). mmu.cheats is only set while a Game
+        // Genie patch is enabled, so a game without them reads ROM exactly as before.
+        this.cheats = new CheatSet();
+        this.cheatRam = false;  // an enabled GameShark code exists: written once per frame
+        this.cheatWrite = (a, v) => this.mmu.writeByte(a, v);
 
         // Persisted preferences and input bindings (shared with the IO key / gamepad mapping)
         this.settings = new Settings();
@@ -9759,6 +9918,7 @@ class Gameboy {
         this.setupCartSensors();
         this.dbgRomLoaded(); // DEBUGGER
         this.restoreBatteryRam();
+        this.loadCheats();
         this.apu.init();
         this.applyVolume();
         this.romLoaded = true;
@@ -10460,7 +10620,178 @@ class Gameboy {
             case 'nextslot': this.cycleSlot(); break;
             case 'fullscreen': this.toggleFullscreen(); break;
             case 'mute': this.toggleMute(); break;
+            case 'screenshot': this.screenshot(); break;
         }
+    }
+
+    // ---- Cheats (Game Genie / GameShark, js/cheats.js) -------------------------------
+
+    cheatsKey() { return 'gb_cheats_' + this.romName; }
+
+    // Replaces the active set with the one stored for the loaded ROM.
+    loadCheats() {
+        let data = null;
+        try { data = JSON.parse(localStorage.getItem(this.cheatsKey()) || 'null'); } catch (e) { data = null; }
+        this.cheats = CheatSet.fromJSON(data);
+        this.cheatsChanged(false);
+    }
+
+    // Call after every change of the set: refreshes the fast-path flags and, if asked, the storage.
+    cheatsChanged(save = true) {
+        const list = this.cheats.list;
+        this.mmu.cheats = this.cheats.hasRomPatches ? this.cheats : null;
+        this.cheatRam = list.some((e) => e.type === 'gs' && e.enabled);
+        if (save && this.romName) {
+            try {
+                if (list.length) localStorage.setItem(this.cheatsKey(), JSON.stringify(this.cheats.toJSON()));
+                else localStorage.removeItem(this.cheatsKey());
+            } catch (e) {
+                this.setStatus('Cheats not saved (storage full?)');
+            }
+        }
+        this.renderCheats();
+    }
+
+    cheatError(text) {
+        const el = $('cheat-error');
+        if (el) el.textContent = text;
+    }
+
+    addCheat(text, label = '') {
+        text = String(text || '').trim();
+        if (!this.romLoaded) { this.cheatError('Load a game first.'); return false; }
+        if (!text) { this.cheatError('Enter a code.'); return false; }
+        if (!parseCheat(text)) { this.cheatError('Invalid code. Game Genie: ABC-DEF-GHI, GameShark: 01VVAAAA.'); return false; }
+        if (this.cheats.list.length >= CHEAT_ROWS) { this.cheatError('Too many cheats (max ' + CHEAT_ROWS + ').'); return false; }
+        const entry = this.cheats.add(text, String(label || '').trim().slice(0, 40));
+        if (!entry) { this.cheatError('Code already in the list.'); return false; }
+        this.cheatError('');
+        this.cheatsChanged();
+        return true;
+    }
+
+    toggleCheat(i) {
+        this.cheats.toggle(i);
+        this.cheatsChanged();
+    }
+
+    removeCheat(i) {
+        this.cheats.remove(i);
+        this.cheatsChanged();
+    }
+
+    renderCheats() {
+        const list = this.cheats.list;
+        for (let i = 1; i <= CHEAT_ROWS; i++) {
+            const row = $('cheat-' + i + '-row');
+            if (!row) continue;
+            const e = list[i - 1];
+            row.style.display = e ? 'flex' : 'none';
+            if (!e) continue;
+            const text = $('cheat-' + i + '-text');
+            if (text) text.textContent = e.code + (e.label ? ' ' + e.label : '');
+            const on = $('cheat-' + i + '-on');
+            if (on) on.checked = !!e.enabled;
+            const del = $('cheat-' + i + '-del');
+            if (del && del.setAttribute) del.setAttribute('aria-label', 'Delete cheat ' + e.code);
+        }
+        const none = $('cheat-empty');
+        if (none) none.style.display = list.length ? 'none' : 'block';
+    }
+
+    // ---- Screenshot / battery file export ---------------------------------------------
+
+    // Game title from the cartridge header (printable ASCII), else the file name without extension.
+    romTitle() {
+        const rom = this.mmu.rom;
+        let t = '';
+        if (rom && rom.length > 0x143) {
+            for (let i = 0x134; i < 0x143 && rom[i] >= 0x20 && rom[i] < 0x7F; i++) t += String.fromCharCode(rom[i]);
+        }
+        t = t.trim() || String(this.romName || 'screenshot').replace(/\.[^.]*$/, '');
+        return t.replace(/[\\/:*?"<>|\x00-\x1F]/g, '_').trim() || 'screenshot';
+    }
+
+    downloadBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        const body = document.body;
+        if (body && body.appendChild) body.appendChild(a);
+        a.click();
+        if (body && body.removeChild) body.removeChild(a);
+        const t = setTimeout(() => URL.revokeObjectURL(url), 10000);
+        if (t && t.unref) t.unref();
+    }
+
+    // The canvas holds the picture exactly as emulated (160x144, or 256x224 with the SGB border):
+    // CSS scaling and smoothing do not touch its pixels.
+    screenshot() {
+        if (!this.romLoaded) { this.setStatus('No game loaded'); return false; }
+        const canvas = $('screen');
+        if (!canvas || typeof canvas.toBlob !== 'function') { this.setStatus('Screenshots are not supported here'); return false; }
+        const name = this.romTitle() + '.png';
+        canvas.toBlob((blob) => {
+            if (!blob) { this.setStatus('Screenshot failed'); return; }
+            this.downloadBlob(blob, name);
+            this.setStatus('Screenshot: ' + name);
+        }, 'image/png');
+        return true;
+    }
+
+    savMessage(text) {
+        this.setStatus(text);
+        const el = $('sav-message');
+        if (el) el.textContent = text;
+    }
+
+    // Cartridge RAM as a raw .sav (what other emulators use). The clock of MBC3 carts is not
+    // included: the stored layout (js/mmu.js exportBatteryRam trailer) is not the common one.
+    exportSav() {
+        const mmu = this.mmu;
+        if (!this.romLoaded) { this.savMessage('No game loaded'); return false; }
+        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        const name = String(this.romName).replace(/\.[^.]*$/, '') + '.sav';
+        this.downloadBlob(new Blob([mmu.eram.slice()], { type: 'application/octet-stream' }), name);
+        this.savMessage('Saved ' + name + ' (' + mmu.eram.length + ' bytes' + (mmu.hasRtc ? ', no clock' : '') + ')');
+        return true;
+    }
+
+    // Loads a .sav into the running game: size check, store like battery RAM, reset the game.
+    async importSav(file) {
+        if (!file) return false;
+        const mmu = this.mmu;
+        if (!this.romLoaded) { this.savMessage('Load a game first'); return false; }
+        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        let bytes;
+        try {
+            bytes = new Uint8Array(await file.arrayBuffer());
+        } catch (e) {
+            this.savMessage('Could not read ' + file.name);
+            return false;
+        }
+        const size = mmu.eram.length;
+        // exactly the RAM; MBC3 saves may carry a clock block (ignored, except our own 13 bytes)
+        const extra = bytes.length - size;
+        const ok = extra === 0 || (mmu.hasRtc && (extra === 13 || extra === 44 || extra === 48));
+        if (!ok) {
+            this.savMessage('Wrong save size: ' + bytes.length + ' bytes, expected ' + size);
+            return false;
+        }
+        mmu.importBatteryRam(extra === 13 ? bytes : bytes.subarray(0, size));
+        mmu.ramDirty = true;
+        this.flushBatteryRam();  // persist like battery RAM today
+        this.reset();            // the game starts from its boot code and reads the new save
+        if (this.menuOpen) { // keep the menu's pause
+            this.stop();
+            this.menuResume = true;
+            const bp = $('btn-pause');
+            if (bp) bp.textContent = 'RESUME';
+        }
+        this.savMessage('Save loaded: ' + file.name);
+        return true;
     }
 
     // ---- Savestate slots -------------------------------------------------------
@@ -10956,6 +11287,35 @@ class Gameboy {
             on('recent-' + i + '-open', 'click', () => this.openRecent(i - 1));
             on('recent-' + i + '-del', 'click', () => this.deleteRecent(i - 1));
         }
+
+        // Cheats
+        on('btn-cheats', 'click', () => this.openMenu('sec-cheats'));
+        const addFromForm = () => {
+            if (this.addCheat($('cheat-code').value, $('cheat-label') ? $('cheat-label').value : '')) {
+                $('cheat-code').value = '';
+                if ($('cheat-label')) $('cheat-label').value = '';
+            }
+        };
+        on('cheat-add', 'click', addFromForm);
+        for (const id of ['cheat-code', 'cheat-label']) {
+            on(id, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addFromForm(); } });
+        }
+        for (let i = 1; i <= CHEAT_ROWS; i++) {
+            on('cheat-' + i + '-on', 'change', () => this.toggleCheat(i - 1));
+            on('cheat-' + i + '-del', 'click', () => this.removeCheat(i - 1));
+        }
+        this.renderCheats();
+
+        // Screenshot, battery save export / import
+        on('btn-screenshot', 'click', () => this.screenshot());
+        on('btn-screenshot-mobile', 'click', () => this.screenshot());
+        on('btn-sav-export', 'click', () => this.exportSav());
+        on('sav-file', 'change', async (e) => {
+            const input = e.target;
+            const file = input && input.files && input.files[0];
+            await this.importSav(file);
+            if (input) input.value = ''; // the same file can be chosen again
+        });
     }
 
     // ==== LINK: two-player link cable (js/link.js) ==========================================
@@ -11271,6 +11631,7 @@ class Gameboy {
                     frameReady = true;
                     this.frameCount++;
                     this.sramFrames++;
+                    if (this.cheatRam) this.cheats.applyRam(this.cheatWrite);
                     if (this.rewindOn && ++this.rewindFrames >= REWIND_INTERVAL) {
                         this.rewindFrames = 0;
                         this.captureRewind();
@@ -11281,6 +11642,7 @@ class Gameboy {
             if (dbgOn) { // DEBUGGER
                 const r = this.dbg.run(budget);
                 cyclesRun = r.cycles;
+                if (r.frames > 0 && this.cheatRam) this.cheats.applyRam(this.cheatWrite);
                 if (r.frames > 0) { frameReady = true; this.frameCount += r.frames; this.sramFrames += r.frames; }
                 if (r.stopped) { ppu.renderFrame(); this.dbgHalt(r.hit ? r.hit.text : 'Stopped'); return; }
             }

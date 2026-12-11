@@ -8,6 +8,7 @@ import { Utils } from './utils.js';
 import { StateStore } from './storage.js';
 import { RecentRoms } from './recent.js';
 import { RewindBuffer } from './rewind.js';
+import { CheatSet, parseCheat } from './cheats.js';
 import { Settings, ACTIONS, PAD_ACTIONS, ACTION_LABELS, keyToken, keyLabel, padLabel } from './settings.js';
 // SGB / colour
 import { DMG_PALETTES, COLOR_CORRECTION_LABELS } from './settings.js';
@@ -23,6 +24,7 @@ const REWIND_INTERVAL = 4;       // emulated frames between rewind snapshots (~1
 const REWIND_MAX_SNAPSHOTS = 600; // ~40 s of history
 const REWIND_EVERY = 2;          // one snapshot restored per 2 display frames: ~2x real time backwards
 const FRAME_SECONDS = 70224 / 4194304;
+const CHEAT_ROWS = 10;           // rows in the CHEATS list (index.html)
 const IGNORED_BIND_KEYS = new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
 
 const $ = (id) => document.getElementById(id);
@@ -54,6 +56,12 @@ class Gameboy {
         this.lastFrameTime = 0; // timestamp of the last completed frame (LCD-off safety)
         this.stateStore = new StateStore();
         this.recents = new RecentRoms(this.stateStore);
+
+        // Cheats of the loaded game (stored per ROM name). mmu.cheats is only set while a Game
+        // Genie patch is enabled, so a game without them reads ROM exactly as before.
+        this.cheats = new CheatSet();
+        this.cheatRam = false;  // an enabled GameShark code exists: written once per frame
+        this.cheatWrite = (a, v) => this.mmu.writeByte(a, v);
 
         // Persisted preferences and input bindings (shared with the IO key / gamepad mapping)
         this.settings = new Settings();
@@ -245,6 +253,7 @@ class Gameboy {
         this.setupCartSensors();
         this.dbgRomLoaded(); // DEBUGGER
         this.restoreBatteryRam();
+        this.loadCheats();
         this.apu.init();
         this.applyVolume();
         this.romLoaded = true;
@@ -946,7 +955,178 @@ class Gameboy {
             case 'nextslot': this.cycleSlot(); break;
             case 'fullscreen': this.toggleFullscreen(); break;
             case 'mute': this.toggleMute(); break;
+            case 'screenshot': this.screenshot(); break;
         }
+    }
+
+    // ---- Cheats (Game Genie / GameShark, js/cheats.js) -------------------------------
+
+    cheatsKey() { return 'gb_cheats_' + this.romName; }
+
+    // Replaces the active set with the one stored for the loaded ROM.
+    loadCheats() {
+        let data = null;
+        try { data = JSON.parse(localStorage.getItem(this.cheatsKey()) || 'null'); } catch (e) { data = null; }
+        this.cheats = CheatSet.fromJSON(data);
+        this.cheatsChanged(false);
+    }
+
+    // Call after every change of the set: refreshes the fast-path flags and, if asked, the storage.
+    cheatsChanged(save = true) {
+        const list = this.cheats.list;
+        this.mmu.cheats = this.cheats.hasRomPatches ? this.cheats : null;
+        this.cheatRam = list.some((e) => e.type === 'gs' && e.enabled);
+        if (save && this.romName) {
+            try {
+                if (list.length) localStorage.setItem(this.cheatsKey(), JSON.stringify(this.cheats.toJSON()));
+                else localStorage.removeItem(this.cheatsKey());
+            } catch (e) {
+                this.setStatus('Cheats not saved (storage full?)');
+            }
+        }
+        this.renderCheats();
+    }
+
+    cheatError(text) {
+        const el = $('cheat-error');
+        if (el) el.textContent = text;
+    }
+
+    addCheat(text, label = '') {
+        text = String(text || '').trim();
+        if (!this.romLoaded) { this.cheatError('Load a game first.'); return false; }
+        if (!text) { this.cheatError('Enter a code.'); return false; }
+        if (!parseCheat(text)) { this.cheatError('Invalid code. Game Genie: ABC-DEF-GHI, GameShark: 01VVAAAA.'); return false; }
+        if (this.cheats.list.length >= CHEAT_ROWS) { this.cheatError('Too many cheats (max ' + CHEAT_ROWS + ').'); return false; }
+        const entry = this.cheats.add(text, String(label || '').trim().slice(0, 40));
+        if (!entry) { this.cheatError('Code already in the list.'); return false; }
+        this.cheatError('');
+        this.cheatsChanged();
+        return true;
+    }
+
+    toggleCheat(i) {
+        this.cheats.toggle(i);
+        this.cheatsChanged();
+    }
+
+    removeCheat(i) {
+        this.cheats.remove(i);
+        this.cheatsChanged();
+    }
+
+    renderCheats() {
+        const list = this.cheats.list;
+        for (let i = 1; i <= CHEAT_ROWS; i++) {
+            const row = $('cheat-' + i + '-row');
+            if (!row) continue;
+            const e = list[i - 1];
+            row.style.display = e ? 'flex' : 'none';
+            if (!e) continue;
+            const text = $('cheat-' + i + '-text');
+            if (text) text.textContent = e.code + (e.label ? ' ' + e.label : '');
+            const on = $('cheat-' + i + '-on');
+            if (on) on.checked = !!e.enabled;
+            const del = $('cheat-' + i + '-del');
+            if (del && del.setAttribute) del.setAttribute('aria-label', 'Delete cheat ' + e.code);
+        }
+        const none = $('cheat-empty');
+        if (none) none.style.display = list.length ? 'none' : 'block';
+    }
+
+    // ---- Screenshot / battery file export ---------------------------------------------
+
+    // Game title from the cartridge header (printable ASCII), else the file name without extension.
+    romTitle() {
+        const rom = this.mmu.rom;
+        let t = '';
+        if (rom && rom.length > 0x143) {
+            for (let i = 0x134; i < 0x143 && rom[i] >= 0x20 && rom[i] < 0x7F; i++) t += String.fromCharCode(rom[i]);
+        }
+        t = t.trim() || String(this.romName || 'screenshot').replace(/\.[^.]*$/, '');
+        return t.replace(/[\\/:*?"<>|\x00-\x1F]/g, '_').trim() || 'screenshot';
+    }
+
+    downloadBlob(blob, filename) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        const body = document.body;
+        if (body && body.appendChild) body.appendChild(a);
+        a.click();
+        if (body && body.removeChild) body.removeChild(a);
+        const t = setTimeout(() => URL.revokeObjectURL(url), 10000);
+        if (t && t.unref) t.unref();
+    }
+
+    // The canvas holds the picture exactly as emulated (160x144, or 256x224 with the SGB border):
+    // CSS scaling and smoothing do not touch its pixels.
+    screenshot() {
+        if (!this.romLoaded) { this.setStatus('No game loaded'); return false; }
+        const canvas = $('screen');
+        if (!canvas || typeof canvas.toBlob !== 'function') { this.setStatus('Screenshots are not supported here'); return false; }
+        const name = this.romTitle() + '.png';
+        canvas.toBlob((blob) => {
+            if (!blob) { this.setStatus('Screenshot failed'); return; }
+            this.downloadBlob(blob, name);
+            this.setStatus('Screenshot: ' + name);
+        }, 'image/png');
+        return true;
+    }
+
+    savMessage(text) {
+        this.setStatus(text);
+        const el = $('sav-message');
+        if (el) el.textContent = text;
+    }
+
+    // Cartridge RAM as a raw .sav (what other emulators use). The clock of MBC3 carts is not
+    // included: the stored layout (js/mmu.js exportBatteryRam trailer) is not the common one.
+    exportSav() {
+        const mmu = this.mmu;
+        if (!this.romLoaded) { this.savMessage('No game loaded'); return false; }
+        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        const name = String(this.romName).replace(/\.[^.]*$/, '') + '.sav';
+        this.downloadBlob(new Blob([mmu.eram.slice()], { type: 'application/octet-stream' }), name);
+        this.savMessage('Saved ' + name + ' (' + mmu.eram.length + ' bytes' + (mmu.hasRtc ? ', no clock' : '') + ')');
+        return true;
+    }
+
+    // Loads a .sav into the running game: size check, store like battery RAM, reset the game.
+    async importSav(file) {
+        if (!file) return false;
+        const mmu = this.mmu;
+        if (!this.romLoaded) { this.savMessage('Load a game first'); return false; }
+        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        let bytes;
+        try {
+            bytes = new Uint8Array(await file.arrayBuffer());
+        } catch (e) {
+            this.savMessage('Could not read ' + file.name);
+            return false;
+        }
+        const size = mmu.eram.length;
+        // exactly the RAM; MBC3 saves may carry a clock block (ignored, except our own 13 bytes)
+        const extra = bytes.length - size;
+        const ok = extra === 0 || (mmu.hasRtc && (extra === 13 || extra === 44 || extra === 48));
+        if (!ok) {
+            this.savMessage('Wrong save size: ' + bytes.length + ' bytes, expected ' + size);
+            return false;
+        }
+        mmu.importBatteryRam(extra === 13 ? bytes : bytes.subarray(0, size));
+        mmu.ramDirty = true;
+        this.flushBatteryRam();  // persist like battery RAM today
+        this.reset();            // the game starts from its boot code and reads the new save
+        if (this.menuOpen) { // keep the menu's pause
+            this.stop();
+            this.menuResume = true;
+            const bp = $('btn-pause');
+            if (bp) bp.textContent = 'RESUME';
+        }
+        this.savMessage('Save loaded: ' + file.name);
+        return true;
     }
 
     // ---- Savestate slots -------------------------------------------------------
@@ -1442,6 +1622,35 @@ class Gameboy {
             on('recent-' + i + '-open', 'click', () => this.openRecent(i - 1));
             on('recent-' + i + '-del', 'click', () => this.deleteRecent(i - 1));
         }
+
+        // Cheats
+        on('btn-cheats', 'click', () => this.openMenu('sec-cheats'));
+        const addFromForm = () => {
+            if (this.addCheat($('cheat-code').value, $('cheat-label') ? $('cheat-label').value : '')) {
+                $('cheat-code').value = '';
+                if ($('cheat-label')) $('cheat-label').value = '';
+            }
+        };
+        on('cheat-add', 'click', addFromForm);
+        for (const id of ['cheat-code', 'cheat-label']) {
+            on(id, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addFromForm(); } });
+        }
+        for (let i = 1; i <= CHEAT_ROWS; i++) {
+            on('cheat-' + i + '-on', 'change', () => this.toggleCheat(i - 1));
+            on('cheat-' + i + '-del', 'click', () => this.removeCheat(i - 1));
+        }
+        this.renderCheats();
+
+        // Screenshot, battery save export / import
+        on('btn-screenshot', 'click', () => this.screenshot());
+        on('btn-screenshot-mobile', 'click', () => this.screenshot());
+        on('btn-sav-export', 'click', () => this.exportSav());
+        on('sav-file', 'change', async (e) => {
+            const input = e.target;
+            const file = input && input.files && input.files[0];
+            await this.importSav(file);
+            if (input) input.value = ''; // the same file can be chosen again
+        });
     }
 
     // ==== LINK: two-player link cable (js/link.js) ==========================================
@@ -1757,6 +1966,7 @@ class Gameboy {
                     frameReady = true;
                     this.frameCount++;
                     this.sramFrames++;
+                    if (this.cheatRam) this.cheats.applyRam(this.cheatWrite);
                     if (this.rewindOn && ++this.rewindFrames >= REWIND_INTERVAL) {
                         this.rewindFrames = 0;
                         this.captureRewind();
@@ -1767,6 +1977,7 @@ class Gameboy {
             if (dbgOn) { // DEBUGGER
                 const r = this.dbg.run(budget);
                 cyclesRun = r.cycles;
+                if (r.frames > 0 && this.cheatRam) this.cheats.applyRam(this.cheatWrite);
                 if (r.frames > 0) { frameReady = true; this.frameCount += r.frames; this.sramFrames += r.frames; }
                 if (r.stopped) { ppu.renderFrame(); this.dbgHalt(r.hit ? r.hit.text : 'Stopped'); return; }
             }

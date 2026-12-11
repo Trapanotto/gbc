@@ -49,6 +49,10 @@ export class MMU {
         this.verbose = true;
 
         this.rom = new Uint8Array(0);
+        // Cheats (js/cheats.js CheatSet) or null. Only the CPU-visible ROM reads are patched:
+        // the ROM image, header parsing and savestates never see it. Non-enumerable so the
+        // "every field is saved" guard in tests/savestate.test.mjs does not count it as state.
+        Object.defineProperty(this, 'cheats', { value: null, writable: true, enumerable: false, configurable: true });
         this.romBankCount = 1;
         this.romBankMask = 0;      // bankCount-1 when power of two, else -1
         this.romBank = 1;          // effective switchable ROM bank number (unwrapped)
@@ -289,10 +293,12 @@ export class MMU {
     readByte(addr) {
         if (addr < 0x4000) {
             const v = this.rom[this.romBank0Offset + addr];
+            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
             return v === undefined ? 0xFF : v;
         }
         if (addr < 0x8000) {
             const v = this.rom[this.romBankOffset + addr];
+            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
             return v === undefined ? 0xFF : v;
         }
         if (addr < 0xA000) {

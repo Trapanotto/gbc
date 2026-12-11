@@ -3,7 +3,7 @@
 
 // Joypad buttons (handled by IO.setButton) and extra emulator actions (handled by main.js).
 export const BUTTON_ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start', 'select'];
-export const EXTRA_ACTIONS = ['turbo', 'rewind', 'pause', 'quicksave', 'quickload', 'nextslot', 'fullscreen', 'mute'];
+export const EXTRA_ACTIONS = ['turbo', 'rewind', 'pause', 'quicksave', 'quickload', 'nextslot', 'fullscreen', 'mute', 'screenshot'];
 export const ACTIONS = [...BUTTON_ACTIONS, ...EXTRA_ACTIONS];
 // Actions that can also be bound to a gamepad button.
 export const PAD_ACTIONS = [...BUTTON_ACTIONS, 'turbo', 'rewind', 'pause'];
@@ -13,6 +13,7 @@ export const DEFAULT_KEYS = {
     a: ['x', 'a'], b: ['z', 'y', 's'], start: ['Enter'], select: ['Shift'],
     turbo: ['Numpad0'], rewind: ['Backspace'], pause: ['p'],
     quicksave: ['F5'], quickload: ['F7'], nextslot: ['F8'], fullscreen: ['f'], mute: ['m'],
+    screenshot: ['F2'],
 };
 
 // Standard-mapping gamepad button indices.
@@ -27,6 +28,7 @@ export const ACTION_LABELS = {
     a: 'A', b: 'B', start: 'START', select: 'SELECT',
     turbo: 'TURBO', rewind: 'REWIND (HOLD)', pause: 'PAUSE', quicksave: 'QUICK SAVE',
     quickload: 'QUICK LOAD', nextslot: 'NEXT SLOT', fullscreen: 'FULLSCREEN', mute: 'MUTE',
+    screenshot: 'SCREENSHOT',
 };
 
 // Identifies a physical key press by a short string: keypad keys by e.code ("Numpad0"),

@@ -851,6 +851,45 @@ button {
     flex: 0 0 auto;
 }
 
+.cheat-row {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+
+.cheat-text {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 6px;
+    background: #252525;
+    border: 2px solid #333;
+    border-radius: 8px;
+    color: #bbb;
+    font-size: 0.6rem;
+    cursor: pointer;
+}
+
+.cheat-text span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#menu-dialog .cheat-error {
+    color: #e06060;
+}
+
+#menu-dialog .cheat-error:empty {
+    display: none;
+}
+
+#menu-dialog #btn-sav-import {
+    flex: 0 0 auto;
+}
+
 .opt-row {
     display: flex;
     align-items: center;

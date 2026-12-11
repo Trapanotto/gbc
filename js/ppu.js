@@ -114,6 +114,11 @@ const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_c
 const LAT_LCDC = 0, LAT_SCROLL = 0, LAT_PAL = 0, LAT_WIN = 1;
 const LAT_WX_DMG = 2; // DMG: WX is written a dot later than LCDC (m3_wx_5_change)
 const CGB_LAT_EXTRA = 2; // CGB: LCDC/scroll/window register writes reach the PPU later
+// CGB-C: BGP/OBP0/OBP1 writes reach the pixel output a dot later than on CGB-D. Empirical (fitted
+// from the Mealybug *_cgb_c reference images: m3_bgp_change(_sprites), m3_obp0_change,
+// m3_lcdc_obj_en_change_variant, m3_window_timing(_wx_0) are all their CGB-D image shifted right
+// by exactly one pixel); SameBoy does not model this difference.
+const CGB_C_PAL_LATE = 1;
 // Bit-reversed bytes (horizontal flip of a tile row)
 const REV8 = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {
@@ -859,7 +864,7 @@ export class PPU {
     // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
     // palette reads as old | new.
     m3PalWrite(which, val) {
-        this.m3Sync(LAT_PAL, false);
+        this.m3Sync(this.mmu.cgbHardware && this.cgbRevision === 'C' ? LAT_PAL + CGB_C_PAL_LATE : LAT_PAL, false);
         if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
         const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
         if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;

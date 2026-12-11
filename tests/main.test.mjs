@@ -1333,3 +1333,241 @@ test('debugger: open panel routes the frame loop through breakpoints; closed it 
     assert.equal(gb.running, true);
     env.frames(3);
 });
+
+// ---- cheats, screenshot, .sav export / import ----------------------------------------------
+
+const { decodePng } = await import('./png.mjs');
+const lastDownload = () => env.downloads[env.downloads.length - 1];
+const addCheatViaUI = (code, label = '') => {
+    env.el('cheat-code').value = code;
+    env.el('cheat-label').value = label;
+    env.el('cheat-add').dispatch('click');
+};
+
+test('cheats: add / toggle / delete in the panel, errors, and stored per ROM', async () => {
+    await loadViaInput(makeRom(), 'cheat-a.gb');
+    assert.equal(env.el('cheat-empty').style.display, 'block');
+    env.el('btn-cheats').dispatch('click');
+    assert.equal(gb.menuOpen, true);
+    assert.equal(env.el('sec-cheats').scrolledTo !== undefined, true, 'the button opens the CHEATS section');
+
+    addCheatViaUI('nonsense');
+    assert.match(env.el('cheat-error').textContent, /Invalid code/);
+    assert.equal(gb.cheats.list.length, 0);
+    addCheatViaUI('');
+    assert.match(env.el('cheat-error').textContent, /Enter a code/);
+
+    addCheatViaUI('ab2-00f', 'my patch');
+    assert.equal(env.el('cheat-error').textContent, '', 'error cleared');
+    assert.equal(env.el('cheat-code').value, '', 'inputs cleared');
+    addCheatViaUI('019900C1');
+    addCheatViaUI('AB2-00F');
+    assert.match(env.el('cheat-error').textContent, /already/);
+    assert.equal(gb.cheats.list.length, 2);
+    assert.equal(env.el('cheat-1-row').style.display, 'flex');
+    assert.equal(env.el('cheat-2-row').style.display, 'flex');
+    assert.equal(env.el('cheat-3-row').style.display, 'none');
+    assert.equal(env.el('cheat-empty').style.display, 'none');
+    assert.equal(env.el('cheat-1-text').textContent, 'AB2-00F my patch');
+    assert.equal(env.el('cheat-2-text').textContent, '019900C1');
+    assert.equal(env.el('cheat-1-on').checked, true);
+    assert.deepEqual(JSON.parse(env.localStorage.getItem('gb_cheats_cheat-a.gb')),
+        [{ code: 'AB2-00F', label: 'my patch', enabled: true }, { code: '019900C1', label: '', enabled: true }]);
+
+    // Enter in the code field adds too
+    env.el('cheat-code').value = 'AB3-00F';
+    env.el('cheat-code').dispatch('keydown', { key: 'Enter' });
+    assert.equal(gb.cheats.list.length, 3);
+    env.el('cheat-3-del').dispatch('click');
+    assert.equal(gb.cheats.list.length, 2);
+
+    env.el('cheat-2-on').checked = false;
+    env.el('cheat-2-on').dispatch('change');
+    assert.equal(gb.cheats.list[1].enabled, false);
+    assert.equal(JSON.parse(env.localStorage.getItem('gb_cheats_cheat-a.gb'))[1].enabled, false, 'toggle is stored');
+
+    // another game has its own list; coming back restores this one (also the disabled state)
+    closeMenuIfOpen();
+    await loadViaInput(makeRom(), 'cheat-b.gb');
+    assert.equal(gb.cheats.list.length, 0);
+    assert.equal(gb.mmu.cheats, null);
+    assert.equal(env.el('cheat-1-row').style.display, 'none');
+    assert.equal(env.localStorage.getItem('gb_cheats_cheat-b.gb'), null);
+    await loadViaInput(makeRom(), 'cheat-a.gb');
+    assert.deepEqual(gb.cheats.toJSON(),
+        [{ code: 'AB2-00F', label: 'my patch', enabled: true }, { code: '019900C1', label: '', enabled: false }]);
+    assert.equal(env.el('cheat-1-row').style.display, 'flex');
+    assert.equal(env.el('cheat-2-on').checked, false);
+
+    // damaged stored data is ignored
+    env.localStorage.setItem('gb_cheats_cheat-c.gb', '{not json');
+    await loadViaInput(makeRom(), 'cheat-c.gb');
+    assert.equal(gb.cheats.list.length, 0);
+
+    // deleting the last cheat removes the stored entry
+    await loadViaInput(makeRom(), 'cheat-a.gb');
+    env.el('cheat-1-del').dispatch('click');
+    env.el('cheat-1-del').dispatch('click');
+    assert.equal(gb.cheats.list.length, 0);
+    assert.equal(env.localStorage.getItem('gb_cheats_cheat-a.gb'), null);
+    assert.equal(env.el('cheat-empty').style.display, 'block');
+});
+
+test('cheats: Game Genie patch is visible through the MMU read, not in the ROM image or savestates', async () => {
+    const rom = makeRom();
+    await loadViaInput(rom, 'gg.gb');
+    assert.equal(gb.mmu.cheats, null, 'no patches: the MMU hook is off');
+    assert.equal(gb.mmu.readByte(0x0200), 0x00);
+    addCheatViaUI('AB2-00F');               // 0x0200 -> 0xAB
+    assert.equal(gb.mmu.cheats, gb.cheats);
+    assert.equal(gb.mmu.readByte(0x0200), 0xAB);
+    assert.equal(gb.mmu.rom[0x0200], 0x00, 'the ROM image is untouched');
+    assert.equal(gb.mmu.readByte(0x0201), 0x00, 'neighbours are untouched');
+    env.el('cheat-1-on').checked = false;
+    env.el('cheat-1-on').dispatch('change');
+    assert.equal(gb.mmu.readByte(0x0200), 0x00, 'disabled');
+    assert.equal(gb.mmu.cheats, null, 'back to the plain read path');
+    env.el('cheat-1-on').checked = true;
+    env.el('cheat-1-on').dispatch('change');
+    assert.equal(gb.mmu.readByte(0x0200), 0xAB);
+    assert.ok(!JSON.stringify(gb.captureState()).includes('"cheat'), 'savestates do not carry cheats');
+    // loading the same ROM again (header parsing, battery restore) with the cheat stored still works
+    await loadViaInput(rom, 'gg.gb');
+    assert.equal(gb.mmu.readByte(0x0200), 0xAB);
+    assert.equal(gb.mmu.rom[0x0200], 0x00);
+    env.el('cheat-1-del').dispatch('click');
+    assert.equal(gb.mmu.readByte(0x0200), 0x00);
+});
+
+test('cheats: GameShark RAM writes are applied once per emulated frame', async () => {
+    await loadViaInput(makeRom(), 'gs.gb');
+    env.frames(3);
+    assert.equal(wramByte(0xC100), 0x00);
+    assert.equal(gb.cheatRam, false);
+    addCheatViaUI('019900C1');               // C100 = 0x99
+    assert.equal(gb.cheatRam, true);
+    assert.equal(wramByte(0xC100), 0x00, 'nothing is written until a frame completes');
+    env.frames(2);
+    assert.equal(wramByte(0xC100), 0x99);
+    gb.mmu.writeByte(0xC100, 0x11);           // the game changes it: the next frame puts it back
+    env.frames(2);
+    assert.equal(wramByte(0xC100), 0x99);
+    env.el('cheat-1-on').checked = false;
+    env.el('cheat-1-on').dispatch('change');
+    assert.equal(gb.cheatRam, false);
+    gb.mmu.writeByte(0xC100, 0x11);
+    env.frames(3);
+    assert.equal(wramByte(0xC100), 0x11, 'disabled codes are not written');
+    env.el('cheat-1-del').dispatch('click');
+});
+
+test('screenshot: button and F2 download the canvas as PNG named after the ROM title', async () => {
+    resetSettings();
+    env.downloads.length = 0;
+    await loadViaInput(makeRom(), 'shot-file-name.gb');
+    env.frames(3);
+    env.downloads.length = 0;
+    env.el('btn-screenshot').dispatch('click');
+    await env.settle();
+    assert.equal(env.downloads.length, 1);
+    assert.equal(lastDownload().download, 'SYNTH.png', 'the title from the cartridge header');
+    const png = decodePng(await env.downloadBytes(lastDownload()));
+    assert.equal(png.width, 160);
+    assert.equal(png.height, 144);
+    assert.deepEqual([...png.data.subarray(0, 4)], [...gb.ppu.frameBuffer.data.subarray(0, 4)], 'the pixels of the emulated frame');
+    assert.match(env.el('status-text').textContent, /Screenshot: SYNTH\.png/);
+
+    // default key F2, and the mobile button
+    assert.equal(gb.settings.bindings.keys.screenshot[0], 'F2');
+    assert.equal(env.keydown('F2').defaultPrevented, true);
+    await env.settle();
+    assert.equal(env.downloads.length, 2);
+    env.keyup('F2');
+    env.el('btn-screenshot-mobile').dispatch('click');
+    await env.settle();
+    assert.equal(env.downloads.length, 3);
+
+    // rebinding through the controls table
+    env.el('btn-settings').dispatch('click');
+    env.el('bind-key-screenshot').dispatch('click');
+    env.keydown('F3');
+    assert.deepEqual(gb.settings.bindings.keys.screenshot, ['F3']);
+    assert.equal(env.el('bind-key-screenshot').textContent, 'F3');
+    closeMenuIfOpen();
+    env.keydown('F2'); env.keyup('F2');
+    env.keydown('F3'); env.keyup('F3');
+    await env.settle();
+    assert.equal(env.downloads.length, 4, 'only the new key takes the screenshot');
+
+    // SGB border size: the canvas dimensions are what is saved
+    const canvas = env.el('screen');
+    canvas.width = 256; canvas.height = 224;
+    env.el('btn-screenshot').dispatch('click');
+    await env.settle();
+    const big = decodePng(await env.downloadBytes(lastDownload()));
+    assert.deepEqual([big.width, big.height], [256, 224]);
+    canvas.width = 160; canvas.height = 144;
+    resetSettings();
+});
+
+test('battery .sav: export is the raw cartridge RAM, import checks the size, stores and resets', async () => {
+    await loadViaInput(makeRom(), 'nobatt.gb');
+    env.downloads.length = 0;
+    env.el('btn-sav-export').dispatch('click');
+    assert.equal(env.downloads.length, 0);
+    assert.match(env.el('sav-message').textContent, /no battery/);
+
+    await loadViaInput(makeRom({ battery: true }), 'game.gbc.gb');
+    gb.mmu.writeByte(0x0000, 0x0A);
+    for (let i = 0; i < 16; i++) gb.mmu.writeByte(0xA000 + i, 0xC0 + i);
+    gb.mmu.writeByte(0xBFFF, 0x5A);
+    env.el('btn-sav-export').dispatch('click');
+    assert.equal(env.downloads.length, 1);
+    assert.equal(lastDownload().download, 'game.gbc.sav');
+    const sav = await env.downloadBytes(lastDownload());
+    assert.equal(sav.length, 8192, 'raw RAM, no header or trailer');
+    assert.deepEqual([...sav.subarray(0, 16)], Array.from({ length: 16 }, (_, i) => 0xC0 + i));
+    assert.equal(sav[8191], 0x5A);
+
+    // wrong sizes are rejected and change nothing
+    const input = env.el('sav-file');
+    for (const n of [0, 100, 8191, 8193, 32768]) {
+        input.files = [fakeFile('bad.sav', new Uint8Array(n).fill(1))];
+        input.dispatch('change');
+        await env.settle();
+        assert.match(env.el('sav-message').textContent, /Wrong save size/, 'size ' + n);
+        assert.equal(gb.mmu.eram[0], 0xC0, 'RAM unchanged after size ' + n);
+    }
+    assert.equal(input.value, '', 'the file input is cleared so the same file can be chosen again');
+
+    // a proper file: stored like battery RAM and the game is reset
+    const incoming = new Uint8Array(8192);
+    for (let i = 0; i < incoming.length; i++) incoming[i] = (i * 7) & 0xFF;
+    env.frames(5);
+    const ticksBefore = gb.cpu.ticks;
+    assert.ok(ticksBefore > 70224);
+    input.files = [fakeFile('mine.sav', incoming)];
+    input.dispatch('change');
+    await env.settle();
+    assert.match(env.el('sav-message').textContent, /Save loaded: mine\.sav/);
+    assert.deepEqual([...gb.mmu.eram], [...incoming]);
+    assert.deepEqual([...Utils.base64ToBytes(env.localStorage.getItem('gb_sram_game.gbc.gb'))], [...incoming], 'persisted');
+    assert.equal(gb.cpu.pc, 0x100, 'the game was reset');
+    assert.equal(gb.cpu.ticks, 0);
+    assert.equal(gb.running, true);
+    assert.equal(gb.mmu.ramDirty, false);
+    // and it survives a reload of the game
+    await loadViaInput(makeRom(), 'plain.gb');
+    await loadViaInput(makeRom({ battery: true }), 'game.gbc.gb');
+    assert.deepEqual([...gb.mmu.eram], [...incoming]);
+
+    // imported with the menu open: the menu keeps the game paused
+    env.el('btn-settings').dispatch('click');
+    assert.equal(gb.running, false);
+    input.files = [fakeFile('again.sav', incoming)];
+    input.dispatch('change');
+    await env.settle();
+    assert.equal(gb.running, false, 'still paused behind the menu');
+    closeMenuIfOpen();
+    assert.equal(gb.running, true, 'closing the menu resumes the reset game');
+});

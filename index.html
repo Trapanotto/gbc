@@ -126,8 +126,12 @@
                 <!-- LINK -->
                 <div class="sys-btn-row">
                     <button id="btn-link" class="sys-btn" aria-label="Link cable: connect two emulators">LINK CABLE</button>
+                    <button id="btn-cheats" class="sys-btn" aria-label="Cheats: Game Genie and GameShark codes">CHEATS</button>
                 </div>
                 <!-- /LINK -->
+                <div class="sys-btn-row">
+                    <button id="btn-screenshot" class="sys-btn" aria-label="Download a screenshot as PNG">SCREENSHOT</button>
+                </div>
             </div>
 
             <div class="status-area">
@@ -153,6 +157,7 @@
                 <button id="btn-turbo-mobile" class="sys-btn-mobile-state">TURBO</button>
                 <button id="btn-rewind-mobile" class="sys-btn-mobile-state" aria-label="Rewind (hold)">REWIND</button>
                 <button id="btn-debug-mobile" class="sys-btn-mobile-state" aria-label="Open the debugger">DEBUG</button>
+                <button id="btn-screenshot-mobile" class="sys-btn-mobile-state" aria-label="Download a screenshot as PNG">SHOT</button>
             </div>
             <div class="controls-upper">
                 <div class="dpad">
@@ -266,6 +271,64 @@
             </div>
         </section>
 
+        <section id="sec-cheats" aria-labelledby="h-cheats">
+            <h3 id="h-cheats">CHEATS</h3>
+            <p class="hint">Game Genie (ABC-DEF-GHI or ABC-DEF) and GameShark (01VVAAAA) codes, kept per game in this browser. Game Genie patches apply at once; GameShark codes are written every frame.</p>
+            <div class="opt-row">
+                <label for="cheat-code">CODE</label>
+                <input type="text" id="cheat-code" class="link-input" maxlength="20" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="opt-row">
+                <label for="cheat-label">NAME</label>
+                <input type="text" id="cheat-label" class="link-input" maxlength="40" autocomplete="off" spellcheck="false" placeholder="optional">
+                <button id="cheat-add" class="sys-btn">ADD</button>
+            </div>
+            <p id="cheat-error" class="hint cheat-error" role="alert"></p>
+            <p id="cheat-empty" class="hint">No cheats for this game.</p>
+            <div class="cheats">
+                    <div class="cheat-row" id="cheat-1-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-1-on"> <span id="cheat-1-text">-</span></label>
+                        <button id="cheat-1-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-2-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-2-on"> <span id="cheat-2-text">-</span></label>
+                        <button id="cheat-2-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-3-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-3-on"> <span id="cheat-3-text">-</span></label>
+                        <button id="cheat-3-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-4-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-4-on"> <span id="cheat-4-text">-</span></label>
+                        <button id="cheat-4-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-5-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-5-on"> <span id="cheat-5-text">-</span></label>
+                        <button id="cheat-5-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-6-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-6-on"> <span id="cheat-6-text">-</span></label>
+                        <button id="cheat-6-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-7-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-7-on"> <span id="cheat-7-text">-</span></label>
+                        <button id="cheat-7-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-8-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-8-on"> <span id="cheat-8-text">-</span></label>
+                        <button id="cheat-8-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-9-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-9-on"> <span id="cheat-9-text">-</span></label>
+                        <button id="cheat-9-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="cheat-10-row" style="display:none;">
+                        <label class="cheat-text"><input type="checkbox" id="cheat-10-on"> <span id="cheat-10-text">-</span></label>
+                        <button id="cheat-10-del" class="sys-btn recent-del" aria-label="Delete cheat">DEL</button>
+                    </div>
+            </div>
+        </section>
+
         <section id="sec-display" aria-labelledby="h-display">
             <h3 id="h-display">DISPLAY AND SOUND</h3>
             <div class="opt-row">
@@ -297,6 +360,14 @@
             <label class="opt-check"><input type="checkbox" id="opt-sgb" checked> Super Game Boy features (SGB games; takes effect after reset)</label>
             <label class="opt-check"><input type="checkbox" id="opt-sgb-border" checked> Show SGB border</label>
             <!-- end SGB / colour -->
+            <h3 id="h-battery">BATTERY SAVE</h3>
+            <p class="hint">Cartridge RAM as a raw .sav file (no clock data). Loading a .sav replaces the game's save and resets the game.</p>
+            <div class="opt-row">
+                <button id="btn-sav-export" class="sys-btn">EXPORT .SAV</button>
+                <label for="sav-file" class="file-btn" id="btn-sav-import">IMPORT .SAV</label>
+                <input type="file" id="sav-file" accept=".sav,.srm" style="display:none;">
+            </div>
+            <p id="sav-message" class="hint" aria-live="polite"></p>
         </section>
 
         <section id="sec-controls" aria-labelledby="h-controls">
@@ -386,6 +457,11 @@
                         <tr>
                             <th scope="row">MUTE</th>
                             <td><button id="bind-key-mute" class="sys-btn bind-btn" aria-label="Keyboard binding for MUTE">-</button></td>
+                            <td><span class="bind-none" aria-hidden="true">-</span></td>
+                        </tr>
+                        <tr>
+                            <th scope="row">SCREENSHOT</th>
+                            <td><button id="bind-key-screenshot" class="sys-btn bind-btn" aria-label="Keyboard binding for SCREENSHOT">-</button></td>
                             <td><span class="bind-none" aria-hidden="true">-</span></td>
                         </tr>
                     </tbody>

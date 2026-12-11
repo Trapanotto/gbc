@@ -4,6 +4,35 @@
 // Elements are created from every id="..." found in index.html, so a lookup of an id that
 // the page does not define returns null (like a browser) and is recorded in env.missingIds.
 import { readFileSync } from 'node:fs';
+import { resolveObjectURL } from 'node:buffer';
+import { deflateSync } from 'node:zlib';
+
+const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t;
+})();
+
+// Minimal RGBA PNG encoder (tests only); rgba = null -> opaque black.
+export function encodePng(w, h, rgba) {
+    const crc = (buf) => { let c = 0xFFFFFFFF; for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+    const chunk = (type, data) => {
+        const out = Buffer.alloc(12 + data.length);
+        out.writeUInt32BE(data.length, 0);
+        out.write(type, 4, 'latin1');
+        Buffer.from(data).copy(out, 8);
+        out.writeUInt32BE(crc(out.subarray(4, 8 + data.length)), 8 + data.length);
+        return out;
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6; // 8 bit RGBA
+    const raw = Buffer.alloc((w * 4 + 1) * h);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w * 4; x++) raw[y * (w * 4 + 1) + 1 + x] = rgba ? rgba[y * w * 4 + x] : (x % 4 === 3 ? 255 : 0);
+    }
+    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
 
 class Listeners {
     constructor() { this.map = new Map(); }
@@ -197,7 +226,18 @@ export function installFakeDom({ indexHtml }) {
     const missingIds = new Set();
 
     const ctx = new FakeCanvasContext();
-    elements.get('screen').getContext = (kind) => (kind === '2d' ? ctx : null);
+    const screen = elements.get('screen');
+    screen.getContext = (kind) => (kind === '2d' ? ctx : null);
+    screen.width = 160;
+    screen.height = 144;
+    // canvas.toBlob: a real PNG of the last image put on the canvas (what the user would get)
+    screen.toBlob = (cb, type) => {
+        const img = ctx.lastImage;
+        const blob = new Blob([encodePng(screen.width, screen.height, img && img.data && img.width === screen.width ? img.data : null)], { type });
+        queueMicrotask(() => cb(blob));
+    };
+    // <a download> clicks are recorded instead of navigating
+    const downloads = [];
 
     const docListeners = new Listeners();
     const dpad = new FakeElement(null, 'div');
@@ -211,7 +251,11 @@ export function installFakeDom({ indexHtml }) {
         },
         querySelector: (sel) => (sel === '.dpad' ? dpad : null),
         addEventListener: (t, fn, o) => docListeners.add(t, fn, o),
-        createElement: (tag) => new FakeElement(null, tag),
+        createElement: (tag) => {
+            const el = new FakeElement(null, tag);
+            if (tag === 'a') el.click = () => downloads.push({ download: el.download, href: el.href });
+            return el;
+        },
         execCommand() { return true; },
     };
     const windowListeners = new Listeners();
@@ -252,7 +296,9 @@ export function installFakeDom({ indexHtml }) {
     setGlobal('indexedDB', createFakeIndexedDB());
 
     const env = {
-        location, document, window: win, elements, missingIds, idTags, ctx, localStorage, storage, gamepads,
+        location, document, window: win, elements, missingIds, idTags, ctx, localStorage, storage, gamepads, downloads,
+        // The bytes of a recorded download (blob: URL created with URL.createObjectURL)
+        async downloadBytes(d) { return new Uint8Array(await resolveObjectURL(d.href).arrayBuffer()); },
         FakeAudioContext, FakeAudioWorkletNode, FRAME_MS,
         el: (id) => elements.get(id),
         keydown: (key, extra) => docListeners.dispatch(document, 'keydown', { key, ...extra }),

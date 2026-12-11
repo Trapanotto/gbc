@@ -25,6 +25,9 @@ Weitere Funktionen:
 - **Farben:** CGB-Farbkorrektur (aus / CGB-LCD / GBA) und mehrere DMG-Paletten.
 - **Link-Kabel (LINK):** zwei Fenster im selben Browser oder zwei Geräte über WebRTC. Ohne Server werden dafür
   ein Angebots- und ein Antwort-Code von Hand ausgetauscht; ein STUN-Server wird nur kontaktiert, wenn man es ankreuzt.
+- **Cheats (CHEATS):** Game-Genie- und GameShark-Codes, pro Spiel im Browser gespeichert.
+- **Screenshot (F2):** aktuelles Bild als PNG in Originalauflösung.
+- **Batterie-Spielstand:** unter SETTINGS als `.sav` exportieren und importieren (ohne Echtzeituhr).
 - **Debugger (DEBUG):** Disassembler, Einzelschritt (F11), Step over (F10), Step out (Shift+F11), Weiter (F9),
   Breakpoints mit Bedingungen, Watchpoints, Speicher-Editor, Tile-, Map-, Sprite- und Palettenansicht, Trace.
 
@@ -43,6 +46,7 @@ Browser sie freigibt, sonst ein Testbild.
 | `js/sgb.js` | Super Game Boy: Pakete, Paletten, Attribute, Rahmen |
 | `js/link.js` | Link-Kabel (BroadcastChannel, WebRTC) |
 | `js/debugger.js` | Debugger |
+| `js/cheats.js` | Game-Genie- und GameShark-Codes |
 | `js/main.js`, `js/storage.js` | Hauptschleife, Oberfläche, Savestates (IndexedDB) |
 | `js/settings.js`, `js/rewind.js`, `js/recent.js` | Einstellungen und Tastenbelegung, Rückspulen, zuletzt geladene ROMs |
 | `sw.js`, `manifest.webmanifest` | PWA / Offline-Betrieb |
@@ -62,7 +66,7 @@ node tools/fetch-test-roms.mjs
 Das Skript lädt außerdem dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite und rtc3test (Bildvergleiche
 gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/main.js`) mit einem nachgebauten DOM.
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 296 von 303: offen sind sechs Zusatzläufe für die CGB-Revision C und Blarggs `7-timing_effect`, das sich mit seiner eigenen Textausgabe überschreibt – dessen Prüfsumme prüft `tests/oam-bug-timing.test.mjs` getrennt); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 302 von 303: offen ist nur Blarggs `7-timing_effect`, das sich mit seiner eigenen Textausgabe überschreibt – dessen Prüfsumme prüft `tests/oam-bug-timing.test.mjs` getrennt); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 `docs.html` ist eine lokale Kopie der Pan Docs als Hardware-Referenz.

@@ -1343,3 +1343,36 @@ test('unsupported cartridge types still fall back to no mapper', () => {
     m.writeByte(0x2000, 2);
     assert.equal(bankAt4000(m), 1);
 });
+
+test('cheats hook: ROM reads go through cheats.romPatch only while patches exist; ROM image and savestate are untouched', () => {
+    const m = mk({ type: 0, banks: 2 });
+    assert.equal(m.cheats, null, 'no cheats by default');
+    assert.equal(m.readByte(0x0100), 0);
+    assert.equal(m.readByte(0x4100), 1);
+    const calls = [];
+    let patches = true;
+    m.cheats = {
+        get hasRomPatches() { return patches; },
+        romPatch(addr, v) { calls.push([addr, v]); return addr === 0x4100 ? 0x77 : v; },
+    };
+    assert.equal(m.readByte(0x4100), 0x77, 'switchable bank patched');
+    assert.equal(m.readByte(0x0100), 0, 'unpatched address passes the byte through');
+    assert.deepEqual(calls, [[0x4100, 1], [0x0100, 0]]);
+    assert.equal(m.rom[0x4100], 1, 'the ROM image is not modified');
+    assert.equal(m.readByte(0x8000 - 1) , 0xE1 & 0xFF, 'last byte of bank 1');
+    // the save format does not know about cheats
+    assert.ok(!JSON.stringify(m.save()).includes('cheat'));
+    patches = false;
+    calls.length = 0;
+    assert.equal(m.readByte(0x4100), 1, 'hasRomPatches false: no patching');
+    assert.equal(calls.length, 0);
+    // non-ROM areas are never passed through
+    m.writeByte(0xC000, 0x12);
+    patches = true;
+    assert.equal(m.readByte(0xC000), 0x12);
+    assert.equal(calls.length, 0);
+    // header parsing (loadRom) ignores installed cheats
+    m.loadRom(makeRom({ type: 1, banks: 2 }));
+    assert.equal(m.mbcType, 1);
+    assert.equal(calls.length, 0);
+});
