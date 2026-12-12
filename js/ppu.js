@@ -86,11 +86,20 @@ const FRAME_DOTS = 70224;
 // First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
 const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // CGB double speed: the PPU starts this many dots into line 0 when the LCD is turned on.
-// Fitted (not derived): 2 dots is one CPU M-cycle in double speed, i.e. the LCD behaves as if
+// FITTED (not derived): 2 dots is one CPU M-cycle in double speed, i.e. the LCD behaves as if
 // switched on at the start rather than the end of the writing M-cycle, but single speed shows
 // no such offset, so it cannot be explained by the PPU model alone (see also CGB_MODE0_EARLY).
+// The T-cycle write phases do not explain it either: SameBoy's LCDC_CGB_DOUBLE conflict keeps
+// the old enable bit until the end of the M-cycle, and its display.c has no double-speed LCD-on
+// offset (its own PPU timeline differs from this one in where line 0 starts).
 const CGB_2X_LCD_ON_DOTS = 2;
 // CGB single speed: STAT enters mode 0 this many dots early (see cgbMode0Early()).
+// FITTED (Mealybug hdma_timing-C, mooneye CGB STAT timing). SameBoy has a related but different
+// rule (single speed on every model: STAT reads mode 0 one dot before the mode-0 interrupt;
+// double speed: both one dot later), which this model, where the DMG needs no such offset,
+// does not reproduce. It is mainly the time of the mode-0 interrupt, not of STAT reads: with
+// CGB_MODE0_EARLY = 0, 44 suite ROMs fail (mostly Mealybug CGB images timed by that
+// interrupt), and a CGB STAT read phase of -3..+3 T-cycles changes that by at most one.
 const CGB_MODE0_EARLY = 2;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
@@ -105,20 +114,28 @@ const LINE0_EARLY = 4;
 // A dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
 // output, run lazily up to the current dot. In 'accurate' mode it draws every line; in 'fast'
 // mode only lines with a pixel-affecting register write during mode 3 (see the header above).
-// Dot numbers below are in units of this.cycles during mode 3 (a CPU write is seen at the end
-// of its M-cycle).
+// Dot numbers below are in units of this.cycles during mode 3. A CPU write reaches the model
+// at the T-cycle given by writePhase() (the CPU brings the PPU to exactly that T-cycle first,
+// see CPU.syncPpu), so the model needs no per-register write latency of its own.
 // First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
 // PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
-// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0, so mode 3 ends
-// END_LAG dots before the model pushes its last pixel (a fixed pipeline delay: 172 =
-// PX0 + 160 - END_LAG for a line without stalls).
-const PX0 = 15;
-const END_LAG = PX0 + 160 - MODE3_MIN;
-// Lines on which an object was fetched end OBJ_END_EARLY dots earlier still. Not a hardware
-// delay: the CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends (mooneye
-// intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this model shows a change
-// only at the end of an M-cycle (the CPU steps the PPU M-cycle by M-cycle and reads at the
-// end). Fitted to that test; it should become 0 once the CPU samples STAT at its real T-cycle.
+// plus stalls. STAT reports mode 0 from the dot in which the last (160th) pixel is pushed
+// (SameBoy Core/display.c: mode 0 is entered in the same dot as position_in_line reaches
+// 160, in single speed), i.e. END_LAG = 1 between that dot and `end` (the dot after it).
+// With the 172-dot minimum mode 3 (Pan Docs "Mode 3 length") that fixes PX0 = 172 - 160 + 1.
+// (Before the CPU wrote PPU registers at their own phase this was 15, with every write
+// latency 2 dots larger to compensate.)
+const END_LAG = 1;
+const PX0 = MODE3_MIN - 160 + END_LAG;
+// Lines on which an object was fetched end OBJ_END_EARLY dots earlier still. FITTED to mooneye
+// intr_2_mode0_timing_sprites (the CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended
+// mode 3 ends: M-cycles = floor(dots / 4)). It is not a STAT read-phase effect: with the CPU
+// able to read STAT at any T-cycle (CPU.syncPpu), OBJ_END_EARLY = 0 and a STAT read phase of
+// -3, -2, -1, +1 or +2 T-cycles all fail that test (and -3..-1 also intr_2_mode0_timing,
+// intr_2_mode3_timing, lcdon_timing-GS, hdma_timing-C); +3 passes it but fails hdma_timing-C
+// and would only move the same 3 dots into an undocumented read phase (SameBoy reads every
+// register at the M-cycle edge). The likely cause is the object-fetch stall model (Pan Docs'
+// 6..11-dot penalty) ending 3 dots later than the hardware's mode 0; unresolved.
 const OBJ_END_EARLY = 3;
 // Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
 // (bounds the look-ahead in m3End).
@@ -133,15 +150,31 @@ const CGB_DATA_LATE = 1; // CGB: tile data reads one dot later
 // Object fetch: tile data low/high read when this many stall dots are left.
 const OBJ_LO_AT = 2, OBJ_HI_AT = 0;
 const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_change_scx)
-// Write latencies (dots after the write's M-cycle end at which the new value is first used).
-const LAT_LCDC = 0, LAT_SCROLL = 0, LAT_PAL = 0, LAT_WIN = 1;
-const LAT_WX_DMG = 2; // DMG: WX is written a dot later than LCDC (m3_wx_5_change)
-const CGB_LAT_EXTRA = 2; // CGB: LCDC/scroll/window register writes reach the PPU later
-// CGB-C: BGP/OBP0/OBP1 writes reach the pixel output a dot later than on CGB-D. Empirical (fitted
-// from the Mealybug *_cgb_c reference images: m3_bgp_change(_sprites), m3_obp0_change,
-// m3_lcdc_obj_en_change_variant, m3_window_timing(_wx_0) are all their CGB-D image shifted right
-// by exactly one pixel); SameBoy does not model this difference.
-const CGB_C_PAL_LATE = 1;
+// CPU write phases of the PPU registers (see writePhase): T-cycles relative to the end of the
+// writing M-cycle (the CPU's T_WRITE), from SameBoy Core/sm83_cpu.c cycle_write() and its
+// dmg/cgb/cgb_double conflict maps: GB_CONFLICT_READ_OLD 0, READ_NEW -1, WRITE_CPU +1,
+// SCX_DMG_AND_CGB_DOUBLE -2, PALETTE_DMG -2 (old | new for one T-cycle, then new),
+// PALETTE_CGB -2 on CGB-D/E and -1 on CGB-C and older, DMG_LCDC -2, WX_DMG 0 (with the
+// "WX just changed" dot, see runLine), LCDC_CGB 0, LCDC_CGB_DOUBLE -2.
+const WP_DMG = new Int8Array(0x30);       // indexed by addr - 0xFF40 (FF40-FF6F)
+const WP_CGB = new Int8Array(0x30);
+const WP_CGB_2X = new Int8Array(0x30);
+WP_DMG[0x00] = -2; WP_DMG[0x03] = -2;                               // LCDC, SCX
+// FITTED: DMG SCY. SameBoy has GB_CONFLICT_READ_NEW (-1) for it; with this model's fetcher
+// (which takes the tile row from SCY in the dot of each bitplane read) -1 fails Mealybug
+// m3_scy_change@dmg (627 pixels), -2 matches it. So this model's DMG fetcher samples SCY one
+// dot off SameBoy's relative to the rest of its pipeline (SameBoy computes the address in
+// the dot before the read); not resolved, so -2 stays a fitted number.
+WP_DMG[0x02] = -2;                                                  // SCY
+WP_DMG[0x07] = WP_DMG[0x08] = WP_DMG[0x09] = -2;                    // BGP, OBP0, OBP1
+WP_CGB[0x07] = WP_CGB[0x08] = WP_CGB[0x09] = -2;                    // (CGB-C: -1, see writePhase)
+WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
+// Not modelled from those maps: the two-step writes (DMG_LCDC: old | new BG_EN for one
+// T-cycle; LCDC_CGB(_DOUBLE): TILE_SEL glitch window; STAT_DMG / STAT_CGB(_DOUBLE): the DMG
+// "STAT write" bug and the CGB LYC-enable delay), which are written here in one step at the
+// phase of their first step (STAT: 0). The DMG mixer's one-dot LCDC lag (runLine mixLag) and
+// the CGB TILE_SEL rule (lmFetch) stand in for the LCDC parts.
+WP_CGB_2X[0x00] = -2; WP_CGB_2X[0x03] = -2;                         // LCDC, SCX
 // Bit-reversed bytes (horizontal flip of a tile row)
 const REV8 = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {
@@ -246,6 +279,9 @@ export class PPU {
 
         this.mode = 2;
         this.cycles = 0;
+        this.halfT = 0;        // CGB double speed: a CPU T-cycle (half a dot) not yet run (see tick())
+        this.stallLock = 0;    // speed-switch stall: 0 none, 1 no VRAM/OAM access, 2 no OAM (see speedStall)
+        this.lineBlack = false; // current line's pixels are black (stallLock 1 when its mode 3 began)
         this.frameComplete = false;
         this.statLine = false; // STAT interrupt line (for rising-edge detection)
         this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
@@ -355,6 +391,9 @@ export class PPU {
         this.sgbColorEnabled = false;
 
         this.cycles = 0;
+        this.halfT = 0;
+        this.stallLock = 0;
+        this.lineBlack = false;
         this.mode = 2;
         this.mode3Len = MODE3_MIN;
         this.lineScx7 = 0;
@@ -566,19 +605,46 @@ export class PPU {
         for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
     }
 
+    // T-cycle at which the PPU sees a CPU write to `addr`, relative to the end of the writing
+    // M-cycle (the CPU's T_WRITE), in CPU T-cycles; the CPU brings the PPU to that T-cycle
+    // before calling writeByte() (CPU.syncPpu).
+    // LCD on/off (LCDC bit 7) is not moved: SameBoy changes the enable bit one T-cycle after
+    // the -2 of DMG_LCDC and then delays a DMG LCD start by one more dot (display state 23),
+    // CGB LCDC_CGB(_DOUBLE) change it at 0: in all cases the LCD switches at the end of the
+    // M-cycle. Likewise BG_EN in double speed (LCDC_CGB_DOUBLE keeps it for 2 T-cycles).
+    writePhase(addr, val) {
+        const i = addr - 0xFF40;
+        if (i < 0 || i >= 0x30) return 0;
+        const mmu = this.mmu;
+        let d;
+        if (!mmu.cgbHardware) d = WP_DMG[i];
+        else {
+            const io = mmu.ioHandler;
+            if (io && io.doubleSpeed) {
+                d = WP_CGB_2X[i];
+                if (i === 0 && ((val ^ this.lcdc) & 0x81)) d = 0;
+                return d;
+            }
+            d = WP_CGB[i];
+            if (d === -2 && this.cgbRevision === 'C') d = -1;
+        }
+        if (i === 0 && ((val ^ this.lcdc) & 0x80)) d = 0;
+        return d;
+    }
+
     // Registers that affect pixels call m3Sync() (via inPx()) BEFORE the new value is applied
     // during pixel transfer, so the dot model has drawn the line up to "now" with the old value.
     //
-    // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU to the end
-    // of the M-cycle doing the access before every VRAM/OAM/IO access, so `this.cycles` is
-    // the exact dot of the write. Without a bus (callers stepping the PPU per instruction),
-    // it still points at the start of the writing instruction.
+    // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU before every
+    // VRAM/OAM/IO access - for a write to one of these registers to the T-cycle writePhase()
+    // gives - so `this.cycles` is the exact dot of the write. Without a bus (callers stepping
+    // the PPU per instruction, or writing directly), it is wherever the caller left the PPU.
     writeByte(addr, val) {
         switch (addr) {
             case 0xFF40: {
                 const m3 = this.inPx() && val !== this.lcdc && (this.lcdc & 0x80) !== 0;
                 if (m3) {
-                    this.m3Sync(LAT_LCDC);
+                    this.m3Sync();
                     // DMG: switching objects off during an object fetch aborts it; pixel output
                     // resumes at once and the object is not drawn (m3_lcdc_obj_en_change_variant).
                     const m = this.lm;
@@ -627,10 +693,10 @@ export class PPU {
                 this.stat = (this.stat & 0x07) | (val & 0x78);
                 this.updateStatLine(true);
                 break;
-            case 0xFF42: if (this.inPx() && val !== this.scy) this.m3Sync(LAT_SCROLL); this.scy = val; break;
+            case 0xFF42: if (this.inPx() && val !== this.scy) this.m3Sync(); this.scy = val; break;
             case 0xFF43:
                 if (this.inPx() && val !== this.scx) {
-                    this.m3Sync(LAT_SCROLL);
+                    this.m3Sync();
                     this.scx = val;
                     if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
                 }
@@ -653,10 +719,10 @@ export class PPU {
             case 0xFF49:
                 if (this.inPx() && val !== this.obp1) this.m3PalWrite(2, val);
                 this.obp1 = val; this.updateDmgPalette(2); break;
-            case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(LAT_WIN); this.wy = val; break;
+            case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(); this.wy = val; break;
             case 0xFF4B:
                 if (this.inPx() && val !== this.wx) {
-                    this.m3Sync(this.mmu.cgbHardware ? LAT_WIN : LAT_WX_DMG);
+                    this.m3Sync();
                     this.wx = val;
                     this.lm.wxDot = this.lm.dot;
                     this.m3Retime();
@@ -666,7 +732,7 @@ export class PPU {
 
             case 0xFF68: this.bgpi = val; break;
             case 0xFF69: {
-                if (this.inPx()) this.m3Sync(LAT_PAL, false);
+                if (this.inPx()) this.m3Sync();
                 const i = this.bgpi & 0x3F;
                 this.cgbBgPal[i] = val;
                 this.updateCgbEntry(false, i);
@@ -675,7 +741,7 @@ export class PPU {
             }
             case 0xFF6A: this.obpi = val; break;
             case 0xFF6B: {
-                if (this.inPx()) this.m3Sync(LAT_PAL, false);
+                if (this.inPx()) this.m3Sync();
                 const i = this.obpi & 0x3F;
                 this.cgbObjPal[i] = val;
                 this.updateCgbEntry(true, i);
@@ -734,6 +800,29 @@ export class PPU {
 
     // ---- Timing ---------------------------------------------------------
 
+    // Advance by `t` CPU T-cycles (the CPU's clock: 4 per M-cycle in either speed). Single
+    // speed: one dot per T-cycle. CGB double speed: one dot per two T-cycles; an odd T-cycle
+    // is kept in halfT, so the CPU can bring the PPU to any T-cycle of an M-cycle (CPU.syncPpu).
+    tick(t) {
+        const io = this.mmu.ioHandler;
+        if (io && io.doubleSpeed) {
+            t += this.halfT;
+            this.halfT = t & 1;
+            t >>= 1;
+        }
+        if (t > 0) this.step(t);
+    }
+
+    // CGB speed switch: the CPU is stopped for 8200 T-cycles after STOP, and the PPU's VRAM/OAM
+    // access stays locked as it was when the stall began (Pan Docs FF4D "KEY1"): begun in mode 0
+    // or 1, the PPU can read no video memory and lines drawn meanwhile are black; in mode 2 it
+    // cannot read OAM, so no objects are found; in mode 3 nothing changes.
+    speedStall(on) {
+        if (!on || !(this.lcdc & 0x80)) { this.stallLock = 0; return; }
+        const m = this.mode;
+        this.stallLock = m === 3 ? 0 : (m === 2 ? 2 : 1);
+    }
+
     // `this.cycles` counts dots since the start of the current mode (mode 1: of the current
     // line). With the LCD off it counts dots towards the next blank frame.
     // Accurate mode: one state machine; the OAM scan and the mode-3 model are brought up to the
@@ -788,10 +877,10 @@ export class PPU {
                         if (this.cycles < LCD_ON_MODE0_DOTS) return;
                         this.cycles -= LCD_ON_MODE0_DOTS;
                         this.lcdOnLine = false;
-                        // (objects are still selected, all at once, when mode 3 starts)
-                        this.scanIdx = 0;
+                        // No OAM scan, so no objects on this line (SameBoy Core/display.c, first
+                        // line 0 after LCD on: n_visible_objs = 0 and no add_object_from_index).
+                        this.scanIdx = 40;
                         this.spCount = 0;
-                        this.scanTo(MODE2_DOTS);
                         this.startMode3();
                         break;
                     }
@@ -921,6 +1010,10 @@ export class PPU {
         let i = this.scanIdx;
         const n = dot >= MODE2_DOTS ? 40 : (dot + 1) >> 1;
         if (i >= n) return;
+        // OAM DMA in progress: every entry read now is off-screen (Pan Docs "OAM DMA Transfer").
+        // The CPU clocks the PPU M-cycle by M-cycle while a DMA runs, so it applies per entry.
+        // Likewise while a speed-switch stall keeps OAM locked (speedStall).
+        if ((this.mmu.dmaActive && this.mmu.dmaOamWord() >= 0) || this.stallLock !== 0) { this.scanIdx = n; return; }
         const oam = this.mmu.oam, y = this.ly;
         const spO = this.spO, spX = this.spX, spRow = this.spRow;
         let count = this.spCount;
@@ -997,7 +1090,7 @@ export class PPU {
                         if (this.cycles < LCD_ON_MODE0_DOTS) return;
                         this.cycles -= LCD_ON_MODE0_DOTS;
                         this.lcdOnLine = false;
-                        this.startMode3();
+                        this.startMode3(true); // no OAM scan: no objects on this line
                         break;
                     }
                     const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
@@ -1083,18 +1176,20 @@ export class PPU {
     // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
     // Accurate mode: the OAM scan is already done (scanTo) and the line model starts at dot 0;
     // mode3Len is only known when mode 3 ends (m3End).
-    startMode3() {
+    // noScan: first line after LCD on, which has no OAM scan (no objects).
+    startMode3(noScan = false) {
         this.setMode(3);
         this.lm.slow = false;
         this.lineScx7 = this.scx & 7;
         this.winTriggered = false;
+        this.lineBlack = this.stallLock === 1;
         if (this.accuracy !== 'fast') {
             this.scanFinish();
             this.mode3Len = MODE3_MIN; // placeholder until m3End
             this.beginSlow();
             return;
         }
-        this.scanSprites();
+        if (noScan || this.stallLock !== 0) { this.spCount = 0; this.spH16 = (this.lcdc & 0x04) !== 0; } else this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
     }
 
@@ -1118,10 +1213,15 @@ export class PPU {
             this.runLine(0x7FFFFFFF, false);
             m.slow = false;
             if (m.winCount) this.windowLine++;
-            return;
+        } else {
+            this.renderRange(0, 160);
+            if (this.winTriggered) this.windowLine++;
         }
-        this.renderRange(0, 160);
-        if (this.winTriggered) this.windowLine++;
+        // drawn during a speed-switch stall without access to video memory (speedStall)
+        if (this.lineBlack) {
+            this.lineBlack = false;
+            if (this.ly < 144) this.pix32.fill(pack(0, 0, 0), this.ly * 160, this.ly * 160 + 160);
+        }
     }
 
     // ---- Mode 3 dot model -------------------------------------------------
@@ -1133,19 +1233,19 @@ export class PPU {
 
     // A pixel-affecting register is about to change during pixel transfer: switch the line to
     // the dot model (the registers have not changed since mode 3 started, so it can start
-    // from dot 0) and run it up to the dot at which the new value is first used.
-    m3Sync(lat, fetchReg = true) {
+    // from dot 0) and run it up to now: the CPU has brought the PPU to the T-cycle at which
+    // this register is written (writePhase), so the new value is used from this dot on.
+    m3Sync() {
         if (!(this.lcdc & 0x80)) return;
         if (!this.lm.slow) this.beginSlow();
         this.lm.pEnd = -1; // a register changes: m3End's look-ahead is void
-        if (fetchReg && this.mmu.cgbHardware) lat += CGB_LAT_EXTRA;
-        this.runLine((this.mode === 3 ? this.cycles : this.mode3Len + this.cycles) + lat, false);
+        this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
     }
 
     // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
-    // palette reads as old | new.
+    // palette reads as old | new (SameBoy GB_CONFLICT_PALETTE_DMG).
     m3PalWrite(which, val) {
-        this.m3Sync(this.mmu.cgbHardware && this.cgbRevision === 'C' ? LAT_PAL + CGB_C_PAL_LATE : LAT_PAL, false);
+        this.m3Sync();
         if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
         const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
         if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
@@ -1389,9 +1489,17 @@ export class PPU {
     }
 
     // Object tile data read (hi: 0 = low bitplane, 1 = high), with the OBJ size as of now.
+    // OAM DMA in progress: tile number and attributes come from the 16-bit word the DMA is
+    // writing (Pan Docs "OAM DMA Transfer"; lmObjOam gives the offset to read them from).
+    lmObjOam(s) {
+        const mmu = this.mmu;
+        if (mmu.dmaActive) { const w = mmu.dmaOamWord(); if (w >= 0) return w - 2; }
+        return this.spO[s];
+    }
+
     lmObjByte(s, hi) {
         const mmu = this.mmu;
-        const o = this.spO[s];
+        const o = this.lmObjOam(s);
         const attr = mmu.oam[o + 3];
         const h16 = (this.lcdc & 0x04) !== 0;
         let t = mmu.oam[o + 2];
@@ -1408,7 +1516,7 @@ export class PPU {
         const mmu = this.mmu;
         const cgb = !!mmu.cgbMode;
         const o = this.spO[s];
-        const attr = mmu.oam[o + 3];
+        const attr = mmu.oam[this.lmObjOam(s) + 3];
         const b1 = m.oLo, b2 = m.oHi;
         const a = (cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0)) | (attr & 0x80);
         const cgbPrio = cgb && !(mmu.opri & 1);
@@ -1796,6 +1904,9 @@ export class PPU {
             lyWrapped: this.lyWrapped,
             lcdOnLine: this.lcdOnLine,
             cgbRevision: this.cgbRevision,
+            halfT: this.halfT,
+            stallLock: this.stallLock,
+            lineBlack: this.lineBlack,
             spH16: this.spH16,
             spO: Array.from(this.spO.subarray(0, this.spCount)),
             spX: Array.from(this.spX.subarray(0, this.spCount)),
@@ -1863,6 +1974,9 @@ export class PPU {
         this.lyWrapped = !!data.lyWrapped;
         this.lcdOnLine = !!data.lcdOnLine;
         this.cgbRevision = data.cgbRevision === 'C' ? 'C' : 'D'; // absent in older states
+        this.halfT = data.halfT === 1 ? 1 : 0; // absent in older states
+        this.stallLock = data.stallLock === 1 || data.stallLock === 2 ? data.stallLock : 0;
+        this.lineBlack = !!data.lineBlack;
         // absent in older states: their lines were completed when mode 3 ended
         this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
         this.selGlitch = 0;

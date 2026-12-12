@@ -731,7 +731,12 @@ export class MMU {
             if (!cpu || cpu.pend < 0) this.runHdma();
             if (this.dmaStart === 0 && !this.dmaActive) { this.dmaState = this.hdmaRun ? 1 : 0; return; }
         }
-        while (mcycles-- > 0 && this.dmaState !== 0) {
+        this.stepOamDma(mcycles);
+    }
+
+    /** OAM DMA only: advance it by `mcycles` M-cycles (one byte at the end of each). */
+    stepOamDma(mcycles) {
+        while (mcycles-- > 0 && (this.dmaStart > 0 || this.dmaActive)) {
             if (this.dmaStart > 0 && --this.dmaStart === 0) {
                 this.dmaSrc = this.dmaPendingSrc;
                 this.dmaIndex = 0;
@@ -746,9 +751,15 @@ export class MMU {
                 this.dmaIndex = i + 1;
             } else {
                 this.dmaActive = false; // released one M-cycle after the last byte
-                if (this.dmaStart === 0 && !this.hdmaRun) this.dmaState = 0;
             }
         }
+        if (this.dmaStart === 0 && !this.dmaActive && !this.hdmaRun) this.dmaState = 0;
+    }
+
+    /** The PPU's view of OAM while an OAM DMA writes it (Pan Docs "OAM DMA Transfer"):
+     *  -1 = no DMA, else the OAM offset of the 16-bit word the DMA is writing. */
+    dmaOamWord() {
+        return (this.dmaActive && this.dmaIndex < 160) ? (this.dmaIndex & 0xFE) : -1;
     }
 
     // ------------------------------------------------------------------
@@ -818,6 +829,9 @@ export class MMU {
 
     // Schedule the transfer: it runs at the end of the current CPU instruction, when the
     // CPU (between instructions: pend < 0) steps OAM DMA - or right now without a CPU.
+    // This is SameBoy's model too (sm83_cpu.c: GB_hdma_run() right after the opcode fetch of
+    // the next instruction). Stealing from the M-cycle in which HBlank starts instead (mid-
+    // instruction) fails Mealybug hdma_timing-C, so the CPU yields only at instruction edges.
     hdmaRequest() {
         this.hdmaRun = true;
         const cpu = this.ioHandler && this.ioHandler.cpu;

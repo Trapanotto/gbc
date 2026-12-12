@@ -110,7 +110,8 @@ test('every PPU/MMU/IO/CPU field set by the reset paths is saved (guards against
             'hasBattery', 'hasRtc', 'ramDirty', 'eram', 'ramOffset', 'ramAddrMask', 'ramOr', 'ramWriteMask',
             'rtcReg', 'now', 'vramOffset', 'wramOffset', 'ppu', 'ppuBlocks', 'ioHandler', 'apu',
             'dmaState', 'ramSizeExpected', 'mbcType', 'cameraSource'],
-        cpu: ['mmu', 'pend', 'flushed', 'bus', 'ppu', 'apu', 'io', 'apuPend', 'special', 'ticks'],
+        // ppuLag: like pend, instruction-internal (0 again at every instruction boundary)
+        cpu: ['mmu', 'pend', 'flushed', 'bus', 'ppu', 'apu', 'io', 'apuPend', 'special', 'ticks', 'ppuLag'],
     };
     const m = machine(true);
     const parts = { ppu: m.ppu, io: m.io, mmu: m.mmu, cpu: m.cpu };

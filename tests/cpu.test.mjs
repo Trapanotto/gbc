@@ -627,7 +627,7 @@ test('illegal opcodes lock the CPU until reset()', () => {
 function mkBus(bytes, org = 0x8000) {
     const { cpu, mmu } = mk(bytes, org);
     mmu.dmaState = 0;
-    const ppu = { t: 0, step(c) { this.t += c; } };
+    const ppu = { t: 0, step(c) { this.t += c; }, tick(c) { this.t += c; } };
     const apu = { step() {} };
     const io = { doubleSpeed: false, updateTimers() {} };
     const log = [];
@@ -756,7 +756,7 @@ test('bus attached: HALT exit and idle() advance the peripherals by the cycles r
 function mkIrqBus(bytes, at) {
     const { cpu, mmu } = mk(bytes);
     mmu.dmaState = 0;
-    const ppu = { step() {} };
+    const ppu = { step() {}, tick() {} };
     const apu = { step() {} };
     const io = { t: 0, doubleSpeed: false, updateTimers(c) { this.t += c; if (this.t >= at) mmu.io[0x0F] |= 4; } };
     cpu.attachBus({ ppu, apu, io });
@@ -809,7 +809,7 @@ test('T-cycles: HALT wakes at the first T4 sample after IF rises; HALT bug with 
 test('T-cycles: CGB speed switch stops the CPU for 8200 T-cycles with DIV stopped', () => {
     const { cpu, mmu } = mk([0x10, 0x00, 0x10, 0x00]);
     mmu.dmaState = 0; mmu.cgbMode = true;
-    const ppu = { t: 0, step(c) { this.t += c; } };
+    const ppu = { t: 0, step(c) { this.t += c; }, tick(c) { this.t += io.doubleSpeed ? c / 2 : c; } }; // CPU T-cycles in, dots counted
     const apu = { t: 0, divStopped: false, stopped: 0, step(c) { this.t += c; if (this.divStopped) this.stopped += c; } };
     const io = { t: 0, doubleSpeed: false, prepareSpeedSwitch: true, resets: 0,
         updateTimers(c) { this.t += c; }, resetDiv() { this.resets++; } };
@@ -832,9 +832,10 @@ test('T-cycles: an OAM DMA in flight redirects CPU accesses on its bus (bus conf
     mmu.dmaState = 1; mmu.dmaActive = true;
     let steps = 0;
     mmu.stepDma = () => { steps++; };
+    mmu.stepOamDma = () => { steps++; };
     mmu.dmaBusAddr = (a) => (a < 0xFE00 && a !== 0x100 && a !== 0x101 ? 0xC042 : a);
     mmu.mem[0xC042] = 0x99; mmu.mem[0xC000] = 0x11;
-    cpu.attachBus({ ppu: { step() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {} } });
+    cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {} } });
     cpu.d = 0xC0; cpu.e = 0x00;
     cpu.step();
     assert.equal(cpu.a, 0x99);                           // read reached the DMA's address

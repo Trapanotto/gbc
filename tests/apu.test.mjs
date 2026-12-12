@@ -244,7 +244,7 @@ describe('frame sequencer follows the system counter (DIV bit 4, bit 5 in double
         const cpu = new CPU(mmu);
         const io = new IO(cpu, mmu, null);
         mmu.attachIO(io); mmu.attachAPU(apu);
-        cpu.attachBus({ ppu: { step() {}, oamBug() {} }, apu, io });
+        cpu.attachBus({ ppu: { step() {}, tick() {}, oamBug() {} }, apu, io });
         mmu.loadRom(rom);
         const log = console.log; console.log = () => {};
         try { cpu.reset(true, true); } finally { console.log = log; }

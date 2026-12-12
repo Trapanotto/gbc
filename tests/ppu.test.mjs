@@ -177,12 +177,12 @@ function stepUntil(ppu, pred, limit = 5000) {
     assert.ok(pred(), 'condition not reached');
 }
 // Position at the start of mode 3 of line `ly`, then advance to pixel x (without objects or
-// window, pixel x is output at mode-3 dot 15 + SCX%8 + x; a DMG write made at that dot is seen
-// from that pixel on).
+// window, pixel x is output at mode-3 dot 13 + SCX%8 + x; a write the PPU sees at that dot is seen
+// from that pixel on - written directly here, i.e. without the CPU's per-register write phase).
 function toPixel(ppu, ly, x) {
     stepUntil(ppu, () => ppu.ly === ly && ppu.mode === 3);
     assert.equal(ppu.cycles, 0);
-    const d = 15 + (ppu.scx & 7) + x;
+    const d = 13 + (ppu.scx & 7) + x;
     if (d) ppu.step(d);
 }
 // The line is completed a few dots into HBlank (the last pixels are output after STAT mode 0).
@@ -516,7 +516,7 @@ test('mode 3: fast path and dot-accurate line model agree (random lines)', () =>
         ppu.beginSlow();
         const m = ppu.lm, snap = Object.assign({}, m);
         ppu.runLine(1e9, true);
-        const len = Math.min(289, m.end - 3 - (m.drawn ? 3 : 0));
+        const len = Math.min(289, m.end - 1 - (m.drawn ? 3 : 0)); // mode 0 from the last pixel's dot
         Object.assign(m, snap);
         ppu.finishLine(); ppu.flushLine();
         const ctx = `iter ${iter}`;

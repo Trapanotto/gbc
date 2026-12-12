@@ -1,0 +1,317 @@
+// CPU <-> PPU synchronisation below the M-cycle: the PPU clocked in CPU T-cycles (PPU.tick,
+// half dots in CGB double speed), split sync (CPU.syncPpu) for per-register write phases
+// (PPU.writePhase, after SameBoy's conflict maps), IF write phase, OAM DMA / PPU interleave and
+// the PPU's view of OAM during a DMA, the LCD-on line without OAM scan, and the speed-switch stall.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { CPU } from '../js/cpu.js';
+import { MMU } from '../js/mmu.js';
+import { PPU } from '../js/ppu.js';
+import { APU } from '../js/apu.js';
+import { IO } from '../js/io.js';
+import { SGB } from '../js/sgb.js';
+
+const quiet = (fn) => { const l = console.log; console.log = () => {}; try { return fn(); } finally { console.log = l; } };
+
+// 32 KiB ROM-only cartridge: `prog` at 0150 (entry 0100: nop; jp 0150).
+function romWith(prog, cgb = false) {
+    const rom = new Uint8Array(0x8000);
+    rom.set([0x00, 0xC3, 0x50, 0x01], 0x100);
+    rom[0x143] = cgb ? 0x80 : 0x00;
+    let sum = 0;
+    for (let i = 0x134; i <= 0x14C; i++) sum = (sum - rom[i] - 1) & 0xFF;
+    rom[0x14D] = sum;
+    rom.set(prog, 0x150);
+    return rom;
+}
+
+function machine(prog, { cgb = false } = {}) {
+    return quiet(() => {
+        const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+        const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+        mmu.verbose = false;
+        mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu, apu, io });
+        mmu.loadRom(romWith(prog, cgb));
+        cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        return { mmu, cpu, ppu, apu, io };
+    });
+}
+
+// Count the dots the PPU is clocked by and record (dots, ppuLag, halfT) at every PPU/IF write.
+function instrument(m) {
+    const rec = { dots: 0, writes: [] };
+    const step = m.ppu.step.bind(m.ppu);
+    m.ppu.step = (n) => { rec.dots += n; step(n); };
+    const wb = m.mmu.writeByte.bind(m.mmu);
+    m.mmu.writeByte = (a, v) => {
+        if (a >= 0xFF00) rec.writes.push({ a, dots: rec.dots, lag: m.cpu.ppuLag, half: m.ppu.halfT });
+        wb(a, v);
+    };
+    return rec;
+}
+const at = (rec, a) => rec.writes.find((w) => w.a === a);
+
+test('PPU.tick: CPU T-cycles in, dots out; double speed keeps the half dot', () => {
+    const mk = (ds) => {
+        const mmu = new MMU();
+        mmu.ioHandler = { doubleSpeed: ds };
+        const ppu = new PPU(mmu); ppu.reset();
+        return ppu;
+    };
+    const a = mk(false), b = mk(false);
+    for (let i = 0; i < 1000; i++) a.tick(1 + (i % 7));
+    b.step(Array.from({ length: 1000 }, (_, i) => 1 + (i % 7)).reduce((s, v) => s + v, 0));
+    assert.deepEqual(a.save(), b.save());
+
+    const c = mk(true), d = mk(true);
+    c.tick(3);
+    assert.equal(c.halfT, 1);
+    assert.equal(c.cycles, d.cycles + 1);
+    let t = 3;
+    for (let i = 0; i < 2000; i++) { const n = 1 + (i % 5); c.tick(n); t += n; }
+    d.step(t >> 1);
+    assert.equal(c.halfT, t & 1);
+    const sc = c.save(), sd = d.save();
+    sc.halfT = sd.halfT = 0;
+    assert.deepEqual(sc, sd);
+});
+
+test('CPU.syncPpu: a PPU register write reaches the PPU at its own T-cycle, the gap closes after', () => {
+    // ld a,E4; ldh (45),a [LYC, phase 0]; ldh (47),a [BGP, DMG phase -2]; ldh (4B),a [WX, DMG 0]
+    const m = machine([0x3E, 0xE4, 0xE0, 0x45, 0xE0, 0x47, 0xE0, 0x4B, 0x18, 0xFE]);
+    const rec = instrument(m);
+    let t = 0;
+    for (let i = 0; i < 6; i++) t += m.cpu.step();
+    const lyc = at(rec, 0xFF45), bgp = at(rec, 0xFF47), wx = at(rec, 0xFF4B);
+    assert.equal(lyc.lag, 0);
+    assert.equal(bgp.dots - lyc.dots, 12 - 2, 'BGP is seen 2 dots before the end of its M-cycle');
+    assert.equal(bgp.lag, 2, 'the PPU stands 2 T-cycles behind timer/APU/DMA meanwhile');
+    assert.equal(wx.dots - lyc.dots, 24, 'WX: end of the M-cycle again (the gap was closed)');
+    assert.equal(wx.lag, 0);
+    assert.equal(m.cpu.ppuLag, 0, 'no gap at the instruction boundary');
+    assert.equal(rec.dots, t, 'the PPU ran exactly the T-cycles the CPU took (single speed)');
+});
+
+test('CPU.syncPpu: CGB write phases (palette -2 on CGB-D, -1 on CGB-C, WX/LYC +1) and double-speed half dots', () => {
+    // ld a,0; ldh (45),a; ldh (47),a; ldh (4B),a; ldh (0F),a   (writes 12 T-cycles apart)
+    const prog = [0x3E, 0x00, 0xE0, 0x45, 0xE0, 0x47, 0xE0, 0x4B, 0xE0, 0x0F, 0x18, 0xFE];
+    // dots after the LYC write at which BGP / WX / IF are seen, and the PPU's half dot at IF.
+    // Single speed: LYC +1, BGP -2 (C: -1), WX +1, IF +1. Double speed (2 T-cycles a dot):
+    // LYC, BGP, WX 0, IF +1 -> 18.5 dots.
+    for (const [rev, ds, bgp, wx, iff, half] of [
+        ['D', false, 9, 24, 36, 0], ['C', false, 10, 24, 36, 0], ['D', true, 6, 12, 18, 1], ['C', true, 6, 12, 18, 1]]) {
+        const m = machine(prog, { cgb: true });
+        m.ppu.cgbRevision = rev;
+        m.io.doubleSpeed = ds;
+        const rec = instrument(m);
+        for (let i = 0; i < 7; i++) m.cpu.step();
+        const l = at(rec, 0xFF45).dots;
+        const ctx = `CGB-${rev} ${ds ? 'double' : 'single'} speed`;
+        assert.equal(at(rec, 0xFF47).dots - l, bgp, ctx + ': BGP');
+        assert.equal(at(rec, 0xFF4B).dots - l, wx, ctx + ': WX');
+        assert.equal(at(rec, 0xFF0F).dots - l, iff, ctx + ': IF');
+        assert.equal(at(rec, 0xFF0F).half, half, ctx + ': half dot kept by the PPU');
+        assert.equal(m.cpu.ppuLag, 0, ctx);
+        assert.equal(m.ppu.halfT, 0, ctx + ': whole dots again at the instruction boundary');
+    }
+});
+
+test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
+    const p = (cgb, ds, rev, addr, val, lcdc = 0x91) => {
+        const mmu = new MMU();
+        mmu.cgbHardware = cgb;
+        mmu.ioHandler = { doubleSpeed: ds };
+        const ppu = new PPU(mmu);
+        ppu.lcdc = lcdc; ppu.cgbRevision = rev;
+        return ppu.writePhase(addr, val);
+    };
+    // DMG: LCDC -2 (but LCD on/off at the M-cycle end), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2
+    assert.equal(p(false, false, 'D', 0xFF40, 0x93), -2);
+    assert.equal(p(false, false, 'D', 0xFF40, 0x11), 0);
+    assert.equal(p(false, false, 'D', 0xFF43, 1), -2);
+    assert.equal(p(false, false, 'D', 0xFF42, 1), -2);
+    for (const a of [0xFF47, 0xFF48, 0xFF49]) assert.equal(p(false, false, 'D', a, 1), -2);
+    for (const a of [0xFF41, 0xFF45, 0xFF4A, 0xFF4B]) assert.equal(p(false, false, 'D', a, 1), 0);
+    // CGB single speed
+    assert.equal(p(true, false, 'D', 0xFF47, 1), -2);
+    assert.equal(p(true, false, 'C', 0xFF47, 1), -1);
+    assert.equal(p(true, false, 'D', 0xFF4B, 1), 1);
+    assert.equal(p(true, false, 'D', 0xFF45, 1), 1);
+    for (const a of [0xFF40, 0xFF42, 0xFF43, 0xFF4A, 0xFF69, 0xFF6B]) assert.equal(p(true, false, 'D', a, 0x93), 0);
+    // CGB double speed: LCDC -2 unless BG_EN / LCD enable change, SCX -2, the rest 0
+    assert.equal(p(true, true, 'D', 0xFF40, 0x93), -2);
+    assert.equal(p(true, true, 'D', 0xFF40, 0x90), 0);
+    assert.equal(p(true, true, 'D', 0xFF43, 1), -2);
+    for (const a of [0xFF45, 0xFF47, 0xFF4B]) assert.equal(p(true, true, 'D', a, 1), 0);
+});
+
+test('IF write: the CPU write lands one T-cycle after the M-cycle edge (PPU one T-cycle ahead)', () => {
+    // ld a,0; ldh (45),a; ldh (0F),a
+    const m = machine([0x3E, 0x00, 0xE0, 0x45, 0xE0, 0x0F, 0x18, 0xFE]);
+    const rec = instrument(m);
+    for (let i = 0; i < 8; i++) m.cpu.step();
+    const lyc = at(rec, 0xFF45), iff = at(rec, 0xFF0F);
+    assert.equal(iff.dots - lyc.dots, 12 + 1);
+    assert.equal(iff.lag, -1);
+    assert.equal(m.cpu.ppuLag, 0);
+});
+
+test('a PPU request raised before the interrupt sample is seen at T_IRQ, also with a gap pending', () => {
+    // sync() closes a PPU gap even when no other T-cycles are pending (interrupt dispatch
+    // samples IF after it).
+    const m = machine([0x18, 0xFE]);
+    const rec = instrument(m);
+    m.cpu.step();
+    const d0 = rec.dots;
+    m.cpu.ppuLag = 3;
+    m.cpu.pend = 0;
+    m.cpu.sync();
+    assert.equal(rec.dots - d0, 3);
+    assert.equal(m.cpu.ppuLag, 0);
+    m.cpu.pend = -4;
+    // HALT (IME=0): woken by the LY=LYC request at the first T_IRQ sample at or after its dot.
+    // ld a,40; ldh (41),a; ld a,05; ldh (45),a; ld a,02; ldh (FF),a; xor a; ldh (0F),a; halt; nop; jr -2
+    const h = machine([0x3E, 0x40, 0xE0, 0x41, 0x3E, 0x05, 0xE0, 0x45, 0x3E, 0x02, 0xE0, 0xFF, 0xAF, 0xE0, 0x0F, 0x76, 0x00, 0x18, 0xFE]);
+    const hr = instrument(h);
+    let raisedAt = -1;
+    const upd = h.ppu.updateStatLine.bind(h.ppu);
+    h.ppu.updateStatLine = (r) => {
+        const before = h.mmu.io[0x0F] & 2;
+        upd(r);
+        if (!before && (h.mmu.io[0x0F] & 2) && raisedAt < 0 && h.cpu.halted) raisedAt = hr.dots;
+    };
+    let wokeAt = -1, wasHalted = false;
+    for (let i = 0; i < 20000 && wokeAt < 0; i++) {
+        const d = hr.dots;
+        h.cpu.step();
+        if (wasHalted && !h.cpu.halted) wokeAt = d; // IF & IE sampled at the start of this step
+        wasHalted = h.cpu.halted;
+    }
+    assert.ok(raisedAt > 0 && wokeAt > 0, 'LY=LYC request raised during HALT, CPU woke');
+    assert.ok(wokeAt - raisedAt >= 0 && wokeAt - raisedAt < 4, `sampled ${wokeAt - raisedAt} dots after the request`);
+});
+
+test('OAM DMA: PPU dots and DMA bytes interleave M-cycle by M-cycle (PPU first, byte at the M-cycle end)', () => {
+    // ld a,C0; ldh (46),a; then spin in a loop for the DMA's duration
+    const m = machine([0x3E, 0xC0, 0xE0, 0x46, 0x3E, 0x30, 0x3D, 0x20, 0xFD, 0x18, 0xFE]);
+    const rec = instrument(m);
+    const bytes = [];
+    const so = m.mmu.stepOamDma.bind(m.mmu);
+    m.mmu.stepOamDma = (n) => { const i = m.mmu.dmaIndex, act = m.mmu.dmaActive; so(n); if (m.mmu.dmaActive && m.mmu.dmaIndex !== i) bytes.push(rec.dots); else if (!act && m.mmu.dmaActive) bytes.push(rec.dots); };
+    for (let i = 0; i < 200; i++) m.cpu.step();
+    assert.ok(bytes.length >= 160, `DMA copied ${bytes.length} bytes`);
+    for (let i = 1; i < 160; i++) assert.equal(bytes[i] - bytes[i - 1], 4, `byte ${i}: one M-cycle after the previous one`);
+});
+
+// PPU-only scenes (as in tests/ppu.test.mjs): a mock MMU with an OAM DMA view.
+function scene(cgb = false) {
+    const mmu = {
+        vram: new Uint8Array(16384), oam: new Uint8Array(160), io: new Uint8Array(256), rom: new Uint8Array(0x8000),
+        cgbMode: cgb, cgbHardware: cgb, opri: 0, stepHDMA() {},
+        dmaActive: false, dmaWord: -1, dmaOamWord() { return this.dmaWord; },
+    };
+    const ppu = new PPU(mmu); ppu.reset();
+    ppu.writeByte(0xFF47, 0xE4); ppu.writeByte(0xFF48, 0xE4);
+    ppu.lcdc = 0x93; // objects on
+    for (let r = 0; r < 16; r++) { mmu.vram[16 + r] = 0xFF; mmu.vram[32 + r] = r & 1 ? 0xFF : 0; } // tile 1: colour 3, tile 2: colour 2
+    for (let i = 0; i < 40; i++) mmu.oam[i * 4] = 0; // all objects off-screen
+    return { mmu, ppu };
+}
+const toLine = (ppu, ly, mode) => { for (let i = 0; i < 100000 && !(ppu.ly === ly && ppu.mode === mode); i++) ppu.step(1); };
+const pix = (ppu, x, y) => ppu.pix32[y * 160 + x];
+function objectShown(ppu, mmu, x, y) { // object pixel (colour from OBP0 != BG colour 0)?
+    return pix(ppu, x, y) !== ppu.colors32[0] && pix(ppu, x, y) === ppu.dmgObj32[3];
+}
+
+test('OAM DMA during the OAM scan: entries read meanwhile are off-screen (Pan Docs)', () => {
+    const { mmu, ppu } = scene();
+    mmu.oam.set([16 + 20, 8 + 40, 1, 0], 0); // object 0 on lines 20-27 at x 40
+    toLine(ppu, 21, 2);
+    mmu.dmaActive = true; mmu.dmaWord = 8;
+    toLine(ppu, 21, 3);
+    mmu.dmaActive = false; mmu.dmaWord = -1;
+    assert.equal(ppu.spCount, 0);
+    toLine(ppu, 22, 3);
+    assert.equal(ppu.spCount, 1);
+    toLine(ppu, 23, 2);
+    assert.ok(!objectShown(ppu, mmu, 40, 21), 'not drawn on the line scanned during the DMA');
+    assert.ok(objectShown(ppu, mmu, 40, 22), 'drawn on the next line');
+});
+
+test('OAM DMA during mode 3: an object fetch reads tile and attributes from the word the DMA writes', () => {
+    const { mmu, ppu } = scene();
+    mmu.oam.set([16 + 20, 8 + 80, 1, 0], 0);   // object 0: tile 1 (colour 3)
+    mmu.oam.set([0, 0, 2, 0], 8);              // OAM word at offset 8: tile 2 (colour 2), attr 0
+    toLine(ppu, 21, 3);
+    mmu.dmaActive = true; mmu.dmaWord = 8 + 2; // the DMA writes bytes 10/11
+    mmu.oam[10] = 2; mmu.oam[11] = 0;
+    toLine(ppu, 22, 2);
+    mmu.dmaActive = false; mmu.dmaWord = -1;
+    assert.equal(pix(ppu, 80, 21), ppu.dmgObj32[2], 'tile from the DMA word');
+    toLine(ppu, 23, 2);
+    assert.equal(pix(ppu, 80, 22), ppu.dmgObj32[3], 'own tile again without DMA');
+});
+
+test('first line after LCD on: no OAM scan, so no objects (both renderers)', () => {
+    for (const accuracy of ['accurate', 'fast']) {
+        const { mmu, ppu } = scene();
+        ppu.accuracy = accuracy;
+        mmu.oam.set([16, 8 + 40, 1, 0], 0); // object on lines 0-7
+        ppu.writeByte(0xFF40, 0x11);        // LCD off
+        ppu.writeByte(0xFF40, 0x93);        // LCD on, objects on
+        toLine(ppu, 1, 2);
+        assert.ok(!objectShown(ppu, mmu, 40, 0), accuracy + ': line 0');
+        toLine(ppu, 2, 2);
+        assert.ok(objectShown(ppu, mmu, 40, 1), accuracy + ': line 1');
+    }
+});
+
+test('speed-switch stall: VRAM/OAM locking frozen as in the mode it began in (Pan Docs KEY1)', () => {
+    for (const accuracy of ['accurate', 'fast']) {
+        const black = (ppu, y) => { for (let x = 0; x < 160; x++) if ((pix(ppu, x, y) & 0xFFFFFF) !== 0) return false; return true; };
+        // begun in HBlank: the lines drawn meanwhile are black
+        let { mmu, ppu } = scene(true);
+        ppu.accuracy = accuracy;
+        mmu.vram.fill(2, 0x1800, 0x1C00); // BG: colour 2 (grey) everywhere
+        toLine(ppu, 30, 0);
+        ppu.speedStall(true);
+        assert.equal(ppu.stallLock, 1);
+        toLine(ppu, 33, 2);
+        ppu.speedStall(false);
+        assert.ok(black(ppu, 31) && black(ppu, 32), accuracy + ': black lines');
+        toLine(ppu, 35, 2);
+        assert.ok(!black(ppu, 34), accuracy + ': normal again');
+        // begun in the OAM scan: background drawn, objects not found
+        ({ mmu, ppu } = scene());
+        ppu.accuracy = accuracy;
+        mmu.oam.set([16 + 50, 8 + 40, 1, 0], 0);
+        toLine(ppu, 50, 2);
+        ppu.speedStall(true);
+        assert.equal(ppu.stallLock, 2);
+        toLine(ppu, 52, 2);
+        ppu.speedStall(false);
+        assert.ok(!objectShown(ppu, mmu, 40, 51), accuracy + ': no objects');
+        // begun in mode 3: unaffected
+        ppu.step(100);
+        toLine(ppu, 53, 3);
+        ppu.speedStall(true);
+        assert.equal(ppu.stallLock, 0);
+        ppu.speedStall(false);
+    }
+});
+
+test('speed switch: the CPU locks the PPU for exactly the 8200 T-cycle stall', () => {
+    // ld a,01; ldh (4D),a; stop; jr -2
+    const m = machine([0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00, 0x18, 0xFE], { cgb: true });
+    const rec = instrument(m);
+    const calls = [];
+    const ss = m.ppu.speedStall.bind(m.ppu);
+    m.ppu.speedStall = (on) => { calls.push([on, rec.dots]); ss(on); };
+    for (let i = 0; i < 5; i++) m.cpu.step();
+    assert.equal(m.io.doubleSpeed, true);
+    assert.equal(calls.length, 2);
+    assert.deepEqual([calls[0][0], calls[1][0]], [true, false]);
+    assert.equal(calls[1][1] - calls[0][1], 8200 / 2, 'the PPU ran the stall (in dots, double speed) while locked');
+    assert.equal(m.ppu.stallLock, 0);
+});

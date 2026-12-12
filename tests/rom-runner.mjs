@@ -71,12 +71,13 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  * @param {'wall'|'emulated'} [opts.clock] MBC3 RTC clock source: 'wall' (default, Date.now) or 'emulated'
  *   (derived from the emulated cycle count, deterministic).
  * @param {'C'|'D'} [opts.cgbRevision] CPU-CGB revision modelled by the PPU (ppu.cgbRevision): 'D' (default) or 'C'.
+ * @param {'accurate'|'fast'} [opts.accuracy] PPU renderer (ppu.accuracy); default: env ROM_ACCURACY, else 'accurate'.
  * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash'|'break'|'done', detail:string, frames:number,
  *   serial:string, cgbMode?:boolean, frame?:Uint8Array}>}
  */
 export async function runRom(romPath, {
     maxFrames = 3600, model = 'auto', stopOnLdBB = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
-    cgbRevision = 'D',
+    cgbRevision = 'D', accuracy = '',
 } = {}) {
     const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
     console.log = console.warn = console.info = () => {};
@@ -97,6 +98,8 @@ export async function runRom(romPath, {
         if (model === 'cgb') mmu.cgbHardware = true;
         cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
         ppu.cgbRevision = cgbRevision;
+        // ROM_ACCURACY=fast runs the whole suite with the fast line renderer (both must pass)
+        ppu.accuracy = accuracy || process.env.ROM_ACCURACY || 'accurate';
         if (captureFrame) ppu.setDmgColors(GREY_DMG_COLORS);
 
         const serialBytes = [];

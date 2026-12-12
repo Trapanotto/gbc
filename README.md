@@ -40,7 +40,7 @@ Browser sie freigibt, sonst ein Testbild.
 |---|---|
 | `js/cpu.js` | SM83-CPU |
 | `js/mmu.js` | Speicher, MBC1/2/3/5/7, HuC1, HuC-3, MMM01, Pocket Camera, Echtzeituhr, Batterie-RAM, VRAM-DMA |
-| `js/ppu.js` | Grafik (schneller Zeilenrenderer; bei Registeränderungen in Mode 3 punktgenaues Pixel-FIFO-Modell) |
+| `js/ppu.js` | Grafik: punktgenaues Modell (OAM-Scan, Fetcher, Pixel-FIFO) für jede Zeile; `ppu.accuracy = 'fast'` wählt den alten Zeilenrenderer |
 | `js/apu.js`, `js/audio-worklet.js` | Ton, Ausgabe über AudioWorklet |
 | `js/io.js` | Joypad, Gamepad, Timer, serielle Schnittstelle |
 | `js/sgb.js` | Super Game Boy: Pakete, Paletten, Attribute, Rahmen |
@@ -68,5 +68,13 @@ gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/m
 
 `tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 302 von 303: offen ist nur Blarggs `7-timing_effect`, das sich mit seiner eigenen Textausgabe überschreibt – dessen Prüfsumme prüft `tests/oam-bug-timing.test.mjs` getrennt); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
+
+## Genauigkeit
+
+Die CPU arbeitet M-Zyklus-genau mit festgelegten T-Zyklus-Positionen für Lesen, Schreiben und Interrupt-Abfrage.
+Die PPU wird in T-Zyklen getaktet (im CGB-Doppeltempo mit halben Punkten); Schreibzugriffe auf PPU-Register
+wirken an der registerabhängigen Phase (nach SameBoys Konflikttabellen). Timer, serielle Schnittstelle und APU
+hängen am 16-Bit-Systemzähler. Einige Werte sind weiterhin an Test-ROMs angepasst statt hergeleitet; sie sind im
+Code mit `FITTED` markiert. `node tools/bench.mjs` misst die Geschwindigkeit.
 
 `docs.html` ist eine lokale Kopie der Pan Docs als Hardware-Referenz.

@@ -33,6 +33,18 @@
 // rate; HDMA cycle stealing in system T-cycles), so the phase constants above are
 // the only place the position of an access inside its M-cycle is decided.
 //
+// Split sync (below the M-cycle). The PPU is clocked in CPU T-cycles (PPU.tick keeps the
+// half dot of CGB double speed itself) and can be brought to a T-cycle other than the
+// M-cycle edge: a write to a PPU register reaches the PPU at that register's phase
+// (PPU.writePhase: -2..+1 T-cycles around T_WRITE, from SameBoy's cycle_write conflict
+// maps) and a write to IF one T-cycle after the edge (IF_WRITE_PHASE). Timer, serial, APU
+// and OAM DMA stay on the edge; the PPU's offset from them (ppuLag) is closed by the next
+// advance - at the latest at the end of the instruction - so IF & IE are always sampled at
+// T_IRQ with every component at the same T-cycle, and a PPU request raised at or before
+// that T-cycle wins the race. Reads see every register at T_READ (as in SameBoy, whose
+// cycle_read has no per-register phase). While an OAM DMA runs, advance() interleaves
+// DMA bytes and PPU dots M-cycle by M-cycle (stepDmaPpu).
+//
 // Stepping contract:
 //  - With a bus attached (attachBus({ ppu, apu, io })) the CPU advances the
 //    PPU, APU, timers/serial and OAM DMA itself (advance() is the single place
@@ -68,6 +80,8 @@ const T_IRQ = 4;
 // starts at -LOOKAHEAD. The opcode fetch itself (at T_READ >= T_IRQ) then needs
 // no further sync when both sit on T4.
 const LOOKAHEAD = T_IRQ;
+// PPU phase of a CPU write to IF (FF0F), see wr()
+const IF_WRITE_PHASE = 1;
 const APU_BATCH = 128; // see advance()
 
 // CGB speed switch: after STOP the CPU is stopped for 2050 M-cycles = 8200 T-cycles
@@ -104,6 +118,7 @@ export class CPU {
         this.apu = null;
         this.io = null;
         this.apuPend = 0;  // system cycles not yet given to the APU (see advance())
+        this.ppuLag = 0;   // CPU T-cycles the PPU stands behind the others (< 0: ahead; see syncPpu())
 
         // State
         this.ime = false;  // Interrupt Master Enable
@@ -159,6 +174,7 @@ export class CPU {
         this.pend = -LOOKAHEAD;
         this.flushed = 0;
         this.apuPend = 0;
+        this.ppuLag = 0;
         this.ime = false;
         this.special = 0;
 
@@ -201,25 +217,49 @@ export class CPU {
     // accessed, so it is stepped in batches of >= APU_BATCH system cycles;
     // rd()/wr() flush it before an APU register access (flushApu()).
     // OAM DMA moves one byte per CPU M-cycle (so it is twice as fast in double speed);
-    // every caller passes whole M-cycles (all access phases are T4).
+    // every caller passes whole M-cycles of the timer/APU/DMA side (T_READ, T_WRITE and
+    // T_IRQ are all T4; only the PPU is moved off the edge, by syncPpu()).
+    // The PPU is clocked in CPU T-cycles (PPU.tick: it knows the speed and keeps the half
+    // dot of double speed itself) and may stand up to a few T-cycles off the other
+    // peripherals inside an M-cycle (ppuLag, see syncPpu()); advance() closes that gap.
     advance(c) {
         const io = this.io;
         const mmu = this.mmu;
-        if (mmu.dmaState !== 0) mmu.stepDma(c >> 2);
+        if (mmu.dmaState !== 0) this.stepDmaPpu(c);
+        else { this.ppu.tick(c + this.ppuLag); this.ppuLag = 0; }
         const sys = io.doubleSpeed ? (c >> 1) : c;
-        this.ppu.step(sys);
         const a = this.apuPend + sys;
         if (a >= APU_BATCH) { this.apuPend = 0; this.apu.step(a); } else this.apuPend = a;
         io.updateTimers(c);
+    }
+
+    // DMA due or running. A VRAM DMA due at the instruction end runs first (MMU.stepDma).
+    // OAM DMA bytes and PPU dots then go in true time order: the DMA writes its byte at the
+    // end of each CPU M-cycle, so the PPU is clocked through that M-cycle first and its OAM
+    // reads (scan, object fetch) see OAM, and the DMA's ownership of it, as of that moment.
+    // `c` is whole M-cycles of the other peripherals (the PPU may stand ppuLag off them).
+    stepDmaPpu(c) {
+        const mmu = this.mmu, ppu = this.ppu;
+        if (mmu.hdmaRun) mmu.stepDma(0);
+        let lag = this.ppuLag;
+        this.ppuLag = 0;
+        while (c >= 4 && (mmu.dmaStart > 0 || mmu.dmaActive)) {
+            ppu.tick(4 + lag);
+            lag = 0;
+            c -= 4;
+            mmu.stepOamDma(1);
+        }
+        if (mmu.dmaStart === 0 && !mmu.dmaActive && !mmu.hdmaRun) mmu.dmaState = 0;
+        if (c + lag !== 0) ppu.tick(c + lag);
     }
 
     // `c` CPU T-cycles during which the system counter (DIV) is stopped: no timer,
     // serial clock or APU frame sequencer events; PPU, APU channels and DMA run on.
     advanceDivStopped(c) {
         const mmu = this.mmu;
-        if (mmu.dmaState !== 0) mmu.stepDma(c >> 2);
+        if (mmu.dmaState !== 0) this.stepDmaPpu(c);
+        else { this.ppu.tick(c + this.ppuLag); this.ppuLag = 0; }
         const sys = this.io.doubleSpeed ? (c >> 1) : c;
-        this.ppu.step(sys);
         const apu = this.apu;
         this.flushApu();
         apu.divStopped = true;
@@ -237,11 +277,24 @@ export class CPU {
     // Bring the peripherals up to "now" (end of the current M-cycle).
     sync() {
         const c = this.pend;
-        if (c > 0 && this.bus !== null) {
+        if ((c > 0 || this.ppuLag !== 0) && this.bus !== null) {
             this.pend = 0;
             this.flushed += c;
             this.advance(c);
         }
+    }
+
+    // Split sync: bring timer/APU/DMA up to "now" and the PPU up to now + `d` CPU T-cycles
+    // (-4 < d <= 1), i.e. to a T-cycle other than the end of the current M-cycle. The PPU
+    // then stands -d T-cycles off the others (ppuLag) until the next advance() closes the gap.
+    // Used for PPU register writes, whose phase depends on the register (PPU.writePhase).
+    syncPpu(d) {
+        const c = this.pend;
+        this.pend = 0;
+        this.flushed += c;
+        this.ppuLag += d;
+        this.advance(c);
+        this.ppuLag = -d;
     }
 
     // End of an instruction: flush the rest plus the next opcode-fetch M-cycle
@@ -282,7 +335,13 @@ export class CPU {
         this.pend += T_WRITE;
         const mmu = this.mmu;
         if ((addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) || mmu.dmaState !== 0) {
-            this.sync();
+            // PPU registers: the PPU sees the write at its own phase (PPU.writePhase). IF: the
+            // CPU's write lands one T-cycle after the M-cycle edge (SameBoy GB_CONFLICT_WRITE_CPU
+            // for IF on every model), so a PPU request raised in that T-cycle is overwritten.
+            const d = ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) && this.ppu !== null
+                ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE : 0);
+            if (d !== 0 && this.bus !== null) this.syncPpu(d);
+            else this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_WRITE);
             const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
@@ -619,7 +678,11 @@ export class CPU {
         // speed) with the system counter halted.
         if (switched && this.bus !== null) {
             this.flushed += SPEED_SWITCH_T;
+            // the PPU's VRAM/OAM access stays locked as it is now (PPU.speedStall)
+            const lock = typeof this.ppu.speedStall === 'function';
+            if (lock) this.ppu.speedStall(true);
             this.advanceDivStopped(SPEED_SWITCH_T);
+            if (lock) this.ppu.speedStall(false);
         }
         // Low-power STOP mode (wait for joypad) is not emulated: continue execution.
     }
