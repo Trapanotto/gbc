@@ -36,12 +36,21 @@ const SWEEP_CHECK_DELAY = 32;
 const NOISE_START_LOOKAHEAD = 4;
 const NOISE_START_LOOKAHEAD_FAST = 8;
 const NOISE_RESTART_EXTRA = 8;
-const NOISE_RELOAD_OFFSET = [2, 1, 0, 3]; // by (clk / 2) & 3, in 2-cycle units
+// Stage 1 of the noise divider (divisor code > 0) only (re)starts on the ticks of an 8-cycle grid
+// anchored at the APU's power-on (APU clk = NOISE_GRID_PHASE mod NOISE_GRID). The same grid places
+// the first tick after a trigger and the restart after an NR43 write that lands on a counter tick
+// (this replaces the fitted table [2,1,0,3][(clk/2)&3]*2 = (4 - clk) & 7 for the even clk a CPU
+// access can have; SameBoy apu.c indexes the same table by its 2-MHz `alignment` counter).
+const NOISE_GRID = 8;
+const NOISE_GRID_PHASE = 4;
 const SWEEP_TRIGGER_CHECK_DELAY = 36;
 const SWEEP_OVERFLOW_DELAY = 4;
 const SWEEP_TRIGGER_LOCK = 12;
 // CGB: restarting a running channel right after a negate-mode sweep update (within the window)
-// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1)
+// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1).
+// FITTED (still): SameBoy explains this with channel_1_restart_hold (2 - lf_div [+2 on CGB
+// other than D] 2-MHz ticks) interacting with its 2-MHz sweep-calculation pipeline and the
+// 1-MHz phase (lf_div); this APU has neither, so the two numbers stand in for them.
 const SWEEP_NEG_RESTART_WINDOW = 8;
 const SWEEP_NEG_RESTART_EXTRA = 2;
 
@@ -84,8 +93,14 @@ export class APU {
         this.leftMask = 0;  // bit i set = channel i+1 routed left (mirrors leftEn)
         this.rightMask = 0;
 
-        // Frame Sequencer
+        // Frame Sequencer (DIV-APU). It is clocked by the falling edge of system counter
+        // bit 12 (DIV bit 4; bit 13 = DIV bit 5 in CGB double speed, where the counter runs
+        // at twice the system clock). `fsTimer` is that counter's low bits in system
+        // T-cycles: fsTimer === (divCounter >> doubleSpeed) & 0x1FFF at all times. IO keeps
+        // it so (reset, DIV write / STOP -> divReset(); the counter stopped during a speed
+        // switch -> divStopped), so a DIV-APU event fires exactly when the DIV bit falls.
         this.fsTimer = 0;
+        this.divStopped = false; // system counter halted (CGB speed switch): no DIV-APU events
         this.fsStep = 0;
         this.fsSkip = false;
         this.clk = 0; // cycles since power-on (aligns the noise channel's divider)
@@ -412,7 +427,7 @@ export class APU {
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
         // phase is preserved across power cycles.
-        this.fsTimer += cycles;
+        if (!this.divStopped) this.fsTimer += cycles;
         if (this.enabled) {
             this.clk += cycles;
             // Accumulate integrated samples (Band-limited Synthesis)
@@ -1388,7 +1403,7 @@ class NoiseChannel {
         // an offset that depends on the alignment (CGB-E); otherwise the running countdown finishes
         // first and the new period applies from the next tick.
         if (reloaded) {
-            this.timer = this.getStage1() + (this.divisorCode ? 2 * NOISE_RELOAD_OFFSET[(clk >> 1) & 3] : 0);
+            this.timer = this.getStage1() + (this.divisorCode ? (NOISE_GRID_PHASE - clk) & (NOISE_GRID - 1) : 0);
         }
         // Selecting a different counter bit never steps the LFSR at once (CGB-E): the edge detector
         // just re-latches the newly selected bit.
@@ -1433,7 +1448,7 @@ class NoiseChannel {
         // Stage 1 starts at the first tick of an 8-cycle grid (4-cycle for divisor 0)
         // at least NOISE_START_LOOKAHEAD cycles after the trigger.
         const q = this.getStage1();
-        const grid = q === 4 ? 4 : 8, phase = q === 4 ? 0 : 4;
+        const grid = q === 4 ? 4 : NOISE_GRID, phase = q === 4 ? 0 : NOISE_GRID_PHASE;
         const target = clk + (q <= 8 ? NOISE_START_LOOKAHEAD_FAST : NOISE_START_LOOKAHEAD) + (wasRunning ? NOISE_RESTART_EXTRA : 0);
         const tick = phase + Math.ceil((target - phase) / grid) * grid;
         this.armTimer = tick - clk;

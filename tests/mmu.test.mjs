@@ -721,6 +721,53 @@ test('OAM DMA restart: the old transfer runs through the new setup M-cycle', () 
     for (let i = 0; i < 160; i++) assert.equal(m.oam[i], 0xB0);
 });
 
+test('OAM DMA bus conflicts (DMG): ROM/SRAM/WRAM accesses reach the byte the DMA just read', () => {
+    const m = mk({ type: 0 });
+    for (let i = 0; i < 160; i++) m.writeByte(0xC100 + i, i + 1);
+    m.writeByte(0xFF46, 0xC1);
+    m.stepDma(1);                                        // setup M-cycle: no conflict yet
+    assert.equal(m.dmaBusAddr(0xC000), 0xC000);
+    m.stepDma(1);                                        // byte 0 copied
+    assert.equal(m.dmaBusAddr(0xC000), 0xC100);          // WRAM: same bus
+    assert.equal(m.dmaBusAddr(0x0150), 0xC100);          // ROM: same external bus on DMG
+    assert.equal(m.dmaBusAddr(0xA000), 0xC100);
+    assert.equal(m.dmaBusAddr(0x8000), 0x8000);          // VRAM bus is free
+    assert.equal(m.dmaBusAddr(0xFF80), 0xFF80);          // HRAM / IO never conflict
+    assert.equal(m.dmaBusAddr(0xFE00), 0xFE00);
+    assert.equal(m.dmaBusAddr(0xC101), 0xC101);          // the DMA's own next address
+    m.stepDma(9);                                        // bytes 1..9
+    assert.equal(m.dmaBusAddr(0xD000), 0xC109);
+    assert.equal(m.readByte(m.dmaBusAddr(0xD000)), 10);
+    m.stepDma(150);                                      // last byte copied: still driving the bus
+    assert.equal(m.dmaBusAddr(0xC000), 0xC19F);
+    m.stepDma(1);                                        // released
+    assert.equal(m.dmaBusAddr(0xC000), 0xC000);
+    // a VRAM source only conflicts with VRAM
+    m.writeByte(0xFF46, 0x80); m.stepDma(3);
+    assert.equal(m.dmaBusAddr(0x9000), 0x8001);
+    assert.equal(m.dmaBusAddr(0xC000), 0xC000);
+    // restart: no conflict during the new transfer's setup M-cycle
+    m.writeByte(0xFF46, 0xC1);
+    assert.equal(m.dmaBusAddr(0x9000), 0x9000);
+});
+
+test('OAM DMA bus conflicts (CGB): separate cartridge and WRAM buses; E000+ source', () => {
+    const m = mk({ type: 0, cgb: 0x80 });
+    assert.equal(m.cgbHardware, true);
+    m.writeByte(0xFF46, 0x40); m.stepDma(2);             // from ROM (cartridge bus)
+    assert.equal(m.dmaBusAddr(0x0100), 0x4000);
+    assert.equal(m.dmaBusAddr(0xA000), 0x4000);
+    assert.equal(m.dmaBusAddr(0xD234), 0xC234);          // WRAM: bit 12 comes from the DMA address
+    m.stepDma(200);
+    m.writeByte(0xFF46, 0xC1); m.stepDma(2);             // from WRAM
+    assert.equal(m.dmaBusAddr(0x0100), 0x0100);          // cartridge bus is free
+    assert.equal(m.dmaBusAddr(0xD000), 0xC100);
+    m.stepDma(200);
+    m.writeByte(0xFF46, 0xE1); m.stepDma(2);             // from E100 (WRAM echo)
+    assert.equal(m.dmaBusAddr(0x0100), -1);              // cartridge access: reads FF, writes lost
+    assert.equal(m.dmaBusAddr(0x8000), 0x8000);
+});
+
 test('OAM DMA sources E0-FF read the WRAM echo (C0-DF)', () => {
     const m = mk({ type: 0 });
     for (let i = 0; i < 160; i++) m.writeByte(0xDE00 + i, i ^ 0x5A);

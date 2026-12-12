@@ -2,6 +2,21 @@
 // HuC-3, Pocket Camera and MMM01 as mapper objects at the end of this file), VRAM/WRAM
 // banking, IO dispatch, OAM DMA, CGB HDMA, battery saves, savestates.
 
+// ---- OAM DMA buses (see MMU.dmaBusAddr) ----
+const BUS_MAIN = 0; // DMG: cartridge and WRAM; CGB: cartridge only
+const BUS_RAM = 1;  // CGB: WRAM
+const BUS_VRAM = 2;
+function dmaBus(addr, cgb) {
+    if (addr < 0x8000) return BUS_MAIN;
+    if (addr < 0xA000) return BUS_VRAM;
+    if (addr < 0xC000) return BUS_MAIN;
+    return cgb ? BUS_RAM : BUS_MAIN;
+}
+
+// ---- CGB VRAM DMA (HDMA/GDMA) cycle stealing (see MMU.runHdma) ----
+const HDMA_SETUP_CPU_T = 4;  // one CPU M-cycle before the first byte
+const HDMA_BLOCK_SYS_T = 32; // 16 bytes at 2 bytes per 4 system T-cycles
+
 // ---- base64 helpers (work in browsers and Node, no Buffer) ----
 function u8ToB64(u8) {
     let s = '';
@@ -673,6 +688,32 @@ export class MMU {
         this.dmaState = 1;
     }
 
+    // OAM DMA bus conflicts (SameBoy memory.c is_addr_in_dma_use / GB_read_memory /
+    // GB_write_memory; Pan Docs "OAM DMA Transfer": only HRAM is safe during a transfer).
+    // Once the transfer copies bytes (not during its setup M-cycle), the DMA drives the
+    // address bus it reads from: a CPU access below FE00 that goes over the same bus reaches
+    // the address of the byte the DMA read in this M-cycle instead. Buses: DMG - VRAM
+    // (8000-9FFF) and everything else; CGB - VRAM, cartridge (0000-7FFF, A000-BFFF) and
+    // WRAM (C000-FDFF). Returns the address the CPU access really reaches, or -1 (CGB,
+    // cartridge-bus access while the DMA reads E000+: reads give FF, writes are lost).
+    // Called by the CPU, after it has synced the DMA to the access's T-cycle.
+    dmaBusAddr(addr) {
+        if (!this.dmaActive || this.dmaStart !== 0 || addr >= 0xFE00) return addr;
+        const src = (this.dmaSrc + this.dmaIndex) & 0xFFFF; // next byte the DMA reads
+        if (src === addr || (src >= 0xE000 && (src & ~0x2000) === addr)) return addr;
+        const cgb = this.cgbHardware;
+        const busA = dmaBus(addr, cgb), busS = dmaBus(src, cgb);
+        let conflict;
+        if (cgb && addr >= 0xC000) conflict = busS !== BUS_VRAM;
+        else if (cgb && src >= 0xE000) conflict = busA !== BUS_VRAM;
+        else conflict = busA === busS;
+        if (!conflict) return addr;
+        if (cgb && busA === BUS_MAIN && src >= 0xE000) return -1;
+        const last = (src - 1) & 0xFFFF;
+        if (cgb && addr >= 0xC000 && (busS !== BUS_RAM || src >= 0xE000)) return (last & 0x1000) | (addr & 0x0FFF) | 0xC000;
+        return last >= 0xE000 ? last - 0x2000 : last;
+    }
+
     resetDma() {
         this.dmaState = 0;
         this.dmaStart = 0;
@@ -809,9 +850,12 @@ export class MMU {
         this.updateHdma5();
         const cpu = this.ioHandler && this.ioHandler.cpu;
         if (cpu && typeof cpu.pend === 'number' && cpu.bus) {
-            // 2 bytes per microsecond, plus one M-cycle (single speed) of setup
-            const ds = !!this.ioHandler.doubleSpeed;
-            cpu.pend += ds ? 4 + 64 * blocks : 4 + 32 * blocks;
+            // Cycle stealing: the CPU is stalled for one CPU M-cycle of setup plus
+            // HDMA_BLOCK_SYS_T system T-cycles per 16-byte block (the VRAM DMA runs on the
+            // system clock: 2 bytes per single-speed M-cycle in either speed, so a block
+            // costs twice as many CPU T-cycles in double speed). Pan Docs "LCD VRAM DMA".
+            const ds = this.ioHandler.doubleSpeed ? 1 : 0;
+            cpu.pend += HDMA_SETUP_CPU_T + ((HDMA_BLOCK_SYS_T * blocks) << ds);
         }
     }
 

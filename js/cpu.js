@@ -5,14 +5,33 @@
 // arithmetic; opcode decode is a single dense switch so V8 can build a
 // jump table.
 //
-// M-cycle timing: every opcode performs its bus accesses and internal delays
-// in the documented M-cycle order. Each M-cycle adds 4 to `pend` (T-cycles of
-// the current instruction the rest of the machine has not seen yet). An
-// access happens at the END of its M-cycle: before an access that can observe
-// or change peripheral state (VRAM 8000-9FFF, OAM/unusable FE00-FEFF, I/O
-// FF00-FF7F, IE FFFF) the peripherals are advanced by `pend` (sync()). ROM,
-// cartridge RAM, WRAM and HRAM accesses only accumulate. step() flushes the
-// remainder, so after it returns every component is at the same time.
+// T-cycle timing. The master clock counts T-cycles (`ticks`, CPU clock: 4.19 MHz,
+// 8.39 MHz in CGB double speed; the PPU, APU and HDMA run on the system clock,
+// which is half the CPU clock in double speed - see advance()). Every opcode
+// performs its bus accesses and internal delays in the documented M-cycle order;
+// an M-cycle is MCYCLE = 4 T-cycles, T1..T4. The externally observable events of
+// an M-cycle sit on fixed T-cycles inside it:
+//   T_READ   the CPU latches read data            (end of T4)
+//   T_WRITE  the write strobe commits the data     (end of T4)
+//   T_IRQ    IF & IE are sampled for dispatch      (end of T4 of the opcode-fetch M-cycle)
+// (GBCTR "SM83 CPU core / timing": the data bus is sampled, and a write completes,
+// on the clock edge that ends the M-cycle; SameBoy cycle_read/cycle_write flush the
+// elapsed T-cycles before the access in the same way.) "At Tn" means: the peripherals
+// have been clocked through Tn, so an event a peripheral schedules for that very
+// T-cycle (a TIMA reload, a falling DIV edge, an IF bit) is visible to the access.
+// `pend` holds the T-cycles of the current instruction the rest of the machine has
+// not seen yet; before an access that can observe or change peripheral state (VRAM
+// 8000-9FFF, OAM/unusable FE00-FEFF, I/O FF00-FF7F, IE FFFF - and every address while
+// an OAM DMA is in flight, for its bus conflicts) the peripherals are advanced by
+// exactly `pend` (sync()). ROM, cartridge RAM, WRAM and HRAM accesses only
+// accumulate. step() flushes the remainder, so after it returns every component is
+// at the same T-cycle.
+//
+// The system-side clocks driven from here are T-exact for any count (timer: the
+// 16-bit system counter with falling-edge detection, serial clock and APU frame
+// sequencer derived from its bits; APU channel timers; OAM DMA at the CPU M-cycle
+// rate; HDMA cycle stealing in system T-cycles), so the phase constants above are
+// the only place the position of an access inside its M-cycle is decided.
 //
 // Stepping contract:
 //  - With a bus attached (attachBus({ ppu, apu, io })) the CPU advances the
@@ -35,14 +54,26 @@ const S_EI = 2;        // EI executed: IME turns on after the next instruction
 const S_HALT_BUG = 4;  // next opcode fetch does not increment PC
 const S_LOCKED = 8;    // executed an illegal opcode: the CPU hangs until reset()
 
-// Interrupts are sampled at the end of the opcode-fetch M-cycle of the next
+// T-cycle positions inside an M-cycle (see the header comment).
+const MCYCLE = 4;
+const T_READ = 4;
+const T_WRITE = 4;
+const T_IRQ = 4;
+
+// Interrupts are sampled at T_IRQ of the opcode-fetch M-cycle of the next
 // instruction (the fetched opcode is then discarded and the dispatch goes on
 // for 4 more M-cycles). To sample them with the peripherals up to date, step()
-// leaves the peripherals advanced through that fetch M-cycle: between steps
-// they are LOOKAHEAD T-cycles ahead of the instruction boundary and `pend`
-// starts at -LOOKAHEAD.
-const LOOKAHEAD = 4;
+// leaves the peripherals advanced through T_IRQ of that fetch M-cycle: between
+// steps they are LOOKAHEAD T-cycles ahead of the instruction boundary and `pend`
+// starts at -LOOKAHEAD. The opcode fetch itself (at T_READ >= T_IRQ) then needs
+// no further sync when both sit on T4.
+const LOOKAHEAD = T_IRQ;
 const APU_BATCH = 128; // see advance()
+
+// CGB speed switch: after STOP the CPU is stopped for 2050 M-cycles = 8200 T-cycles
+// while DIV does not tick (Pan Docs, FF4D KEY1; so the timer, the serial clock and the
+// DIV-driven APU frame sequencer are frozen too; the PPU and the APU channels run on).
+export const SPEED_SWITCH_T = 8200;
 
 // Kinds of OAM access for PPU.oamBug() (DMG OAM corruption bug)
 const OAMBUG_WRITE = 0;
@@ -169,6 +200,8 @@ export class CPU {
     // The APU raises no interrupts and only matters when its registers are
     // accessed, so it is stepped in batches of >= APU_BATCH system cycles;
     // rd()/wr() flush it before an APU register access (flushApu()).
+    // OAM DMA moves one byte per CPU M-cycle (so it is twice as fast in double speed);
+    // every caller passes whole M-cycles (all access phases are T4).
     advance(c) {
         const io = this.io;
         const mmu = this.mmu;
@@ -178,6 +211,20 @@ export class CPU {
         const a = this.apuPend + sys;
         if (a >= APU_BATCH) { this.apuPend = 0; this.apu.step(a); } else this.apuPend = a;
         io.updateTimers(c);
+    }
+
+    // `c` CPU T-cycles during which the system counter (DIV) is stopped: no timer,
+    // serial clock or APU frame sequencer events; PPU, APU channels and DMA run on.
+    advanceDivStopped(c) {
+        const mmu = this.mmu;
+        if (mmu.dmaState !== 0) mmu.stepDma(c >> 2);
+        const sys = this.io.doubleSpeed ? (c >> 1) : c;
+        this.ppu.step(sys);
+        const apu = this.apu;
+        this.flushApu();
+        apu.divStopped = true;
+        apu.step(sys);
+        apu.divStopped = false;
     }
 
     // Give the APU the cycles batched by advance(). Call before reading or
@@ -210,24 +257,40 @@ export class CPU {
     }
 
     // ---- Bus accesses: one M-cycle each ----
+    // The peripherals are brought to T_READ / T_WRITE of this M-cycle, the access
+    // happens, and the rest of the M-cycle (MCYCLE - T_x, 0 while both are T4) is
+    // left pending. While an OAM DMA copies bytes, an access to the bus it reads
+    // from reaches the DMA's address instead (MMU.dmaBusAddr()).
     rd(addr) {
-        this.pend += 4;
-        if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
+        this.pend += T_READ;
+        const mmu = this.mmu;
+        let v;
+        if ((addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) || mmu.dmaState !== 0) {
             this.sync();
             if ((addr >= 0xFF10 && addr < 0xFF40) || addr === 0xFF76 || addr === 0xFF77) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
+            const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
+            v = a === addr ? mmu.readByte(addr) : (a < 0 ? 0xFF : mmu.readByte(a));
+        } else {
+            v = mmu.readByte(addr);
         }
-        return this.mmu.readByte(addr);
+        if (MCYCLE !== T_READ) this.pend += MCYCLE - T_READ;
+        return v;
     }
 
     wr(addr, val) {
-        this.pend += 4;
-        if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
+        this.pend += T_WRITE;
+        const mmu = this.mmu;
+        if ((addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) || mmu.dmaState !== 0) {
             this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_WRITE);
+            const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
+            if (a >= 0) mmu.writeByte(a, val);
+        } else {
+            mmu.writeByte(addr, val);
         }
-        this.mmu.writeByte(addr, val);
+        if (MCYCLE !== T_WRITE) this.pend += MCYCLE - T_WRITE;
     }
 
     // ---- DMG OAM corruption bug (see PPU.oamBug) ----
@@ -246,10 +309,12 @@ export class CPU {
     // (LD A,(HL+/-), first byte of POP/RET): a read and a glitched write at once.
     rdInc(addr) {
         if ((addr & 0xFF00) === 0xFE00 && this.ppu !== null) {
-            this.pend += 4;
+            this.pend += T_READ;
             this.sync();
             this.ppu.oamBug(OAMBUG_READ_INC);
-            return this.mmu.readByte(addr);
+            const v = this.mmu.readByte(addr);
+            if (MCYCLE !== T_READ) this.pend += MCYCLE - T_READ;
+            return v;
         }
         return this.rd(addr);
     }
@@ -542,12 +607,20 @@ export class CPU {
         this.pc = (this.pc + 1) & 0xFFFF; // STOP is 2 bytes (10 00)
         this.sync(); // cycles so far run at the old speed / with the old DIV
         const io = this.mmu.ioHandler;
+        let switched = false;
         if (io && this.mmu.cgbMode && io.prepareSpeedSwitch) {
             io.doubleSpeed = !io.doubleSpeed;
             io.prepareSpeedSwitch = false;
+            switched = true;
         }
         // STOP resets the DIV counter.
         if (io && typeof io.resetDiv === 'function') io.resetDiv();
+        // Speed switch: the CPU stays stopped for SPEED_SWITCH_T T-cycles (at the new
+        // speed) with the system counter halted.
+        if (switched && this.bus !== null) {
+            this.flushed += SPEED_SWITCH_T;
+            this.advanceDivStopped(SPEED_SWITCH_T);
+        }
         // Low-power STOP mode (wait for joypad) is not emulated: continue execution.
     }
 

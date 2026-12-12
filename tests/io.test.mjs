@@ -379,6 +379,86 @@ test('TIMA overflow: reads 00 for 4 cycles, then TMA + IF; a TIMA write in the w
     assert.equal(u.io.readByte(0xFF05), 5); assert.equal(u.mmu.io[0x0F] & 4, 4);
 });
 
+// ---- TIMA reload window at T-cycle resolution ----
+// Overflow edge at counter time E = 16. A write strobe at E + d (counter clocked through it):
+// cycle A (d in 0..3) cancels, cycle B (d in 4..7) is overridden by TMA, from d = 8 it sticks.
+test('TIMA reload window: cycle A / cycle B boundaries for every T-cycle offset', () => {
+    for (let d = 0; d <= 9; d++) {
+        const { io, mmu } = mk();
+        io.writeByte(0xFF06, 0x77); io.writeByte(0xFF05, 0xFF); io.writeByte(0xFF07, 0x05);
+        io.updateTimers(16 + d);
+        io.writeByte(0xFF05, 0x33);
+        io.updateTimers(16);
+        const [tima, irq] = [io.readByte(0xFF05), IF(mmu) & 4];
+        if (d < 4) assert.deepEqual([tima, irq], [0x34, 0], `d=${d}: cycle A write cancels (then one tick)`);
+        else if (d < 8) assert.deepEqual([tima, irq], [0x78, 4], `d=${d}: cycle B write ignored (TMA, then one tick)`);
+        else assert.deepEqual([tima, irq], [0x34, 4], `d=${d}: plain write`);
+    }
+    for (let d = 0; d <= 9; d++) {
+        const { io } = mk();
+        io.writeByte(0xFF06, 0x77); io.writeByte(0xFF05, 0xFF); io.writeByte(0xFF07, 0x05);
+        io.updateTimers(16 + d);
+        io.writeByte(0xFF06, 0x99);
+        const tima = io.readByte(0xFF05);
+        if (d < 4) assert.equal(tima, 0, `d=${d}: still 00 in cycle A`);
+        else if (d < 8) assert.equal(tima, 0x99, `d=${d}: cycle B TMA write goes into TIMA`);
+        else assert.equal(tima, 0x77, `d=${d}: TIMA keeps the reloaded value`);
+    }
+});
+
+// ---- DIV write edge cases ----
+test('DIV write: falling edge of the selected bit ticks TIMA, for every clock select and speed', () => {
+    for (const sel of [0, 1, 2, 3]) {
+        const bit = { 0: 9, 1: 3, 2: 5, 3: 7 }[sel];
+        for (const ds of [false, true]) {
+            for (const set of [false, true]) {
+                const { io } = mk();
+                io.doubleSpeed = ds; // the counter runs at the CPU clock: same bits in both speeds
+                io.writeByte(0xFF07, 0x04 | sel);
+                io.divCounter = set ? (1 << bit) : 0;
+                io.writeByte(0xFF04, 0x12);
+                assert.equal(io.divCounter, 0);
+                assert.equal(io.readByte(0xFF05), set ? 1 : 0, `sel=${sel} ds=${ds} bit=${set}`);
+            }
+        }
+    }
+    // TIMA at FF: the DIV-write edge overflows it and starts the reload delay
+    const { io, mmu } = mk();
+    io.writeByte(0xFF05, 0xFF); io.writeByte(0xFF06, 0x42); io.writeByte(0xFF07, 0x05);
+    io.divCounter = 8;
+    io.writeByte(0xFF04, 0);
+    assert.equal(io.readByte(0xFF05), 0);
+    io.updateTimers(4);
+    assert.deepEqual([io.readByte(0xFF05), IF(mmu) & 4], [0x42, 4]);
+    // the restarted counter times the next edge: 16 cycles from the write
+    io.updateTimers(11); assert.equal(io.readByte(0xFF05), 0x42);
+    io.updateTimers(1); assert.equal(io.readByte(0xFF05), 0x43);
+});
+
+test('DIV write during a serial transfer: the bit clock follows the restarted counter', () => {
+    // Internal clock, 8192 Hz: bit clocks on the falling edges of counter bit 8 (every 512 T).
+    for (const [at, bitSet] of [[200, false], [600, false], [1000, true], [1300, true]]) {
+        const { io, mmu } = mk();
+        io.writeByte(0xFF01, 0x55); io.writeByte(0xFF02, 0x81);
+        assert.equal(io.serialCycles, 4096);        // counter at 0: 8 full bit periods
+        io.updateTimers(at);
+        assert.equal((io.divCounter & 0x100) !== 0, bitSet);
+        const edgesLeft = Math.ceil((4096 - at) / 512) - (bitSet ? 1 : 0);
+        io.writeByte(0xFF04, 0);
+        io.updateTimers(edgesLeft * 512 - 4);
+        assert.equal(IF(mmu) & 8, 0, `at=${at}`);
+        io.updateTimers(4);
+        assert.equal(IF(mmu) & 8, 8, `at=${at}`);
+    }
+    // the reset that is the 8th falling edge ends the transfer at once
+    const { io, mmu } = mk();
+    io.writeByte(0xFF02, 0x81);
+    io.updateTimers(4096 - 200);                // 7 edges done, bit 8 now set
+    io.writeByte(0xFF04, 0);
+    assert.equal(IF(mmu) & 8, 8);
+    assert.equal(io.readByte(0xFF02) & 0x80, 0);
+});
+
 // ---- Joypad IRQ gating ----
 test('joypad interrupt only when the pressed button group is selected', () => {
     const { io, mmu } = mk();

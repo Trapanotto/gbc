@@ -749,6 +749,102 @@ test('bus attached: HALT exit and idle() advance the peripherals by the cycles r
     assert.equal(ppu.t - start, total);
 });
 
+// ---- T-cycle placement of the observable events ----
+// A mock timer that raises IF bit 2 when its clock reaches `at` (T-cycles of the counter
+// clock since attachBus). The CPU's clock at the instruction boundary is the peripheral
+// clock minus the LOOKAHEAD of the prepaid opcode fetch.
+function mkIrqBus(bytes, at) {
+    const { cpu, mmu } = mk(bytes);
+    mmu.dmaState = 0;
+    const ppu = { step() {} };
+    const apu = { step() {} };
+    const io = { t: 0, doubleSpeed: false, updateTimers(c) { this.t += c; if (this.t >= at) mmu.io[0x0F] |= 4; } };
+    cpu.attachBus({ ppu, apu, io });
+    return { cpu, mmu, io };
+}
+
+test('T-cycles: IF is sampled at T4 of the opcode-fetch M-cycle (EI delay included)', () => {
+    // NOPs from 0100; the fetch M-cycle of the k-th instruction (k = 0, 1, ...) ends at T = 4k.
+    // An IF raised at T in (4(k-1), 4k] is dispatched instead of instruction k.
+    for (let at = 1; at <= 21; at++) {
+        const { cpu, mmu } = mkIrqBus(new Array(16).fill(0x00), at);
+        cpu.ime = true; mmu.ie = 0x04;
+        let n = 0;
+        while (cpu.pc !== 0x50 && n < 20) { cpu.step(); n++; }
+        assert.equal(n - 1, Math.ceil(at / 4), `IF at T${at}`);
+    }
+    // EI: the instruction after EI still runs; the sample at the fetch after it dispatches
+    for (const at of [1, 4, 5, 8, 9, 13]) {
+        const { cpu, mmu } = mkIrqBus([0xFB, 0x00, 0x00, 0x00, 0x00], at);
+        mmu.ie = 0x04;
+        let pcs = [];
+        while (cpu.pc !== 0x50 && pcs.length < 10) { pcs.push(cpu.pc); cpu.step(); }
+        // EI fetch T0..4, NOP fetch ..8; IME is 1 from the fetch at T8 on
+        assert.deepEqual(pcs.slice(0, 2), [0x100, 0x101], `IF at T${at}`);
+        assert.equal(pcs.length, Math.max(2, Math.ceil(at / 4)) + 1, `IF at T${at}`);
+    }
+});
+
+test('T-cycles: HALT wakes at the first T4 sample after IF rises; HALT bug with IF already set', () => {
+    for (let at = 5; at <= 16; at++) {
+        const { cpu, mmu, io } = mkIrqBus([0x76, 0x3C, 0x00], at); // HALT; INC A (IME=0)
+        mmu.ie = 0x04;
+        let t = 0;
+        t += cpu.step();                                     // HALT (fetch at T0..4)
+        while (cpu.halted) t += cpu.step();
+        // halted M-cycle k samples IF at T = 4k; the first one that sees it is also the
+        // fetch of INC A, so HALT + halted cycles + INC A take 4 * ceil(at / 4) + 4
+        assert.equal(t, 4 * Math.ceil(at / 4) + 4, `IF at T${at}`);
+        assert.equal(cpu.a, 1);
+        assert.ok(io.t >= at);
+    }
+    // HALT bug: IF & IE already set with IME=0 when HALT executes: the next byte is read twice
+    const { cpu, mmu } = mkIrqBus([0x76, 0x3C, 0x00], 0);
+    mmu.ie = 0x04; mmu.io[0x0F] = 0x04;
+    cpu.step(); cpu.step(); cpu.step();
+    assert.equal(cpu.a, 2);
+    assert.equal(cpu.pc, 0x102);
+});
+
+test('T-cycles: CGB speed switch stops the CPU for 8200 T-cycles with DIV stopped', () => {
+    const { cpu, mmu } = mk([0x10, 0x00, 0x10, 0x00]);
+    mmu.dmaState = 0; mmu.cgbMode = true;
+    const ppu = { t: 0, step(c) { this.t += c; } };
+    const apu = { t: 0, divStopped: false, stopped: 0, step(c) { this.t += c; if (this.divStopped) this.stopped += c; } };
+    const io = { t: 0, doubleSpeed: false, prepareSpeedSwitch: true, resets: 0,
+        updateTimers(c) { this.t += c; }, resetDiv() { this.resets++; } };
+    mmu.ioHandler = io;
+    cpu.attachBus({ ppu, apu, io });
+    assert.equal(cpu.step(), 4 + 8200);
+    assert.equal(io.doubleSpeed, true);
+    assert.equal(io.resets, 1);
+    assert.equal(io.t, 4);                 // DIV/timer/serial did not see the stall
+    assert.equal(ppu.t, (8200 + 4) / 2);   // the PPU runs on (system clock: half the CPU clock now)
+    cpu.flushApu();
+    assert.equal(apu.stopped, 8200 / 2);   // APU channels run, its frame sequencer does not
+    assert.equal(apu.divStopped, false);
+    // no switch armed: plain STOP, no stall
+    assert.equal(cpu.step(), 4);
+});
+
+test('T-cycles: an OAM DMA in flight redirects CPU accesses on its bus (bus conflict)', () => {
+    const { cpu, mmu } = mk([0x1A, 0x12]);               // LD A,(DE); LD (DE),A
+    mmu.dmaState = 1; mmu.dmaActive = true;
+    let steps = 0;
+    mmu.stepDma = () => { steps++; };
+    mmu.dmaBusAddr = (a) => (a < 0xFE00 && a !== 0x100 && a !== 0x101 ? 0xC042 : a);
+    mmu.mem[0xC042] = 0x99; mmu.mem[0xC000] = 0x11;
+    cpu.attachBus({ ppu: { step() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {} } });
+    cpu.d = 0xC0; cpu.e = 0x00;
+    cpu.step();
+    assert.equal(cpu.a, 0x99);                           // read reached the DMA's address
+    assert.ok(steps > 0);                                // the DMA was synced before the access
+    cpu.a = 0x55;
+    cpu.step();
+    assert.equal(mmu.mem[0xC042], 0x55);                 // so did the write
+    assert.equal(mmu.mem[0xC000], 0x11);
+});
+
 test('reset(): DMG, CGB-mode cart and DMG cart on CGB hardware', () => {
     const log = console.log; console.log = () => {};
     const { cpu } = mk();

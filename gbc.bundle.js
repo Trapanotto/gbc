@@ -673,14 +673,33 @@ __modules["cpu"] = (function () {
 // arithmetic; opcode decode is a single dense switch so V8 can build a
 // jump table.
 //
-// M-cycle timing: every opcode performs its bus accesses and internal delays
-// in the documented M-cycle order. Each M-cycle adds 4 to `pend` (T-cycles of
-// the current instruction the rest of the machine has not seen yet). An
-// access happens at the END of its M-cycle: before an access that can observe
-// or change peripheral state (VRAM 8000-9FFF, OAM/unusable FE00-FEFF, I/O
-// FF00-FF7F, IE FFFF) the peripherals are advanced by `pend` (sync()). ROM,
-// cartridge RAM, WRAM and HRAM accesses only accumulate. step() flushes the
-// remainder, so after it returns every component is at the same time.
+// T-cycle timing. The master clock counts T-cycles (`ticks`, CPU clock: 4.19 MHz,
+// 8.39 MHz in CGB double speed; the PPU, APU and HDMA run on the system clock,
+// which is half the CPU clock in double speed - see advance()). Every opcode
+// performs its bus accesses and internal delays in the documented M-cycle order;
+// an M-cycle is MCYCLE = 4 T-cycles, T1..T4. The externally observable events of
+// an M-cycle sit on fixed T-cycles inside it:
+//   T_READ   the CPU latches read data            (end of T4)
+//   T_WRITE  the write strobe commits the data     (end of T4)
+//   T_IRQ    IF & IE are sampled for dispatch      (end of T4 of the opcode-fetch M-cycle)
+// (GBCTR "SM83 CPU core / timing": the data bus is sampled, and a write completes,
+// on the clock edge that ends the M-cycle; SameBoy cycle_read/cycle_write flush the
+// elapsed T-cycles before the access in the same way.) "At Tn" means: the peripherals
+// have been clocked through Tn, so an event a peripheral schedules for that very
+// T-cycle (a TIMA reload, a falling DIV edge, an IF bit) is visible to the access.
+// `pend` holds the T-cycles of the current instruction the rest of the machine has
+// not seen yet; before an access that can observe or change peripheral state (VRAM
+// 8000-9FFF, OAM/unusable FE00-FEFF, I/O FF00-FF7F, IE FFFF - and every address while
+// an OAM DMA is in flight, for its bus conflicts) the peripherals are advanced by
+// exactly `pend` (sync()). ROM, cartridge RAM, WRAM and HRAM accesses only
+// accumulate. step() flushes the remainder, so after it returns every component is
+// at the same T-cycle.
+//
+// The system-side clocks driven from here are T-exact for any count (timer: the
+// 16-bit system counter with falling-edge detection, serial clock and APU frame
+// sequencer derived from its bits; APU channel timers; OAM DMA at the CPU M-cycle
+// rate; HDMA cycle stealing in system T-cycles), so the phase constants above are
+// the only place the position of an access inside its M-cycle is decided.
 //
 // Stepping contract:
 //  - With a bus attached (attachBus({ ppu, apu, io })) the CPU advances the
@@ -703,14 +722,26 @@ const S_EI = 2;        // EI executed: IME turns on after the next instruction
 const S_HALT_BUG = 4;  // next opcode fetch does not increment PC
 const S_LOCKED = 8;    // executed an illegal opcode: the CPU hangs until reset()
 
-// Interrupts are sampled at the end of the opcode-fetch M-cycle of the next
+// T-cycle positions inside an M-cycle (see the header comment).
+const MCYCLE = 4;
+const T_READ = 4;
+const T_WRITE = 4;
+const T_IRQ = 4;
+
+// Interrupts are sampled at T_IRQ of the opcode-fetch M-cycle of the next
 // instruction (the fetched opcode is then discarded and the dispatch goes on
 // for 4 more M-cycles). To sample them with the peripherals up to date, step()
-// leaves the peripherals advanced through that fetch M-cycle: between steps
-// they are LOOKAHEAD T-cycles ahead of the instruction boundary and `pend`
-// starts at -LOOKAHEAD.
-const LOOKAHEAD = 4;
+// leaves the peripherals advanced through T_IRQ of that fetch M-cycle: between
+// steps they are LOOKAHEAD T-cycles ahead of the instruction boundary and `pend`
+// starts at -LOOKAHEAD. The opcode fetch itself (at T_READ >= T_IRQ) then needs
+// no further sync when both sit on T4.
+const LOOKAHEAD = T_IRQ;
 const APU_BATCH = 128; // see advance()
+
+// CGB speed switch: after STOP the CPU is stopped for 2050 M-cycles = 8200 T-cycles
+// while DIV does not tick (Pan Docs, FF4D KEY1; so the timer, the serial clock and the
+// DIV-driven APU frame sequencer are frozen too; the PPU and the APU channels run on).
+const SPEED_SWITCH_T = 8200;
 
 // Kinds of OAM access for PPU.oamBug() (DMG OAM corruption bug)
 const OAMBUG_WRITE = 0;
@@ -837,6 +868,8 @@ class CPU {
     // The APU raises no interrupts and only matters when its registers are
     // accessed, so it is stepped in batches of >= APU_BATCH system cycles;
     // rd()/wr() flush it before an APU register access (flushApu()).
+    // OAM DMA moves one byte per CPU M-cycle (so it is twice as fast in double speed);
+    // every caller passes whole M-cycles (all access phases are T4).
     advance(c) {
         const io = this.io;
         const mmu = this.mmu;
@@ -846,6 +879,20 @@ class CPU {
         const a = this.apuPend + sys;
         if (a >= APU_BATCH) { this.apuPend = 0; this.apu.step(a); } else this.apuPend = a;
         io.updateTimers(c);
+    }
+
+    // `c` CPU T-cycles during which the system counter (DIV) is stopped: no timer,
+    // serial clock or APU frame sequencer events; PPU, APU channels and DMA run on.
+    advanceDivStopped(c) {
+        const mmu = this.mmu;
+        if (mmu.dmaState !== 0) mmu.stepDma(c >> 2);
+        const sys = this.io.doubleSpeed ? (c >> 1) : c;
+        this.ppu.step(sys);
+        const apu = this.apu;
+        this.flushApu();
+        apu.divStopped = true;
+        apu.step(sys);
+        apu.divStopped = false;
     }
 
     // Give the APU the cycles batched by advance(). Call before reading or
@@ -878,24 +925,40 @@ class CPU {
     }
 
     // ---- Bus accesses: one M-cycle each ----
+    // The peripherals are brought to T_READ / T_WRITE of this M-cycle, the access
+    // happens, and the rest of the M-cycle (MCYCLE - T_x, 0 while both are T4) is
+    // left pending. While an OAM DMA copies bytes, an access to the bus it reads
+    // from reaches the DMA's address instead (MMU.dmaBusAddr()).
     rd(addr) {
-        this.pend += 4;
-        if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
+        this.pend += T_READ;
+        const mmu = this.mmu;
+        let v;
+        if ((addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) || mmu.dmaState !== 0) {
             this.sync();
             if ((addr >= 0xFF10 && addr < 0xFF40) || addr === 0xFF76 || addr === 0xFF77) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
+            const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
+            v = a === addr ? mmu.readByte(addr) : (a < 0 ? 0xFF : mmu.readByte(a));
+        } else {
+            v = mmu.readByte(addr);
         }
-        return this.mmu.readByte(addr);
+        if (MCYCLE !== T_READ) this.pend += MCYCLE - T_READ;
+        return v;
     }
 
     wr(addr, val) {
-        this.pend += 4;
-        if (addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) {
+        this.pend += T_WRITE;
+        const mmu = this.mmu;
+        if ((addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) || mmu.dmaState !== 0) {
             this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_WRITE);
+            const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
+            if (a >= 0) mmu.writeByte(a, val);
+        } else {
+            mmu.writeByte(addr, val);
         }
-        this.mmu.writeByte(addr, val);
+        if (MCYCLE !== T_WRITE) this.pend += MCYCLE - T_WRITE;
     }
 
     // ---- DMG OAM corruption bug (see PPU.oamBug) ----
@@ -914,10 +977,12 @@ class CPU {
     // (LD A,(HL+/-), first byte of POP/RET): a read and a glitched write at once.
     rdInc(addr) {
         if ((addr & 0xFF00) === 0xFE00 && this.ppu !== null) {
-            this.pend += 4;
+            this.pend += T_READ;
             this.sync();
             this.ppu.oamBug(OAMBUG_READ_INC);
-            return this.mmu.readByte(addr);
+            const v = this.mmu.readByte(addr);
+            if (MCYCLE !== T_READ) this.pend += MCYCLE - T_READ;
+            return v;
         }
         return this.rd(addr);
     }
@@ -1210,12 +1275,20 @@ class CPU {
         this.pc = (this.pc + 1) & 0xFFFF; // STOP is 2 bytes (10 00)
         this.sync(); // cycles so far run at the old speed / with the old DIV
         const io = this.mmu.ioHandler;
+        let switched = false;
         if (io && this.mmu.cgbMode && io.prepareSpeedSwitch) {
             io.doubleSpeed = !io.doubleSpeed;
             io.prepareSpeedSwitch = false;
+            switched = true;
         }
         // STOP resets the DIV counter.
         if (io && typeof io.resetDiv === 'function') io.resetDiv();
+        // Speed switch: the CPU stays stopped for SPEED_SWITCH_T T-cycles (at the new
+        // speed) with the system counter halted.
+        if (switched && this.bus !== null) {
+            this.flushed += SPEED_SWITCH_T;
+            this.advanceDivStopped(SPEED_SWITCH_T);
+        }
         // Low-power STOP mode (wait for joypad) is not emulated: continue execution.
     }
 
@@ -1687,7 +1760,7 @@ class CPU {
     }
 }
 
-return { CPU };
+return { SPEED_SWITCH_T, CPU };
 })();
 
 // ---- js/mmu.js ----
@@ -1695,6 +1768,21 @@ __modules["mmu"] = (function () {
 // Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3/MBC5 in the MMU; MBC7, HuC1,
 // HuC-3, Pocket Camera and MMM01 as mapper objects at the end of this file), VRAM/WRAM
 // banking, IO dispatch, OAM DMA, CGB HDMA, battery saves, savestates.
+
+// ---- OAM DMA buses (see MMU.dmaBusAddr) ----
+const BUS_MAIN = 0; // DMG: cartridge and WRAM; CGB: cartridge only
+const BUS_RAM = 1;  // CGB: WRAM
+const BUS_VRAM = 2;
+function dmaBus(addr, cgb) {
+    if (addr < 0x8000) return BUS_MAIN;
+    if (addr < 0xA000) return BUS_VRAM;
+    if (addr < 0xC000) return BUS_MAIN;
+    return cgb ? BUS_RAM : BUS_MAIN;
+}
+
+// ---- CGB VRAM DMA (HDMA/GDMA) cycle stealing (see MMU.runHdma) ----
+const HDMA_SETUP_CPU_T = 4;  // one CPU M-cycle before the first byte
+const HDMA_BLOCK_SYS_T = 32; // 16 bytes at 2 bytes per 4 system T-cycles
 
 // ---- base64 helpers (work in browsers and Node, no Buffer) ----
 function u8ToB64(u8) {
@@ -2367,6 +2455,32 @@ class MMU {
         this.dmaState = 1;
     }
 
+    // OAM DMA bus conflicts (SameBoy memory.c is_addr_in_dma_use / GB_read_memory /
+    // GB_write_memory; Pan Docs "OAM DMA Transfer": only HRAM is safe during a transfer).
+    // Once the transfer copies bytes (not during its setup M-cycle), the DMA drives the
+    // address bus it reads from: a CPU access below FE00 that goes over the same bus reaches
+    // the address of the byte the DMA read in this M-cycle instead. Buses: DMG - VRAM
+    // (8000-9FFF) and everything else; CGB - VRAM, cartridge (0000-7FFF, A000-BFFF) and
+    // WRAM (C000-FDFF). Returns the address the CPU access really reaches, or -1 (CGB,
+    // cartridge-bus access while the DMA reads E000+: reads give FF, writes are lost).
+    // Called by the CPU, after it has synced the DMA to the access's T-cycle.
+    dmaBusAddr(addr) {
+        if (!this.dmaActive || this.dmaStart !== 0 || addr >= 0xFE00) return addr;
+        const src = (this.dmaSrc + this.dmaIndex) & 0xFFFF; // next byte the DMA reads
+        if (src === addr || (src >= 0xE000 && (src & ~0x2000) === addr)) return addr;
+        const cgb = this.cgbHardware;
+        const busA = dmaBus(addr, cgb), busS = dmaBus(src, cgb);
+        let conflict;
+        if (cgb && addr >= 0xC000) conflict = busS !== BUS_VRAM;
+        else if (cgb && src >= 0xE000) conflict = busA !== BUS_VRAM;
+        else conflict = busA === busS;
+        if (!conflict) return addr;
+        if (cgb && busA === BUS_MAIN && src >= 0xE000) return -1;
+        const last = (src - 1) & 0xFFFF;
+        if (cgb && addr >= 0xC000 && (busS !== BUS_RAM || src >= 0xE000)) return (last & 0x1000) | (addr & 0x0FFF) | 0xC000;
+        return last >= 0xE000 ? last - 0x2000 : last;
+    }
+
     resetDma() {
         this.dmaState = 0;
         this.dmaStart = 0;
@@ -2503,9 +2617,12 @@ class MMU {
         this.updateHdma5();
         const cpu = this.ioHandler && this.ioHandler.cpu;
         if (cpu && typeof cpu.pend === 'number' && cpu.bus) {
-            // 2 bytes per microsecond, plus one M-cycle (single speed) of setup
-            const ds = !!this.ioHandler.doubleSpeed;
-            cpu.pend += ds ? 4 + 64 * blocks : 4 + 32 * blocks;
+            // Cycle stealing: the CPU is stalled for one CPU M-cycle of setup plus
+            // HDMA_BLOCK_SYS_T system T-cycles per 16-byte block (the VRAM DMA runs on the
+            // system clock: 2 bytes per single-speed M-cycle in either speed, so a block
+            // costs twice as many CPU T-cycles in double speed). Pan Docs "LCD VRAM DMA".
+            const ds = this.ioHandler.doubleSpeed ? 1 : 0;
+            cpu.pend += HDMA_SETUP_CPU_T + ((HDMA_BLOCK_SYS_T * blocks) << ds);
         }
     }
 
@@ -3454,14 +3571,24 @@ const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREE
 
 // ---- Line timing (dots = T-cycles at single speed) ----------------------
 // Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
-// Mode 3 length follows Pan Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn
-// on the line + the per-OBJ penalty (6..11 dots, see computeMode3Len), capped at 289.
-// That formula and a whole-line render are the fast path. The first pixel-affecting register
-// write during a line's pixel transfer switches that line to a dot-by-dot pixel FIFO/fetcher
-// model (beginSlow/runLine), which replays the line from its first dot and then follows the
-// writes, so mid-line changes land on the right pixels; LCDC/SCX/WX writes re-derive the mode-3
-// length from the model. Both paths agree exactly when nothing changes (see tests/ppu.test.mjs).
-// Set to false to get the old fixed 172/204 split (e.g. to bisect a timing regression).
+//
+// Two renderers, selected by ppu.accuracy:
+//  'accurate' (default): every visible line is produced by one dot-stepped state machine.
+//    Mode 2 runs the OAM scan entry by entry (2 dots per entry, scanTo), mode 3 is the BG/window
+//    fetcher + BG FIFO + object fetch model (beginSlow/runLine) from its first dot, and mode 3
+//    ends when that model has pushed its last pixel (m3End): its length is emergent, not taken
+//    from a formula. The machine is run lazily up to the current dot whenever the PPU is
+//    stepped (the CPU steps it before every VRAM/OAM/IO access) and before every register
+//    write, so the result is the same as stepping it one dot at a time.
+//  'fast': the previous renderer, kept unchanged for comparison. Mode 3 length follows Pan
+//    Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn on the line + the per-OBJ
+//    penalty (6..11 dots, see computeMode3Len), capped at 289, and the line is drawn in one go
+//    (renderRange). The first pixel-affecting register write during a line's pixel transfer
+//    switches that line to the dot model, which replays the line from its first dot and then
+//    follows the writes; LCDC/SCX/WX writes re-derive the mode-3 length from the model.
+// Both agree exactly when nothing changes during a line (see tests/ppu.test.mjs).
+// VARIABLE_MODE3 (fast mode only): false gives the old fixed 172/204 split (e.g. to bisect a
+// timing regression).
 const VARIABLE_MODE3 = true;
 const LINE_DOTS = 456;
 const MODE2_DOTS = 80;
@@ -3471,6 +3598,9 @@ const FRAME_DOTS = 70224;
 // First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
 const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // CGB double speed: the PPU starts this many dots into line 0 when the LCD is turned on.
+// Fitted (not derived): 2 dots is one CPU M-cycle in double speed, i.e. the LCD behaves as if
+// switched on at the start rather than the end of the writing M-cycle, but single speed shows
+// no such offset, so it cannot be explained by the PPU model alone (see also CGB_MODE0_EARLY).
 const CGB_2X_LCD_ON_DOTS = 2;
 // CGB single speed: STAT enters mode 0 this many dots early (see cgbMode0Early()).
 const CGB_MODE0_EARLY = 2;
@@ -3484,17 +3614,27 @@ const LY_EARLY_DOTS = 4;
 // (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
 const LINE0_EARLY = 4;
 // ---- Mode 3 dot model (see runLine) ----------------------------------------
-// Lines on which no pixel-affecting register changes during mode 3 are drawn in one go when
-// mode 3 ends (fast path, renderRange). The first such write in mode 3 switches the line to
-// a dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
-// output, run lazily up to the dot of each write. Both give the same picture and the same
-// mode 3 length for a line without writes. Dot numbers below are in units of this.cycles
-// during mode 3 (a CPU write is seen at the end of its M-cycle).
+// A dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
+// output, run lazily up to the current dot. In 'accurate' mode it draws every line; in 'fast'
+// mode only lines with a pixel-affecting register write during mode 3 (see the header above).
+// Dot numbers below are in units of this.cycles during mode 3 (a CPU write is seen at the end
+// of its M-cycle).
 // First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
 // PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
-// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0.
+// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0, so mode 3 ends
+// END_LAG dots before the model pushes its last pixel (a fixed pipeline delay: 172 =
+// PX0 + 160 - END_LAG for a line without stalls).
 const PX0 = 15;
 const END_LAG = PX0 + 160 - MODE3_MIN;
+// Lines on which an object was fetched end OBJ_END_EARLY dots earlier still. Not a hardware
+// delay: the CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends (mooneye
+// intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this model shows a change
+// only at the end of an M-cycle (the CPU steps the PPU M-cycle by M-cycle and reads at the
+// end). Fitted to that test; it should become 0 once the CPU samples STAT at its real T-cycle.
+const OBJ_END_EARLY = 3;
+// Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
+// (bounds the look-ahead in m3End).
+const END_WINDOW = END_LAG + OBJ_END_EARLY;
 // The line is completed (drawn, window line counter advanced) this many dots into mode 0, so
 // writes during the last pixels (up to END_LAG + 3 dots after mode 0 started) still count.
 const LINE_TAIL = 8;
@@ -3547,11 +3687,34 @@ function newLineModel() {
         insZero: false, // DMG window glitch pixel pending
         end: -1,       // dot after the last pixel
         scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
+        // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
+        // until the next pixel-affecting register write (m3Sync clears it).
+        pEnd: -1, pDrawn: false,
         ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
         oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
         oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
         oIdx: new Uint8Array(176),   // OAM offset (CGB priority)
     };
+}
+// Scratch copy of the line model for timing look-ahead (m3End, predictMode3Len): runLine runs
+// on it with dry = true, which only touches its scalar fields (its typed arrays are shared
+// with the real model and only read). Module-level: never part of a PPU's state.
+const DRY = newLineModel();
+const BIG = 0x7FFFFFFF;
+// DRY <- m (every scalar field; Object.assign is several times slower here)
+function lmToDry(m) {
+    const d = DRY;
+    d.slow = m.slow; d.dot = m.dot; d.lx = m.lx; d.fifoN = m.fifoN; d.p = m.p; d.stage = m.stage;
+    d.lo = m.lo; d.hi = m.hi; d.attr = m.attr;
+    d.fTile = m.fTile; d.fAttr = m.fAttr; d.fLo = m.fLo; d.fHi = m.fHi; d.fRow = m.fRow; d.fWin = m.fWin;
+    d.stall = m.stall; d.sprPend = m.sprPend; d.oLo = m.oLo; d.oHi = m.oHi; d.sprIdx = m.sprIdx;
+    d.tileUsed = m.tileUsed; d.x0Used = m.x0Used; d.drawn = m.drawn;
+    d.outLcdc = m.outLcdc; d.prevLcdc = m.prevLcdc;
+    d.win = m.win; d.winX = m.winX; d.bgX = m.bgX; d.winCount = m.winCount; d.winLx = m.winLx;
+    d.wxDot = m.wxDot; d.win0 = m.win0; d.insZero = m.insZero; d.end = m.end;
+    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
+    d.ord = m.ord; d.oCol = m.oCol; d.oAttr = m.oAttr; d.oIdx = m.oIdx;
+    return d;
 }
 // OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
 // The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
@@ -3638,6 +3801,12 @@ class PPU {
         this.winTriggered = false; // window drawn on the current line
         this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
         this.lcdOnLine = false;    // first line after LCD turn-on (pseudo mode 0)
+        // Renderer: 'accurate' (dot-stepped state machine for every line) or 'fast' (whole-line
+        // renderer, see the header). Host setting: saved in states for reference, not restored
+        // by load(). Change it between frames (a switch in mid-line may leave that one line with
+        // the other renderer's timing).
+        this.accuracy = 'accurate';
+        this.scanIdx = 0;          // accurate: next OAM entry the mode-2 scan looks at (40 = done)
 
         // SGB State
         this.sgbMask = 0; // 0=Cancel, 1=Freeze, 2=Black, 3=Color0
@@ -3709,6 +3878,7 @@ class PPU {
         this.lyWrapped = false;
         this.lcdOnLine = false;
         this.spCount = 0;
+        this.scanIdx = 0;
         this.stat = 0x80 | 2;       // writable bits clear, mode 2
         this.statLine = false;
         this.earlyOamIrq = false;
@@ -4078,7 +4248,225 @@ class PPU {
 
     // `this.cycles` counts dots since the start of the current mode (mode 1: of the current
     // line). With the LCD off it counts dots towards the next blank frame.
+    // Accurate mode: one state machine; the OAM scan and the mode-3 model are brought up to the
+    // current dot on every call, and every event (mode change, HDMA, line completion) is taken
+    // at its own dot, so any split of `cycles` into calls gives the same result.
     step(cycles) {
+        if (this.accuracy === 'fast') { this.stepFast(cycles); return; }
+        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
+            this.cycles += cycles;
+            while (this.cycles >= FRAME_DOTS) {
+                this.cycles -= FRAME_DOTS;
+                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
+                this.frameComplete = true;
+            }
+            return;
+        }
+
+        this.cycles += cycles;
+        const mmu = this.mmu;
+
+        for (;;) {
+            switch (this.mode) {
+                case 2: // OAM scan, one entry every 2 dots (line 0: timed from its STAT change, as oamBug)
+                    if (this.cycles < MODE2_DOTS) { this.scanTo(this.cycles - this.hblankExtra); return; }
+                    this.scanTo(MODE2_DOTS);
+                    this.cycles -= MODE2_DOTS;
+                    this.startMode3();
+                    break;
+                case 3: { // pixel transfer: ends when the fetcher/FIFO model has drawn the line
+                    const len = this.m3End();
+                    if (len < 0) return;
+                    this.mode3Len = len;
+                    this.cycles -= len;
+                    this.finishLine();
+                    this.setMode(0);
+                    if (mmu.cgbMode) this.hdmaDue = true;
+                    break;
+                }
+                case 0: { // HBlank (376 - mode3Len dots); the model still outputs its last pixels
+                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
+                        const at = 1 - this.cgbMode0Early();
+                        if (this.cycles < at) { this.lmCatchUp(this.cycles); return; }
+                        this.lmCatchUp(at);
+                        this.hdmaDue = false;
+                        mmu.stepHDMA();
+                    }
+                    if (this.linePending) {
+                        if (this.cycles < LINE_TAIL) { this.lmCatchUp(this.cycles); return; }
+                        this.flushLine();
+                    }
+                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
+                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
+                        this.cycles -= LCD_ON_MODE0_DOTS;
+                        this.lcdOnLine = false;
+                        // (objects are still selected, all at once, when mode 3 starts)
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.scanTo(MODE2_DOTS);
+                        this.startMode3();
+                        break;
+                    }
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
+                    if (this.ly === 143 && mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
+                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
+                        this.earlyOamIrq = true;
+                        if ((this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
+                    }
+                    if (this.cycles < len) return;
+                    this.cycles -= len;
+                    this.hblankExtra = 0;
+                    const ly = this.ly + 1;
+                    if (ly >= 144) {
+                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
+                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
+                        this.earlyOamIrq = false;
+                        this.enter(ly, 1);
+                        mmu.io[0x0F] |= 1; // VBlank IRQ
+                        this.frameComplete = true;
+                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
+                            this.sgbMask = 0;
+                            this.sgbFreezeFrames = 0;
+                        }
+                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
+                    } else {
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.enter(ly, 2);
+                        if (ly === this.wy) this.windowEnableLatch = true;
+                    }
+                    break;
+                }
+                case 1: { // VBlank (10 lines x 456)
+                    if (this.ly === 153 && !this.lyWrapped) {
+                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
+                        if (this.cycles < LY153_DOTS) return;
+                        this.lyWrapped = true;
+                        this.ly = 0;
+                        this.updateLycFlag();
+                        this.updateStatLine(true);
+                    }
+                    if (this.cycles < LINE_DOTS) return;
+                    this.cycles -= LINE_DOTS;
+                    if (this.lyWrapped) {
+                        this.lyWrapped = false;
+                        this.windowLine = 0;
+                        this.windowEnableLatch = (this.wy === 0);
+                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+                        // HBlank is longer by as much, so line 1 starts on time.
+                        this.cycles += LINE0_EARLY;
+                        this.hblankExtra = LINE0_EARLY;
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.enter(0, 2);
+                    } else {
+                        this.enter(this.ly + 1, 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Accurate mode, mode 3: run the line model up to the current dot and return the mode 3
+    // length if mode 3 is over by now (STAT has shown mode 0 since dot len - CGB early), else -1.
+    // Mode 3 ends END_LAG (+ OBJ_END_EARLY) dots before the model pushes its last pixel; when
+    // that pixel is less than END_WINDOW dots ahead, a dry copy of the model is run that far
+    // to see where it lands. Nothing else is predicted: a register write changes the outcome
+    // at the next call.
+    m3End() {
+        const m = this.lmEnsure();
+        const c = this.cycles;
+        if (m.dot < c) this.runLine(c, false);
+        const lim = c + (this.mmu.cgbHardware ? this.cgbMode0Early() : 0);
+        let end = m.end, drawn = m.drawn;
+        if (m.lx < 160) {
+            if (m.pEnd >= 0) { // found by an earlier look-ahead, no write since
+                end = m.pEnd; drawn = m.pDrawn;
+            } else {
+                const until = lim + END_WINDOW;
+                if (m.dot + 160 - m.lx > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
+                this.lm = lmToDry(m);
+                this.runLine(until, true);
+                this.lm = m;
+                end = DRY.end; drawn = DRY.drawn;
+                if (end >= 0) { m.pEnd = end; m.pDrawn = drawn; }
+            }
+        }
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
+        if (len > MODE3_MAX) len = MODE3_MAX;
+        return len <= lim ? len : -1;
+    }
+
+    // Accurate mode, mode 3: the mode 3 length if no register changes from now on (a dry run of
+    // the model to its last pixel). For cyclesUntilNextEvent and savestates only.
+    predictMode3Len() {
+        const m = this.lmEnsure();
+        let end = m.end, drawn = m.drawn;
+        if (m.lx < 160) {
+            this.lm = lmToDry(m);
+            if (DRY.dot < this.cycles) this.runLine(this.cycles, true);
+            this.runLine(BIG, true);
+            this.lm = m;
+            end = DRY.end; drawn = DRY.drawn;
+        }
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
+        return len > MODE3_MAX ? MODE3_MAX : len;
+    }
+
+    // The line model of the current line (started now from dot 0 if this line was begun by the
+    // fast renderer, i.e. after a switch of `accuracy` or loading a state without one).
+    lmEnsure() {
+        const m = this.lm;
+        if (!m.slow) this.beginSlow();
+        return m;
+    }
+
+    // Accurate mode, start of mode 0: the model outputs its last pixels up to mode-0 dot c.
+    lmCatchUp(c) {
+        if (this.linePending && this.lm.slow) this.runLine(this.mode3Len + c, false);
+    }
+
+    // Accurate mode, mode 2: OAM scan up to `dot` dots into mode 2 (entry i is read at dot 2i;
+    // first 10 matches in OAM order, with the object height as of that dot).
+    scanTo(dot) {
+        let i = this.scanIdx;
+        const n = dot >= MODE2_DOTS ? 40 : (dot + 1) >> 1;
+        if (i >= n) return;
+        const oam = this.mmu.oam, y = this.ly;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow;
+        let count = this.spCount;
+        for (; i < n && count < 10; i++) {
+            const o = i << 2;
+            const sy = oam[o] - 16;
+            if (y < sy || y >= sy + ((this.lcdc & 0x04) ? 16 : 8)) continue;
+            spO[count] = o;
+            spX[count] = oam[o + 1] - 8;
+            spRow[count] = y - sy;
+            count++;
+        }
+        this.scanIdx = count < 10 ? i : 40;
+        this.spCount = count;
+    }
+
+    // Accurate mode: end of the OAM scan. Priority order and height as the fast renderer keeps
+    // them (only used if the line is handed to it; the model needs neither).
+    scanFinish() {
+        const count = this.spCount, spX = this.spX, order = this.spOrder;
+        this.spH16 = (this.lcdc & 0x04) !== 0;
+        for (let i = 0; i < count; i++) order[i] = i;
+        if (count > 1 && (!this.mmu.cgbMode || (this.mmu.opri & 1))) {
+            for (let i = 1; i < count; i++) {
+                const v = order[i], vx = spX[v];
+                let j = i - 1;
+                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
+                order[j + 1] = v;
+            }
+        }
+    }
+
+    // The fast renderer's step() (accuracy = 'fast'), unchanged.
+    stepFast(cycles) {
         if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
             this.cycles += cycles;
             while (this.cycles >= FRAME_DOTS) {
@@ -4192,7 +4580,8 @@ class PPU {
         }
         switch (this.mode) {
             case 2: r = MODE2_DOTS - this.cycles; break;
-            case 3: r = this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
+            case 3: r = (this.accuracy === 'fast' ? this.mode3Len : this.predictMode3Len()) -
+                (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
             case 0:
                 if (this.hdmaDue) { r = 1 - this.cgbMode0Early() - this.cycles; break; }
                 r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
@@ -4204,11 +4593,19 @@ class PPU {
     }
 
     // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
+    // Accurate mode: the OAM scan is already done (scanTo) and the line model starts at dot 0;
+    // mode3Len is only known when mode 3 ends (m3End).
     startMode3() {
         this.setMode(3);
         this.lm.slow = false;
         this.lineScx7 = this.scx & 7;
         this.winTriggered = false;
+        if (this.accuracy !== 'fast') {
+            this.scanFinish();
+            this.mode3Len = MODE3_MIN; // placeholder until m3End
+            this.beginSlow();
+            return;
+        }
         this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
     }
@@ -4252,6 +4649,7 @@ class PPU {
     m3Sync(lat, fetchReg = true) {
         if (!(this.lcdc & 0x80)) return;
         if (!this.lm.slow) this.beginSlow();
+        this.lm.pEnd = -1; // a register changes: m3End's look-ahead is void
         if (fetchReg && this.mmu.cgbHardware) lat += CGB_LAT_EXTRA;
         this.runLine((this.mode === 3 ? this.cycles : this.mode3Len + this.cycles) + lat, false);
     }
@@ -4267,9 +4665,10 @@ class PPU {
         this.runLine(this.lm.dot + 1, false);
     }
 
-    // After an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    // Fast mode, after an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    // (Accurate mode needs no prediction: m3End decides at every step.)
     m3Retime() {
-        if (!this.lm.slow || this.mode !== 3) return;
+        if (this.accuracy !== 'fast' || !this.lm.slow || this.mode !== 3) return;
         const m = this.lm;
         const snap = Object.assign({}, m);
         this.runLine(0x7FFFFFFF, true);
@@ -4302,6 +4701,8 @@ class PPU {
         m.win0 = (this.lcdc & 0x20) !== 0;
         m.insZero = false;
         m.end = -1;
+        m.pEnd = -1;
+        m.pDrawn = false;
         m.scyNow = m.scyPrev = this.scy;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
@@ -4320,6 +4721,11 @@ class PPU {
         const spX = this.spX, ord = m.ord, count = this.spCount;
         const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
         const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
+        const late = mixLag ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
+        // pixel output (registers and palettes cannot change during one call)
+        const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
+        const plain = (this.sgbOut ? 0 : this.sgbMask) === 0;
+        const pix = this.pix32, pixBase = this.ly * 160, oCol = m.oCol;
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
             m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
@@ -4328,7 +4734,7 @@ class PPU {
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
             m.outLcdc = lcdc;
             if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
-                if (m.stage < 3) this.lmFetch(d, dry);
+                if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
                 const st = --m.stall;
                 if (!dry) {
                     if (st === objLoAt) m.oLo = this.lmObjByte(m.sprPend, 0);
@@ -4371,7 +4777,7 @@ class PPU {
                 m.tileUsed = false;
                 m.insZero = ins;
             }
-            if (m.stage < 3) this.lmFetch(d, dry);
+            if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
             if (m.fifoN === 0) continue; // waiting for the fetcher
             // WX matching again while the window is shown, at the start of a window tile:
             // one pixel of colour 0 is inserted.
@@ -4413,7 +4819,14 @@ class PPU {
             // m3_lcdc_bg_en_change / m3_lcdc_obj_en_change, objects at OAM X = 2).
             const i = 8 - m.fifoN--;
             const x = m.lx++;
-            if (!dry) this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
+            if (!dry) {
+                if (plain && x >= 0 && oCol[x + 8] === 0) { // common case of lmPixel, inlined
+                    const bit = 7 - i;
+                    const col = ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
+                    pix[pixBase + x] = cgb ? bg32[((m.attr & 7) << 2) + col]
+                        : (((x === 0 ? outLcdc & lcdc : outLcdc) & 0x01) ? bg32[col] : this.colors32[0]);
+                } else this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
+            }
             if (m.lx === 160) m.end = d + 1;
         }
         m.dot = d;
@@ -4880,8 +5293,12 @@ class PPU {
             sgbPal: Array.from(this.sgbPal),
             sgbPalettesLoaded: this.sgbPalettesLoaded,
             sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
-            // incremental line state (absent in older states)
-            mode3Len: this.mode3Len,
+            // incremental line state (absent in older states). Accurate mode in mode 3: the
+            // length the line will have if nothing changes, so a 'fast' PPU can resume it.
+            mode3Len: (this.accuracy !== 'fast' && this.mode === 3 && (this.lcdc & 0x80) && this.lm.slow)
+                ? this.predictMode3Len() : this.mode3Len,
+            accuracy: this.accuracy,
+            scanIdx: this.scanIdx,
             lineScx7: this.lineScx7,
             selGlitch: this.selGlitch,
             hdmaDue: this.hdmaDue,
@@ -4993,6 +5410,22 @@ class PPU {
             this.spCount = 0;
             if (this.mode === 3 && this.ly < 144) this.scanSprites();
         }
+        // Accurate mode's OAM scan position (absent in older and in fast-mode states: a scan
+        // in progress starts over; spO.. then hold the previous line's objects).
+        if (typeof data.scanIdx === 'number' && (data.accuracy !== 'fast' || this.accuracy === 'fast' || this.mode !== 2)) {
+            this.scanIdx = Math.max(0, Math.min(40, data.scanIdx | 0));
+        } else if (this.mode === 2) {
+            this.scanIdx = 0;
+            this.spCount = 0;
+        } else {
+            this.scanIdx = 40;
+        }
+        // Accurate mode: a line in pixel transfer without a line model (state made by the fast
+        // renderer) is replayed by the model from its first dot.
+        if (this.accuracy !== 'fast' && (this.lcdc & 0x80) && this.inPx() && !this.lm.slow && this.ly < 144) {
+            this.beginSlow();
+            this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
+        }
 
         // Restore STAT line state without raising a spurious interrupt
         if (typeof data.statLine === 'boolean') this.statLine = data.statLine;
@@ -5043,12 +5476,21 @@ const SWEEP_CHECK_DELAY = 32;
 const NOISE_START_LOOKAHEAD = 4;
 const NOISE_START_LOOKAHEAD_FAST = 8;
 const NOISE_RESTART_EXTRA = 8;
-const NOISE_RELOAD_OFFSET = [2, 1, 0, 3]; // by (clk / 2) & 3, in 2-cycle units
+// Stage 1 of the noise divider (divisor code > 0) only (re)starts on the ticks of an 8-cycle grid
+// anchored at the APU's power-on (APU clk = NOISE_GRID_PHASE mod NOISE_GRID). The same grid places
+// the first tick after a trigger and the restart after an NR43 write that lands on a counter tick
+// (this replaces the fitted table [2,1,0,3][(clk/2)&3]*2 = (4 - clk) & 7 for the even clk a CPU
+// access can have; SameBoy apu.c indexes the same table by its 2-MHz `alignment` counter).
+const NOISE_GRID = 8;
+const NOISE_GRID_PHASE = 4;
 const SWEEP_TRIGGER_CHECK_DELAY = 36;
 const SWEEP_OVERFLOW_DELAY = 4;
 const SWEEP_TRIGGER_LOCK = 12;
 // CGB: restarting a running channel right after a negate-mode sweep update (within the window)
-// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1)
+// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1).
+// FITTED (still): SameBoy explains this with channel_1_restart_hold (2 - lf_div [+2 on CGB
+// other than D] 2-MHz ticks) interacting with its 2-MHz sweep-calculation pipeline and the
+// 1-MHz phase (lf_div); this APU has neither, so the two numbers stand in for them.
 const SWEEP_NEG_RESTART_WINDOW = 8;
 const SWEEP_NEG_RESTART_EXTRA = 2;
 
@@ -5091,8 +5533,14 @@ class APU {
         this.leftMask = 0;  // bit i set = channel i+1 routed left (mirrors leftEn)
         this.rightMask = 0;
 
-        // Frame Sequencer
+        // Frame Sequencer (DIV-APU). It is clocked by the falling edge of system counter
+        // bit 12 (DIV bit 4; bit 13 = DIV bit 5 in CGB double speed, where the counter runs
+        // at twice the system clock). `fsTimer` is that counter's low bits in system
+        // T-cycles: fsTimer === (divCounter >> doubleSpeed) & 0x1FFF at all times. IO keeps
+        // it so (reset, DIV write / STOP -> divReset(); the counter stopped during a speed
+        // switch -> divStopped), so a DIV-APU event fires exactly when the DIV bit falls.
         this.fsTimer = 0;
+        this.divStopped = false; // system counter halted (CGB speed switch): no DIV-APU events
         this.fsStep = 0;
         this.fsSkip = false;
         this.clk = 0; // cycles since power-on (aligns the noise channel's divider)
@@ -5419,7 +5867,7 @@ class APU {
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
         // phase is preserved across power cycles.
-        this.fsTimer += cycles;
+        if (!this.divStopped) this.fsTimer += cycles;
         if (this.enabled) {
             this.clk += cycles;
             // Accumulate integrated samples (Band-limited Synthesis)
@@ -6395,7 +6843,7 @@ class NoiseChannel {
         // an offset that depends on the alignment (CGB-E); otherwise the running countdown finishes
         // first and the new period applies from the next tick.
         if (reloaded) {
-            this.timer = this.getStage1() + (this.divisorCode ? 2 * NOISE_RELOAD_OFFSET[(clk >> 1) & 3] : 0);
+            this.timer = this.getStage1() + (this.divisorCode ? (NOISE_GRID_PHASE - clk) & (NOISE_GRID - 1) : 0);
         }
         // Selecting a different counter bit never steps the LFSR at once (CGB-E): the edge detector
         // just re-latches the newly selected bit.
@@ -6440,7 +6888,7 @@ class NoiseChannel {
         // Stage 1 starts at the first tick of an 8-cycle grid (4-cycle for divisor 0)
         // at least NOISE_START_LOOKAHEAD cycles after the trigger.
         const q = this.getStage1();
-        const grid = q === 4 ? 4 : 8, phase = q === 4 ? 0 : 4;
+        const grid = q === 4 ? 4 : NOISE_GRID, phase = q === 4 ? 0 : NOISE_GRID_PHASE;
         const target = clk + (q <= 8 ? NOISE_START_LOOKAHEAD_FAST : NOISE_START_LOOKAHEAD) + (wasRunning ? NOISE_RESTART_EXTRA : 0);
         const tick = phase + Math.ceil((target - phase) / grid) * grid;
         this.armTimer = tick - clk;
@@ -6576,8 +7024,10 @@ const TAC_BIT = [9, 3, 5, 7];
 // cycles, so they are the same in double-speed mode (the clock doubles too).
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
-const NEVER = 0x10000;
-const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div) // "nothing will fire" horizon for cyclesUntilNextIrq()
+const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
+const MCYCLE = 4;       // T-cycles per CPU M-cycle
+const RELOAD_DELAY = 4; // T-cycles from a TIMA overflow to the TMA reload + interrupt (one M-cycle)
+const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div)
 const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-cgbABCDE; 0x2678..0x267B all satisfy it)
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
@@ -6904,18 +7354,27 @@ class IO {
         return (this.tac & 0x04) !== 0 && ((this.divCounter >> TAC_BIT[this.tac & 3]) & 1) !== 0;
     }
 
-    // TIMA overflow: it reads 00 for 4 T-cycles (one M-cycle), then TMA is loaded
-    // and IF bit 2 is requested (see timerAdvance). Edges during the delay are
-    // ignored. With the CPU accessing the bus at the end of each M-cycle:
-    //  - a TIMA write in the M-cycle after the overflow (reloadDelay > 0)
-    //    cancels the reload and the interrupt;
-    //  - in the M-cycle of the reload (reloadedAgo === 0) a TIMA write is
-    //    ignored (TMA wins) and a TMA write is copied into TIMA as well.
+    // TIMA overflow (GBCTR "Timer", cycles A and B; mooneye tima_reload /
+    // tima_write_reloading / tma_write_reloading), in T-cycles of the counter clock:
+    //  - at the falling edge at counter time E that overflows it, TIMA becomes 00;
+    //  - cycle A: a CPU access at T in [E, E + RELOAD_DELAY) sees TIMA 00 (further edges
+    //    are ignored); a TIMA write there cancels the reload and the interrupt
+    //    (reloadDelay = T-cycles left until the reload, > 0);
+    //  - at E + RELOAD_DELAY TMA is loaded and IF bit 2 is requested;
+    //  - cycle B: an access at T in [E + RELOAD_DELAY, E + RELOAD_DELAY + MCYCLE)
+    //    (reloadedAgo in [0, MCYCLE)): a TIMA write is ignored (TMA wins) and a TMA
+    //    write is copied into TIMA as well (inReloadCycle()).
+    // "Access at T" = the T-cycle of the CPU's read sample / write strobe (cpu.js
+    // T_READ / T_WRITE), with the counter clocked through T first.
+    inReloadCycle() {
+        return this.reloadedAgo >= 0 && this.reloadedAgo < MCYCLE;
+    }
+
     incrementTima() {
         if (this.reloadDelay > 0) return;
         if (this.tima === 0xFF) {
             this.tima = 0;
-            this.reloadDelay = 4;
+            this.reloadDelay = RELOAD_DELAY;
         } else {
             this.tima++;
         }
@@ -6923,8 +7382,11 @@ class IO {
 
     // Writing DIV (or executing STOP) clears the whole internal counter. If
     // the selected bit was 1 this is a falling edge and TIMA ticks.
+    // The serial bit clock (internal clock) is another counter bit: a running transfer
+    // is re-timed onto the restarted counter (a set bit falling to 0 is one bit clock).
     resetDiv() {
         if (this.timerSignal()) this.incrementTima();
+        this.retimeSerial();
         this.divCounter = 0;
         // The APU frame sequencer is clocked by a falling edge of a DIV bit
         const cpu = this.cpu;
@@ -6975,7 +7437,7 @@ class IO {
         while (e <= cycles) {
             if (this.tima === 0xFF) {
                 this.tima = 0;
-                const reloadAt = e + 4;
+                const reloadAt = e + RELOAD_DELAY;
                 if (reloadAt > cycles) { this.reloadDelay = reloadAt - cycles; return; }
                 this.tima = this.tma;
                 this.reloadedAgo = cycles - reloadAt;
@@ -7003,6 +7465,8 @@ class IO {
             // ends on its 8th falling edge, so it is up to one bit period shorter than 8 bits.
             const fast = cgb && (this.sc & 0x02) !== 0;
             const total = fast ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            // 8 bit clocks = 8 falling edges of counter bit 8 (bit 3 fast): the first one is
+            // the next time the counter reaches a multiple of the bit period.
             this.serialCycles = total - (this.divCounter & ((total >> 3) - 1));
             this.serialRx = -1;
             this.serialStall = 0;
@@ -7018,6 +7482,18 @@ class IO {
             }
             if (this.link !== null) this.link.scChanged();
         }
+    }
+
+    // DIV write / STOP during an internal-clock transfer: the bit clocks still to come
+    // follow the restarted counter (call before clearing it).
+    retimeSerial() {
+        // (Not with a link cable: js/link.js schedules the exchange from the start time.)
+        if (this.serialCycles <= 0 || this.serialStall !== 0 || (this.sc & 0x81) !== 0x81 || this.link !== null) return;
+        const period = (this.cgb && (this.sc & 0x02) !== 0 ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL) >> 3;
+        let edges = Math.ceil(this.serialCycles / period);       // falling edges still due
+        if (this.divCounter & (period >> 1)) edges--;            // the reset itself is one
+        if (edges > 0) this.serialCycles = edges * period;
+        else this.advanceSerial(this.serialCycles);              // that was the last bit
     }
 
     advanceSerial(cycles) {
@@ -7056,7 +7532,7 @@ class IO {
             const period = 2 << TAC_BIT[this.tac & 3];
             const first = period - (this.divCounter & (period - 1));
             // The (256 - TIMA)-th edge overflows; the interrupt follows 4 cycles later.
-            const t = first + (255 - this.tima) * period + 4;
+            const t = first + (255 - this.tima) * period + RELOAD_DELAY;
             if (t < n) n = t;
         }
         return n;
@@ -7084,13 +7560,13 @@ class IO {
             case 0xFF01: this.sb = val & 0xFF; return;
             case 0xFF02: this.writeSC(val); return;
             case 0xFF05:
-                if (this.reloadedAgo === 0) return; // reload cycle: TMA wins
+                if (this.inReloadCycle()) return; // cycle B: TMA wins
                 this.tima = val & 0xFF;
-                this.reloadDelay = 0; // cancels a pending reload and its interrupt
+                this.reloadDelay = 0; // cycle A: cancels the pending reload and its interrupt
                 return;
             case 0xFF06:
                 this.tma = val & 0xFF;
-                if (this.reloadedAgo === 0) this.tima = this.tma; // reload cycle: new TMA goes through
+                if (this.inReloadCycle()) this.tima = this.tma; // cycle B: the new TMA goes through
                 return;
             case 0xFF07: this.writeTac(val); return;
             case 0xFF4D: // KEY1

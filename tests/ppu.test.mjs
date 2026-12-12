@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { PPU, DEFAULT_DMG_COLORS } from '../js/ppu.js';
 import { SGB } from '../js/sgb.js';
+import { CPU } from '../js/cpu.js';
+import { MMU } from '../js/mmu.js';
+import { APU } from '../js/apu.js';
+import { IO } from '../js/io.js';
 
 function makeMmu(cgb = false) {
     return {
@@ -485,6 +491,7 @@ test('mode 3: fast path and dot-accurate line model agree (random lines)', () =>
         mmu.cgbHardware = cgb;
         for (let i = 0; i < mmu.vram.length; i++) mmu.vram[i] = rnd(256);
         const ppu = new PPU(mmu); ppu.reset();
+        ppu.accuracy = 'fast';
         for (let i = 0; i < 40; i++) mmu.oam[i * 4] = 200;
         const nspr = rnd(12);
         for (let i = 0; i < nspr; i++) {
@@ -900,4 +907,212 @@ test('DMG OAM bug: corrupts the row being scanned in mode 2 only, never on CGB',
     cgb.ppu.step(8);
     cgb.ppu.oamBug(0);
     assert.deepEqual(Array.from(cgb.mmu.oam), Array.from(ref));
+});
+
+// ---- accurate mode (one dot-stepped state machine for every line) -------------------------
+
+// Random VRAM / OAM / registers for one machine (deterministic from `seed`).
+function randomScene(seed, cgb) {
+    const rnd = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n; };
+    const { ppu, mmu } = makePpu(cgb);
+    ppu.accuracy = 'accurate';
+    mmu.cgbHardware = cgb;
+    for (let i = 0; i < mmu.vram.length; i++) mmu.vram[i] = rnd(256);
+    for (let i = 0; i < 40; i++) {
+        mmu.oam[i * 4] = rnd(170); mmu.oam[i * 4 + 1] = rnd(3) === 0 ? rnd(12) : rnd(175);
+        mmu.oam[i * 4 + 2] = rnd(256); mmu.oam[i * 4 + 3] = rnd(256);
+    }
+    if (cgb) for (let i = 0; i < 64; i++) { ppu.writeByte(0xFF68, i); ppu.writeByte(0xFF69, rnd(256)); ppu.writeByte(0xFF6A, i); ppu.writeByte(0xFF6B, rnd(256)); }
+    ppu.writeByte(0xFF43, rnd(256)); ppu.writeByte(0xFF42, rnd(256));
+    ppu.writeByte(0xFF47, rnd(256)); ppu.writeByte(0xFF48, rnd(256)); ppu.writeByte(0xFF49, rnd(256));
+    ppu.writeByte(0xFF4A, rnd(100)); ppu.writeByte(0xFF4B, rnd(3) === 0 ? rnd(8) : rnd(170));
+    ppu.writeByte(0xFF40, 0x80 | rnd(0x80));
+    ppu.writeByte(0xFF41, 0x78);
+    return { ppu, mmu, rnd };
+}
+const snapPpu = (ppu, mmu) => [ppu.mode, ppu.ly, ppu.readByte(0xFF41), ppu.readByte(0xFF44), mmu.io[0x0F], mmu.hdma].join();
+
+// Lazy evaluation must be invisible: stepping one dot at a time and stepping in random chunks
+// (with register writes landing on the same dots) give the same frames, STAT/LY/IF and state.
+test('accurate: any split of the dots into step() calls gives the same result as dot by dot', () => {
+    const regs = [0xFF40, 0xFF42, 0xFF43, 0xFF47, 0xFF48, 0xFF4A, 0xFF4B, 0xFF69, 0xFF6B];
+    for (let iter = 0; iter < 12; iter++) {
+        const cgb = (iter & 1) === 1;
+        const a = randomScene(1000 + iter, cgb), b = randomScene(1000 + iter, cgb);
+        // writes at random dots, mostly in mode 3 of some lines (LCD stays on)
+        const writes = [];
+        let t = 0;
+        for (let k = 0; k < 400; k++) {
+            t += 1 + a.rnd(500);
+            const r = regs[a.rnd(regs.length)];
+            let v = a.rnd(256);
+            if (r === 0xFF40) v |= 0x80;
+            writes.push([t, r, v]);
+        }
+        const total = 70224 * 2;
+        // state seen at every write instant (where the CPU would read STAT/LY too)
+        const drive = ({ ppu: p, mmu: mm }, dotByDot) => {
+            let tt = 0, chunk = 7;
+            const log = [];
+            for (const [wt, r, v] of writes) {
+                if (wt > total) break;
+                while (tt < wt) {
+                    const n = dotByDot ? 1 : Math.min(wt - tt, chunk = (chunk * 13 + 5) % 97 + 1);
+                    p.step(n); tt += n;
+                }
+                log.push(snapPpu(p, mm));
+                p.writeByte(r, v);
+            }
+            while (tt < total) { const n = dotByDot ? 1 : Math.min(total - tt, 61); p.step(n); tt += n; }
+            log.push(snapPpu(p, mm));
+            return log;
+        };
+        const la = drive(a, true), lb = drive(b, false);
+        assert.deepEqual(lb, la, `iter ${iter}: STAT/LY/IF at the writes`);
+        assert.deepEqual(Array.from(b.ppu.pix32), Array.from(a.ppu.pix32), `iter ${iter}: frame`);
+        assert.deepEqual(b.ppu.save(), a.ppu.save(), `iter ${iter}: state`);
+    }
+});
+
+// Without mid-line writes the accurate state machine and the fast renderer must agree on every
+// line: same pictures and the same mode 3 length (here emergent from the fetcher/FIFO, there
+// the Pan Docs formula), hence the same STAT/LY/IF sequence.
+test('accurate and fast renderers agree on whole frames without mid-line writes', () => {
+    for (let iter = 0; iter < 40; iter++) {
+        const cgb = (iter & 1) === 1;
+        const a = randomScene(77 + iter * 31, cgb), f = randomScene(77 + iter * 31, cgb);
+        f.ppu.accuracy = 'fast';
+        const la = [], lf = [];
+        for (let frames = 0; frames < 2;) {
+            const n = a.ppu.cyclesUntilNextEvent();
+            assert.equal(f.ppu.cyclesUntilNextEvent(), n, `iter ${iter} ly ${a.ppu.ly} mode ${a.ppu.mode}`);
+            a.ppu.step(n); f.ppu.step(n);
+            la.push(snapPpu(a.ppu, a.mmu)); lf.push(snapPpu(f.ppu, f.mmu));
+            if (a.ppu.frameComplete) { a.ppu.frameComplete = f.ppu.frameComplete = false; frames++; }
+        }
+        assert.deepEqual(la, lf, `iter ${iter}: STAT/LY/IF sequence`);
+        assert.deepEqual(Array.from(a.ppu.pix32), Array.from(f.ppu.pix32), `iter ${iter}: frame`);
+    }
+});
+
+test('accurate: mode 3 length comes from the line model (objects, window, SCX)', () => {
+    assert.equal(new PPU(makeMmu()).accuracy, 'accurate'); // the default
+    const { ppu, mmu } = makePpu();
+    ppu.accuracy = 'accurate';
+    for (let i = 0; i < 10; i++) setSprite(mmu, i, 8 + i * 9, 20, 0, 0);
+    setSprite(mmu, 10, -8, 50, 0, 0);
+    ppu.writeByte(0xFF4A, 60); ppu.writeByte(0xFF4B, 87);
+    ppu.writeByte(0xFF40, 0x93 | 0x20);
+    const m3 = {};
+    for (let dots = 0; dots < 70224;) {
+        const n = ppu.cyclesUntilNextEvent(), mode = ppu.mode, ly = ppu.ly;
+        ppu.step(n); dots += n;
+        if (mode === 3) { m3[ly] = n; assert.equal(ppu.mode3Len, n); }
+    }
+    assert.equal(m3[10], 172);
+    assert.equal(m3[50], 172 + 11 - 3);
+    assert.equal(m3[70], 172 + 6);
+    assert.ok(m3[20] > 232 && m3[20] <= 289);
+    // switching objects off in mode 3 ends that line's mode 3 earlier (no formula involved)
+    stepUntil(ppu, () => ppu.ly === 20 && ppu.mode === 3);
+    ppu.step(20);
+    ppu.writeByte(0xFF40, 0x91 | 0x20);
+    let n = 20;
+    while (ppu.mode === 3) { ppu.step(1); n++; }
+    assert.ok(n < m3[20], `mode 3 ${n} < ${m3[20]}`);
+});
+
+test('accurate: OAM scan runs during mode 2 (entries read before an OAM change keep old data)', () => {
+    const { ppu, mmu } = makePpu();
+    ppu.accuracy = 'accurate';
+    setTile(mmu, 9, solid(0xFF, 0xFF));
+    ppu.writeByte(0xFF40, 0x93);
+    stepUntil(ppu, () => ppu.ly === 30 && ppu.mode === 2);
+    ppu.step(40);                        // entries 0..19 scanned
+    setSprite(mmu, 2, 16, 30, 9, 0);     // too late for entry 2
+    setSprite(mmu, 30, 40, 30, 9, 0);    // entry 30 is still ahead
+    finishLine(ppu);
+    assert.deepEqual(px(ppu, 16, 30), shade(0));
+    assert.deepEqual(px(ppu, 40, 30), shade(3));
+    // next line: both
+    setSprite(mmu, 2, 16, 31, 9, 0); setSprite(mmu, 30, 40, 31, 9, 0);
+    stepUntil(ppu, () => ppu.ly === 31 && ppu.mode === 3);
+    finishLine(ppu);
+    assert.deepEqual(px(ppu, 16, 31), shade(3));
+    assert.deepEqual(px(ppu, 40, 31), shade(3));
+});
+
+// Whole machine running a test ROM: a state saved in the middle of mode 3 (line model, OAM scan
+// result and the pixels drawn so far) restores into a fresh machine, which then produces the
+// same frames as the original. Mealybug ROMs write PPU registers during mode 3 on every line.
+test('accurate: full-machine savestate taken in mid-mode 3 restores into a fresh machine, frames identical', (t) => {
+    const root = fileURLToPath(new URL('..', import.meta.url));
+    const roms = [
+        ['tests/roms/mealybug-tearoom-tests/ppu/m3_bgp_change_sprites.gb', 'dmg'],
+        ['tests/roms/mealybug-tearoom-tests/ppu/m3_lcdc_obj_en_change.gb', 'cgb'],
+        ['tests/roms/mealybug-tearoom-tests/ppu/m3_window_timing.gb', 'dmg'],
+        ['tests/roms/cgb-acid2/cgb-acid2.gbc', 'auto'],
+        ['tests/roms/dmg-acid2/dmg-acid2.gb', 'auto'],
+    ].filter(([p]) => existsSync(root + p));
+    if (!roms.length) { t.skip('tests/roms not found'); return; }
+    const machine = (file, model) => {
+        const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+        const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+        mmu.verbose = false;
+        mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu, apu, io });
+        const log = console.log; console.log = () => {};
+        try { mmu.loadRom(new Uint8Array(readFileSync(root + file))); } finally { console.log = log; }
+        if (model === 'cgb') mmu.cgbHardware = true;
+        if (model === 'dmg') mmu.cgbMode = mmu.cgbHardware = false;
+        cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        ppu.accuracy = 'accurate';
+        return { mmu, cpu, ppu, apu, io };
+    };
+    const frames = (m, n) => {
+        const out = [];
+        for (let guard = 0; out.length < n && guard < 5e6; guard++) {
+            m.cpu.step();
+            if (m.ppu.frameComplete) { m.ppu.frameComplete = false; out.push(Array.from(m.ppu.pix32)); }
+        }
+        return out;
+    };
+    for (const [file, model] of roms) {
+        const a = machine(file, model);
+        frames(a, 4);
+        let guard = 0;
+        while (!(a.ppu.ly === 77 && a.ppu.mode === 3 && a.ppu.cycles >= 60) && guard++ < 5e6) a.cpu.step();
+        a.ppu.frameComplete = false; // (set by the VBlank just passed)
+        const parts = ['cpu', 'mmu', 'ppu', 'apu', 'io'];
+        if (a.cpu.flushApu) a.cpu.flushApu();
+        const state = JSON.parse(JSON.stringify(Object.fromEntries(parts.map((k) => [k, a[k].save()]))));
+        assert.equal(state.ppu.mode, 3, file);
+        assert.ok(state.ppu.lm && state.ppu.lm.slow && state.ppu.lm.dot >= 60, file);
+        const b = machine(file, model);
+        for (const k of parts) b[k].load(state[k]);
+        const fa = frames(a, 3), fb = frames(b, 3);
+        // first frame: the lines from the saved one on (earlier lines are not part of a state)
+        assert.deepEqual(fb[0].slice(77 * 160), fa[0].slice(77 * 160), `${file}: rest of the frame`);
+        assert.deepEqual(fb[1], fa[1], `${file}: next frame`);
+        assert.deepEqual(fb[2], fa[2], `${file}: frame after`);
+        assert.deepEqual(b.ppu.save(), a.ppu.save(), `${file}: PPU state`);
+    }
+});
+
+test('accurate: savestate in mid-mode 3 (no writes on the line) resumes exactly', () => {
+    for (const cgb of [false, true]) {
+        const a = randomScene(4242, cgb), b = randomScene(9, cgb);
+        stepUntil(a.ppu, () => a.ppu.ly === 70 && a.ppu.mode === 3);
+        a.ppu.step(97);
+        const s = JSON.parse(JSON.stringify(a.ppu.save()));
+        assert.ok(s.lm && s.lm.slow && s.lm.lx > 0 && s.lm.lx < 160);
+        assert.equal(s.mode, 3);
+        b.mmu.vram.set(a.mmu.vram); b.mmu.oam.set(a.mmu.oam); b.mmu.io.set(a.mmu.io); b.mmu.hdma = a.mmu.hdma;
+        b.ppu.load(s);
+        assert.deepEqual(b.ppu.save(), a.ppu.save());
+        for (let k = 0; k < 3000; k++) { const n = 1 + (k % 9); a.ppu.step(n); b.ppu.step(n); assert.equal(snapPpu(b.ppu, b.mmu), snapPpu(a.ppu, a.mmu)); }
+        run(a.ppu, 70224); run(b.ppu, 70224);
+        assert.deepEqual(Array.from(b.ppu.pix32), Array.from(a.ppu.pix32));
+        assert.deepEqual(b.ppu.save(), a.ppu.save());
+    }
 });

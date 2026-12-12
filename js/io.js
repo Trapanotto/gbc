@@ -12,8 +12,10 @@ const TAC_BIT = [9, 3, 5, 7];
 // cycles, so they are the same in double-speed mode (the clock doubles too).
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
-const NEVER = 0x10000;
-const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div) // "nothing will fire" horizon for cyclesUntilNextIrq()
+const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
+const MCYCLE = 4;       // T-cycles per CPU M-cycle
+const RELOAD_DELAY = 4; // T-cycles from a TIMA overflow to the TMA reload + interrupt (one M-cycle)
+const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div)
 const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-cgbABCDE; 0x2678..0x267B all satisfy it)
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
@@ -340,18 +342,27 @@ export class IO {
         return (this.tac & 0x04) !== 0 && ((this.divCounter >> TAC_BIT[this.tac & 3]) & 1) !== 0;
     }
 
-    // TIMA overflow: it reads 00 for 4 T-cycles (one M-cycle), then TMA is loaded
-    // and IF bit 2 is requested (see timerAdvance). Edges during the delay are
-    // ignored. With the CPU accessing the bus at the end of each M-cycle:
-    //  - a TIMA write in the M-cycle after the overflow (reloadDelay > 0)
-    //    cancels the reload and the interrupt;
-    //  - in the M-cycle of the reload (reloadedAgo === 0) a TIMA write is
-    //    ignored (TMA wins) and a TMA write is copied into TIMA as well.
+    // TIMA overflow (GBCTR "Timer", cycles A and B; mooneye tima_reload /
+    // tima_write_reloading / tma_write_reloading), in T-cycles of the counter clock:
+    //  - at the falling edge at counter time E that overflows it, TIMA becomes 00;
+    //  - cycle A: a CPU access at T in [E, E + RELOAD_DELAY) sees TIMA 00 (further edges
+    //    are ignored); a TIMA write there cancels the reload and the interrupt
+    //    (reloadDelay = T-cycles left until the reload, > 0);
+    //  - at E + RELOAD_DELAY TMA is loaded and IF bit 2 is requested;
+    //  - cycle B: an access at T in [E + RELOAD_DELAY, E + RELOAD_DELAY + MCYCLE)
+    //    (reloadedAgo in [0, MCYCLE)): a TIMA write is ignored (TMA wins) and a TMA
+    //    write is copied into TIMA as well (inReloadCycle()).
+    // "Access at T" = the T-cycle of the CPU's read sample / write strobe (cpu.js
+    // T_READ / T_WRITE), with the counter clocked through T first.
+    inReloadCycle() {
+        return this.reloadedAgo >= 0 && this.reloadedAgo < MCYCLE;
+    }
+
     incrementTima() {
         if (this.reloadDelay > 0) return;
         if (this.tima === 0xFF) {
             this.tima = 0;
-            this.reloadDelay = 4;
+            this.reloadDelay = RELOAD_DELAY;
         } else {
             this.tima++;
         }
@@ -359,8 +370,11 @@ export class IO {
 
     // Writing DIV (or executing STOP) clears the whole internal counter. If
     // the selected bit was 1 this is a falling edge and TIMA ticks.
+    // The serial bit clock (internal clock) is another counter bit: a running transfer
+    // is re-timed onto the restarted counter (a set bit falling to 0 is one bit clock).
     resetDiv() {
         if (this.timerSignal()) this.incrementTima();
+        this.retimeSerial();
         this.divCounter = 0;
         // The APU frame sequencer is clocked by a falling edge of a DIV bit
         const cpu = this.cpu;
@@ -411,7 +425,7 @@ export class IO {
         while (e <= cycles) {
             if (this.tima === 0xFF) {
                 this.tima = 0;
-                const reloadAt = e + 4;
+                const reloadAt = e + RELOAD_DELAY;
                 if (reloadAt > cycles) { this.reloadDelay = reloadAt - cycles; return; }
                 this.tima = this.tma;
                 this.reloadedAgo = cycles - reloadAt;
@@ -439,6 +453,8 @@ export class IO {
             // ends on its 8th falling edge, so it is up to one bit period shorter than 8 bits.
             const fast = cgb && (this.sc & 0x02) !== 0;
             const total = fast ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
+            // 8 bit clocks = 8 falling edges of counter bit 8 (bit 3 fast): the first one is
+            // the next time the counter reaches a multiple of the bit period.
             this.serialCycles = total - (this.divCounter & ((total >> 3) - 1));
             this.serialRx = -1;
             this.serialStall = 0;
@@ -454,6 +470,18 @@ export class IO {
             }
             if (this.link !== null) this.link.scChanged();
         }
+    }
+
+    // DIV write / STOP during an internal-clock transfer: the bit clocks still to come
+    // follow the restarted counter (call before clearing it).
+    retimeSerial() {
+        // (Not with a link cable: js/link.js schedules the exchange from the start time.)
+        if (this.serialCycles <= 0 || this.serialStall !== 0 || (this.sc & 0x81) !== 0x81 || this.link !== null) return;
+        const period = (this.cgb && (this.sc & 0x02) !== 0 ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL) >> 3;
+        let edges = Math.ceil(this.serialCycles / period);       // falling edges still due
+        if (this.divCounter & (period >> 1)) edges--;            // the reset itself is one
+        if (edges > 0) this.serialCycles = edges * period;
+        else this.advanceSerial(this.serialCycles);              // that was the last bit
     }
 
     advanceSerial(cycles) {
@@ -492,7 +520,7 @@ export class IO {
             const period = 2 << TAC_BIT[this.tac & 3];
             const first = period - (this.divCounter & (period - 1));
             // The (256 - TIMA)-th edge overflows; the interrupt follows 4 cycles later.
-            const t = first + (255 - this.tima) * period + 4;
+            const t = first + (255 - this.tima) * period + RELOAD_DELAY;
             if (t < n) n = t;
         }
         return n;
@@ -520,13 +548,13 @@ export class IO {
             case 0xFF01: this.sb = val & 0xFF; return;
             case 0xFF02: this.writeSC(val); return;
             case 0xFF05:
-                if (this.reloadedAgo === 0) return; // reload cycle: TMA wins
+                if (this.inReloadCycle()) return; // cycle B: TMA wins
                 this.tima = val & 0xFF;
-                this.reloadDelay = 0; // cancels a pending reload and its interrupt
+                this.reloadDelay = 0; // cycle A: cancels the pending reload and its interrupt
                 return;
             case 0xFF06:
                 this.tma = val & 0xFF;
-                if (this.reloadedAgo === 0) this.tima = this.tma; // reload cycle: new TMA goes through
+                if (this.inReloadCycle()) this.tima = this.tma; // cycle B: the new TMA goes through
                 return;
             case 0xFF07: this.writeTac(val); return;
             case 0xFF4D: // KEY1

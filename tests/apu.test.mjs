@@ -203,6 +203,66 @@ describe('noise NR43 write on a running channel', () => {
         apu.writeByte(0xFF22, 0x02);
         assert.equal(ch4.timer, 16);
     });
+
+    test('the restarted divider ticks on the same 8-cycle grid (clk = 4 mod 8) as stage 1 after a trigger', () => {
+        for (const code of [1, 2, 3, 5, 7]) {
+            for (let clk = 0; clk < 16; clk += 2) {   // a CPU access lands on an even APU cycle
+                const apu = powerOn();
+                const ch4 = apu.ch4;
+                apu.writeByte(0xFF21, 0xF0);
+                apu.writeByte(0xFF22, 0x01);
+                apu.writeByte(0xFF23, 0x80);
+                ch4.running = true;
+                ch4.timer = ch4.getStage1();          // the counter ticked in this very cycle
+                apu.clk = clk;
+                apu.writeByte(0xFF22, code);
+                const firstTick = clk + ch4.timer;
+                assert.equal(firstTick & 7, 4, `code ${code} clk ${clk}`);
+                assert.ok(ch4.timer >= code * 8 && ch4.timer < code * 8 + 8);
+                // a trigger at the same clk starts stage 1 on the same grid
+                apu.writeByte(0xFF23, 0x80);
+                assert.equal((clk + ch4.armTimer) & 7, 4);
+            }
+        }
+    });
+});
+
+describe('frame sequencer follows the system counter (DIV bit 4, bit 5 in double speed)', () => {
+    test('fsTimer == (divCounter >> doubleSpeed) & 0x1FFF through DIV writes, a speed switch and STOP', async () => {
+        const { CPU } = await import('../js/cpu.js');
+        const { MMU } = await import('../js/mmu.js');
+        const { IO } = await import('../js/io.js');
+        const rom = new Uint8Array(0x8000);
+        rom[0x143] = 0x80; // CGB cartridge
+        // 0150: LD A,1; LDH (4D),A; NOP x k; LDH (04),A; STOP; NOP...; LDH (04),A; STOP (no switch); JR $
+        const code = [0x3E, 0x01, 0xE0, 0x4D, ...new Array(300).fill(0), 0xE0, 0x04, ...new Array(77).fill(0),
+            0x10, 0x00, ...new Array(500).fill(0), 0xE0, 0x04, ...new Array(33).fill(0), 0x10, 0x00, 0x18, 0xFE];
+        rom.set([0xC3, 0x50, 0x01], 0x100);
+        rom.set(code, 0x150);
+        const mmu = new MMU(); mmu.verbose = false;
+        const apu = new APU();
+        const cpu = new CPU(mmu);
+        const io = new IO(cpu, mmu, null);
+        mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu: { step() {}, oamBug() {} }, apu, io });
+        mmu.loadRom(rom);
+        const log = console.log; console.log = () => {};
+        try { cpu.reset(true, true); } finally { console.log = log; }
+        apu.reset(); io.reset();
+        const check = (where) => {
+            cpu.flushApu();
+            const ds = io.doubleSpeed ? 1 : 0;
+            assert.equal(apu.fsTimer, (io.divCounter >> ds) & 0x1FFF, where);
+        };
+        let switched = false;
+        for (let i = 0; i < 4000 && cpu.pc !== 0x150 + code.length - 2; i++) {
+            cpu.step();
+            if (io.doubleSpeed) switched = true;
+            check(`step ${i} pc ${cpu.pc.toString(16)}`);
+        }
+        assert.ok(switched);
+        assert.equal(cpu.pc, 0x150 + code.length - 2);
+    });
 });
 
 describe('noise 7-bit LFSR', () => {

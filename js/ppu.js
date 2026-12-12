@@ -59,14 +59,24 @@ const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREE
 
 // ---- Line timing (dots = T-cycles at single speed) ----------------------
 // Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
-// Mode 3 length follows Pan Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn
-// on the line + the per-OBJ penalty (6..11 dots, see computeMode3Len), capped at 289.
-// That formula and a whole-line render are the fast path. The first pixel-affecting register
-// write during a line's pixel transfer switches that line to a dot-by-dot pixel FIFO/fetcher
-// model (beginSlow/runLine), which replays the line from its first dot and then follows the
-// writes, so mid-line changes land on the right pixels; LCDC/SCX/WX writes re-derive the mode-3
-// length from the model. Both paths agree exactly when nothing changes (see tests/ppu.test.mjs).
-// Set to false to get the old fixed 172/204 split (e.g. to bisect a timing regression).
+//
+// Two renderers, selected by ppu.accuracy:
+//  'accurate' (default): every visible line is produced by one dot-stepped state machine.
+//    Mode 2 runs the OAM scan entry by entry (2 dots per entry, scanTo), mode 3 is the BG/window
+//    fetcher + BG FIFO + object fetch model (beginSlow/runLine) from its first dot, and mode 3
+//    ends when that model has pushed its last pixel (m3End): its length is emergent, not taken
+//    from a formula. The machine is run lazily up to the current dot whenever the PPU is
+//    stepped (the CPU steps it before every VRAM/OAM/IO access) and before every register
+//    write, so the result is the same as stepping it one dot at a time.
+//  'fast': the previous renderer, kept unchanged for comparison. Mode 3 length follows Pan
+//    Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn on the line + the per-OBJ
+//    penalty (6..11 dots, see computeMode3Len), capped at 289, and the line is drawn in one go
+//    (renderRange). The first pixel-affecting register write during a line's pixel transfer
+//    switches that line to the dot model, which replays the line from its first dot and then
+//    follows the writes; LCDC/SCX/WX writes re-derive the mode-3 length from the model.
+// Both agree exactly when nothing changes during a line (see tests/ppu.test.mjs).
+// VARIABLE_MODE3 (fast mode only): false gives the old fixed 172/204 split (e.g. to bisect a
+// timing regression).
 export const VARIABLE_MODE3 = true;
 const LINE_DOTS = 456;
 const MODE2_DOTS = 80;
@@ -76,6 +86,9 @@ const FRAME_DOTS = 70224;
 // First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
 const LCD_ON_MODE0_DOTS = MODE2_DOTS;
 // CGB double speed: the PPU starts this many dots into line 0 when the LCD is turned on.
+// Fitted (not derived): 2 dots is one CPU M-cycle in double speed, i.e. the LCD behaves as if
+// switched on at the start rather than the end of the writing M-cycle, but single speed shows
+// no such offset, so it cannot be explained by the PPU model alone (see also CGB_MODE0_EARLY).
 const CGB_2X_LCD_ON_DOTS = 2;
 // CGB single speed: STAT enters mode 0 this many dots early (see cgbMode0Early()).
 const CGB_MODE0_EARLY = 2;
@@ -89,17 +102,27 @@ const LY_EARLY_DOTS = 4;
 // (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
 const LINE0_EARLY = 4;
 // ---- Mode 3 dot model (see runLine) ----------------------------------------
-// Lines on which no pixel-affecting register changes during mode 3 are drawn in one go when
-// mode 3 ends (fast path, renderRange). The first such write in mode 3 switches the line to
-// a dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
-// output, run lazily up to the dot of each write. Both give the same picture and the same
-// mode 3 length for a line without writes. Dot numbers below are in units of this.cycles
-// during mode 3 (a CPU write is seen at the end of its M-cycle).
+// A dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
+// output, run lazily up to the current dot. In 'accurate' mode it draws every line; in 'fast'
+// mode only lines with a pixel-affecting register write during mode 3 (see the header above).
+// Dot numbers below are in units of this.cycles during mode 3 (a CPU write is seen at the end
+// of its M-cycle).
 // First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
 // PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
-// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0.
+// plus stalls. Pixel output ends END_LAG dots after STAT reports mode 0, so mode 3 ends
+// END_LAG dots before the model pushes its last pixel (a fixed pipeline delay: 172 =
+// PX0 + 160 - END_LAG for a line without stalls).
 const PX0 = 15;
 const END_LAG = PX0 + 160 - MODE3_MIN;
+// Lines on which an object was fetched end OBJ_END_EARLY dots earlier still. Not a hardware
+// delay: the CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends (mooneye
+// intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this model shows a change
+// only at the end of an M-cycle (the CPU steps the PPU M-cycle by M-cycle and reads at the
+// end). Fitted to that test; it should become 0 once the CPU samples STAT at its real T-cycle.
+const OBJ_END_EARLY = 3;
+// Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
+// (bounds the look-ahead in m3End).
+const END_WINDOW = END_LAG + OBJ_END_EARLY;
 // The line is completed (drawn, window line counter advanced) this many dots into mode 0, so
 // writes during the last pixels (up to END_LAG + 3 dots after mode 0 started) still count.
 const LINE_TAIL = 8;
@@ -152,11 +175,34 @@ function newLineModel() {
         insZero: false, // DMG window glitch pixel pending
         end: -1,       // dot after the last pixel
         scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
+        // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
+        // until the next pixel-affecting register write (m3Sync clears it).
+        pEnd: -1, pDrawn: false,
         ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
         oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
         oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
         oIdx: new Uint8Array(176),   // OAM offset (CGB priority)
     };
+}
+// Scratch copy of the line model for timing look-ahead (m3End, predictMode3Len): runLine runs
+// on it with dry = true, which only touches its scalar fields (its typed arrays are shared
+// with the real model and only read). Module-level: never part of a PPU's state.
+const DRY = newLineModel();
+const BIG = 0x7FFFFFFF;
+// DRY <- m (every scalar field; Object.assign is several times slower here)
+function lmToDry(m) {
+    const d = DRY;
+    d.slow = m.slow; d.dot = m.dot; d.lx = m.lx; d.fifoN = m.fifoN; d.p = m.p; d.stage = m.stage;
+    d.lo = m.lo; d.hi = m.hi; d.attr = m.attr;
+    d.fTile = m.fTile; d.fAttr = m.fAttr; d.fLo = m.fLo; d.fHi = m.fHi; d.fRow = m.fRow; d.fWin = m.fWin;
+    d.stall = m.stall; d.sprPend = m.sprPend; d.oLo = m.oLo; d.oHi = m.oHi; d.sprIdx = m.sprIdx;
+    d.tileUsed = m.tileUsed; d.x0Used = m.x0Used; d.drawn = m.drawn;
+    d.outLcdc = m.outLcdc; d.prevLcdc = m.prevLcdc;
+    d.win = m.win; d.winX = m.winX; d.bgX = m.bgX; d.winCount = m.winCount; d.winLx = m.winLx;
+    d.wxDot = m.wxDot; d.win0 = m.win0; d.insZero = m.insZero; d.end = m.end;
+    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
+    d.ord = m.ord; d.oCol = m.oCol; d.oAttr = m.oAttr; d.oIdx = m.oIdx;
+    return d;
 }
 // OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
 // The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
@@ -243,6 +289,12 @@ export class PPU {
         this.winTriggered = false; // window drawn on the current line
         this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
         this.lcdOnLine = false;    // first line after LCD turn-on (pseudo mode 0)
+        // Renderer: 'accurate' (dot-stepped state machine for every line) or 'fast' (whole-line
+        // renderer, see the header). Host setting: saved in states for reference, not restored
+        // by load(). Change it between frames (a switch in mid-line may leave that one line with
+        // the other renderer's timing).
+        this.accuracy = 'accurate';
+        this.scanIdx = 0;          // accurate: next OAM entry the mode-2 scan looks at (40 = done)
 
         // SGB State
         this.sgbMask = 0; // 0=Cancel, 1=Freeze, 2=Black, 3=Color0
@@ -314,6 +366,7 @@ export class PPU {
         this.lyWrapped = false;
         this.lcdOnLine = false;
         this.spCount = 0;
+        this.scanIdx = 0;
         this.stat = 0x80 | 2;       // writable bits clear, mode 2
         this.statLine = false;
         this.earlyOamIrq = false;
@@ -683,7 +736,225 @@ export class PPU {
 
     // `this.cycles` counts dots since the start of the current mode (mode 1: of the current
     // line). With the LCD off it counts dots towards the next blank frame.
+    // Accurate mode: one state machine; the OAM scan and the mode-3 model are brought up to the
+    // current dot on every call, and every event (mode change, HDMA, line completion) is taken
+    // at its own dot, so any split of `cycles` into calls gives the same result.
     step(cycles) {
+        if (this.accuracy === 'fast') { this.stepFast(cycles); return; }
+        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
+            this.cycles += cycles;
+            while (this.cycles >= FRAME_DOTS) {
+                this.cycles -= FRAME_DOTS;
+                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
+                this.frameComplete = true;
+            }
+            return;
+        }
+
+        this.cycles += cycles;
+        const mmu = this.mmu;
+
+        for (;;) {
+            switch (this.mode) {
+                case 2: // OAM scan, one entry every 2 dots (line 0: timed from its STAT change, as oamBug)
+                    if (this.cycles < MODE2_DOTS) { this.scanTo(this.cycles - this.hblankExtra); return; }
+                    this.scanTo(MODE2_DOTS);
+                    this.cycles -= MODE2_DOTS;
+                    this.startMode3();
+                    break;
+                case 3: { // pixel transfer: ends when the fetcher/FIFO model has drawn the line
+                    const len = this.m3End();
+                    if (len < 0) return;
+                    this.mode3Len = len;
+                    this.cycles -= len;
+                    this.finishLine();
+                    this.setMode(0);
+                    if (mmu.cgbMode) this.hdmaDue = true;
+                    break;
+                }
+                case 0: { // HBlank (376 - mode3Len dots); the model still outputs its last pixels
+                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
+                        const at = 1 - this.cgbMode0Early();
+                        if (this.cycles < at) { this.lmCatchUp(this.cycles); return; }
+                        this.lmCatchUp(at);
+                        this.hdmaDue = false;
+                        mmu.stepHDMA();
+                    }
+                    if (this.linePending) {
+                        if (this.cycles < LINE_TAIL) { this.lmCatchUp(this.cycles); return; }
+                        this.flushLine();
+                    }
+                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
+                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
+                        this.cycles -= LCD_ON_MODE0_DOTS;
+                        this.lcdOnLine = false;
+                        // (objects are still selected, all at once, when mode 3 starts)
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.scanTo(MODE2_DOTS);
+                        this.startMode3();
+                        break;
+                    }
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
+                    if (this.ly === 143 && mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
+                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
+                        this.earlyOamIrq = true;
+                        if ((this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
+                    }
+                    if (this.cycles < len) return;
+                    this.cycles -= len;
+                    this.hblankExtra = 0;
+                    const ly = this.ly + 1;
+                    if (ly >= 144) {
+                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
+                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
+                        this.earlyOamIrq = false;
+                        this.enter(ly, 1);
+                        mmu.io[0x0F] |= 1; // VBlank IRQ
+                        this.frameComplete = true;
+                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
+                            this.sgbMask = 0;
+                            this.sgbFreezeFrames = 0;
+                        }
+                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
+                    } else {
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.enter(ly, 2);
+                        if (ly === this.wy) this.windowEnableLatch = true;
+                    }
+                    break;
+                }
+                case 1: { // VBlank (10 lines x 456)
+                    if (this.ly === 153 && !this.lyWrapped) {
+                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
+                        if (this.cycles < LY153_DOTS) return;
+                        this.lyWrapped = true;
+                        this.ly = 0;
+                        this.updateLycFlag();
+                        this.updateStatLine(true);
+                    }
+                    if (this.cycles < LINE_DOTS) return;
+                    this.cycles -= LINE_DOTS;
+                    if (this.lyWrapped) {
+                        this.lyWrapped = false;
+                        this.windowLine = 0;
+                        this.windowEnableLatch = (this.wy === 0);
+                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+                        // HBlank is longer by as much, so line 1 starts on time.
+                        this.cycles += LINE0_EARLY;
+                        this.hblankExtra = LINE0_EARLY;
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.enter(0, 2);
+                    } else {
+                        this.enter(this.ly + 1, 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Accurate mode, mode 3: run the line model up to the current dot and return the mode 3
+    // length if mode 3 is over by now (STAT has shown mode 0 since dot len - CGB early), else -1.
+    // Mode 3 ends END_LAG (+ OBJ_END_EARLY) dots before the model pushes its last pixel; when
+    // that pixel is less than END_WINDOW dots ahead, a dry copy of the model is run that far
+    // to see where it lands. Nothing else is predicted: a register write changes the outcome
+    // at the next call.
+    m3End() {
+        const m = this.lmEnsure();
+        const c = this.cycles;
+        if (m.dot < c) this.runLine(c, false);
+        const lim = c + (this.mmu.cgbHardware ? this.cgbMode0Early() : 0);
+        let end = m.end, drawn = m.drawn;
+        if (m.lx < 160) {
+            if (m.pEnd >= 0) { // found by an earlier look-ahead, no write since
+                end = m.pEnd; drawn = m.pDrawn;
+            } else {
+                const until = lim + END_WINDOW;
+                if (m.dot + 160 - m.lx > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
+                this.lm = lmToDry(m);
+                this.runLine(until, true);
+                this.lm = m;
+                end = DRY.end; drawn = DRY.drawn;
+                if (end >= 0) { m.pEnd = end; m.pDrawn = drawn; }
+            }
+        }
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
+        if (len > MODE3_MAX) len = MODE3_MAX;
+        return len <= lim ? len : -1;
+    }
+
+    // Accurate mode, mode 3: the mode 3 length if no register changes from now on (a dry run of
+    // the model to its last pixel). For cyclesUntilNextEvent and savestates only.
+    predictMode3Len() {
+        const m = this.lmEnsure();
+        let end = m.end, drawn = m.drawn;
+        if (m.lx < 160) {
+            this.lm = lmToDry(m);
+            if (DRY.dot < this.cycles) this.runLine(this.cycles, true);
+            this.runLine(BIG, true);
+            this.lm = m;
+            end = DRY.end; drawn = DRY.drawn;
+        }
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
+        return len > MODE3_MAX ? MODE3_MAX : len;
+    }
+
+    // The line model of the current line (started now from dot 0 if this line was begun by the
+    // fast renderer, i.e. after a switch of `accuracy` or loading a state without one).
+    lmEnsure() {
+        const m = this.lm;
+        if (!m.slow) this.beginSlow();
+        return m;
+    }
+
+    // Accurate mode, start of mode 0: the model outputs its last pixels up to mode-0 dot c.
+    lmCatchUp(c) {
+        if (this.linePending && this.lm.slow) this.runLine(this.mode3Len + c, false);
+    }
+
+    // Accurate mode, mode 2: OAM scan up to `dot` dots into mode 2 (entry i is read at dot 2i;
+    // first 10 matches in OAM order, with the object height as of that dot).
+    scanTo(dot) {
+        let i = this.scanIdx;
+        const n = dot >= MODE2_DOTS ? 40 : (dot + 1) >> 1;
+        if (i >= n) return;
+        const oam = this.mmu.oam, y = this.ly;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow;
+        let count = this.spCount;
+        for (; i < n && count < 10; i++) {
+            const o = i << 2;
+            const sy = oam[o] - 16;
+            if (y < sy || y >= sy + ((this.lcdc & 0x04) ? 16 : 8)) continue;
+            spO[count] = o;
+            spX[count] = oam[o + 1] - 8;
+            spRow[count] = y - sy;
+            count++;
+        }
+        this.scanIdx = count < 10 ? i : 40;
+        this.spCount = count;
+    }
+
+    // Accurate mode: end of the OAM scan. Priority order and height as the fast renderer keeps
+    // them (only used if the line is handed to it; the model needs neither).
+    scanFinish() {
+        const count = this.spCount, spX = this.spX, order = this.spOrder;
+        this.spH16 = (this.lcdc & 0x04) !== 0;
+        for (let i = 0; i < count; i++) order[i] = i;
+        if (count > 1 && (!this.mmu.cgbMode || (this.mmu.opri & 1))) {
+            for (let i = 1; i < count; i++) {
+                const v = order[i], vx = spX[v];
+                let j = i - 1;
+                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
+                order[j + 1] = v;
+            }
+        }
+    }
+
+    // The fast renderer's step() (accuracy = 'fast'), unchanged.
+    stepFast(cycles) {
         if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
             this.cycles += cycles;
             while (this.cycles >= FRAME_DOTS) {
@@ -797,7 +1068,8 @@ export class PPU {
         }
         switch (this.mode) {
             case 2: r = MODE2_DOTS - this.cycles; break;
-            case 3: r = this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
+            case 3: r = (this.accuracy === 'fast' ? this.mode3Len : this.predictMode3Len()) -
+                (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
             case 0:
                 if (this.hdmaDue) { r = 1 - this.cgbMode0Early() - this.cycles; break; }
                 r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
@@ -809,11 +1081,19 @@ export class PPU {
     }
 
     // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
+    // Accurate mode: the OAM scan is already done (scanTo) and the line model starts at dot 0;
+    // mode3Len is only known when mode 3 ends (m3End).
     startMode3() {
         this.setMode(3);
         this.lm.slow = false;
         this.lineScx7 = this.scx & 7;
         this.winTriggered = false;
+        if (this.accuracy !== 'fast') {
+            this.scanFinish();
+            this.mode3Len = MODE3_MIN; // placeholder until m3End
+            this.beginSlow();
+            return;
+        }
         this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
     }
@@ -857,6 +1137,7 @@ export class PPU {
     m3Sync(lat, fetchReg = true) {
         if (!(this.lcdc & 0x80)) return;
         if (!this.lm.slow) this.beginSlow();
+        this.lm.pEnd = -1; // a register changes: m3End's look-ahead is void
         if (fetchReg && this.mmu.cgbHardware) lat += CGB_LAT_EXTRA;
         this.runLine((this.mode === 3 ? this.cycles : this.mode3Len + this.cycles) + lat, false);
     }
@@ -872,9 +1153,10 @@ export class PPU {
         this.runLine(this.lm.dot + 1, false);
     }
 
-    // After an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    // Fast mode, after an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    // (Accurate mode needs no prediction: m3End decides at every step.)
     m3Retime() {
-        if (!this.lm.slow || this.mode !== 3) return;
+        if (this.accuracy !== 'fast' || !this.lm.slow || this.mode !== 3) return;
         const m = this.lm;
         const snap = Object.assign({}, m);
         this.runLine(0x7FFFFFFF, true);
@@ -907,6 +1189,8 @@ export class PPU {
         m.win0 = (this.lcdc & 0x20) !== 0;
         m.insZero = false;
         m.end = -1;
+        m.pEnd = -1;
+        m.pDrawn = false;
         m.scyNow = m.scyPrev = this.scy;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
@@ -925,6 +1209,11 @@ export class PPU {
         const spX = this.spX, ord = m.ord, count = this.spCount;
         const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
         const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
+        const late = mixLag ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
+        // pixel output (registers and palettes cannot change during one call)
+        const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
+        const plain = (this.sgbOut ? 0 : this.sgbMask) === 0;
+        const pix = this.pix32, pixBase = this.ly * 160, oCol = m.oCol;
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
             m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
@@ -933,7 +1222,7 @@ export class PPU {
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
             m.outLcdc = lcdc;
             if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
-                if (m.stage < 3) this.lmFetch(d, dry);
+                if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
                 const st = --m.stall;
                 if (!dry) {
                     if (st === objLoAt) m.oLo = this.lmObjByte(m.sprPend, 0);
@@ -976,7 +1265,7 @@ export class PPU {
                 m.tileUsed = false;
                 m.insZero = ins;
             }
-            if (m.stage < 3) this.lmFetch(d, dry);
+            if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
             if (m.fifoN === 0) continue; // waiting for the fetcher
             // WX matching again while the window is shown, at the start of a window tile:
             // one pixel of colour 0 is inserted.
@@ -1018,7 +1307,14 @@ export class PPU {
             // m3_lcdc_bg_en_change / m3_lcdc_obj_en_change, objects at OAM X = 2).
             const i = 8 - m.fifoN--;
             const x = m.lx++;
-            if (!dry) this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
+            if (!dry) {
+                if (plain && x >= 0 && oCol[x + 8] === 0) { // common case of lmPixel, inlined
+                    const bit = 7 - i;
+                    const col = ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
+                    pix[pixBase + x] = cgb ? bg32[((m.attr & 7) << 2) + col]
+                        : (((x === 0 ? outLcdc & lcdc : outLcdc) & 0x01) ? bg32[col] : this.colors32[0]);
+                } else this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
+            }
             if (m.lx === 160) m.end = d + 1;
         }
         m.dot = d;
@@ -1485,8 +1781,12 @@ export class PPU {
             sgbPal: Array.from(this.sgbPal),
             sgbPalettesLoaded: this.sgbPalettesLoaded,
             sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
-            // incremental line state (absent in older states)
-            mode3Len: this.mode3Len,
+            // incremental line state (absent in older states). Accurate mode in mode 3: the
+            // length the line will have if nothing changes, so a 'fast' PPU can resume it.
+            mode3Len: (this.accuracy !== 'fast' && this.mode === 3 && (this.lcdc & 0x80) && this.lm.slow)
+                ? this.predictMode3Len() : this.mode3Len,
+            accuracy: this.accuracy,
+            scanIdx: this.scanIdx,
             lineScx7: this.lineScx7,
             selGlitch: this.selGlitch,
             hdmaDue: this.hdmaDue,
@@ -1597,6 +1897,22 @@ export class PPU {
             this.winTriggered = false;
             this.spCount = 0;
             if (this.mode === 3 && this.ly < 144) this.scanSprites();
+        }
+        // Accurate mode's OAM scan position (absent in older and in fast-mode states: a scan
+        // in progress starts over; spO.. then hold the previous line's objects).
+        if (typeof data.scanIdx === 'number' && (data.accuracy !== 'fast' || this.accuracy === 'fast' || this.mode !== 2)) {
+            this.scanIdx = Math.max(0, Math.min(40, data.scanIdx | 0));
+        } else if (this.mode === 2) {
+            this.scanIdx = 0;
+            this.spCount = 0;
+        } else {
+            this.scanIdx = 40;
+        }
+        // Accurate mode: a line in pixel transfer without a line model (state made by the fast
+        // renderer) is replayed by the model from its first dot.
+        if (this.accuracy !== 'fast' && (this.lcdc & 0x80) && this.inPx() && !this.lm.slow && this.ly < 144) {
+            this.beginSlow();
+            this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
         }
 
         // Restore STAT line state without raising a spurious interrupt
