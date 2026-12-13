@@ -81,17 +81,17 @@ test('PPU.tick: CPU T-cycles in, dots out; double speed keeps the half dot', () 
 });
 
 test('CPU.syncPpu: a PPU register write reaches the PPU at its own T-cycle, the gap closes after', () => {
-    // ld a,E4; ldh (45),a [LYC, phase 0]; ldh (47),a [BGP, DMG phase -2]; ldh (4B),a [WX, DMG 0]
+    // ld a,E4; ldh (45),a [LYC, phase 0]; ldh (47),a [BGP, DMG phase -2]; ldh (4B),a [WX, DMG 0];
+    // BGP and WX reach the pixel pipeline PIPE_WP = 1 T-cycle later (FITTED, see ppu.js)
     const m = machine([0x3E, 0xE4, 0xE0, 0x45, 0xE0, 0x47, 0xE0, 0x4B, 0x18, 0xFE]);
     const rec = instrument(m);
     let t = 0;
     for (let i = 0; i < 6; i++) t += m.cpu.step();
     const lyc = at(rec, 0xFF45), bgp = at(rec, 0xFF47), wx = at(rec, 0xFF4B);
     assert.equal(lyc.lag, 0);
-    assert.equal(bgp.dots - lyc.dots, 12 - 2, 'BGP is seen 2 dots before the end of its M-cycle');
-    assert.equal(bgp.lag, 2, 'the PPU stands 2 T-cycles behind timer/APU/DMA meanwhile');
-    assert.equal(wx.dots - lyc.dots, 24, 'WX: end of the M-cycle again (the gap was closed)');
-    assert.equal(wx.lag, 0);
+    assert.equal(bgp.dots - lyc.dots, 12 - 2 + 1, 'BGP is seen 2 - 1 dots before the end of its M-cycle');
+    assert.equal(bgp.lag, 1, 'the PPU stands 1 T-cycle behind timer/APU/DMA meanwhile');
+    assert.equal(wx.dots - lyc.dots, 24 + 1, 'WX: end of the M-cycle + 1 (the gap was closed)');
     assert.equal(m.cpu.ppuLag, 0, 'no gap at the instruction boundary');
     assert.equal(rec.dots, t, 'the PPU ran exactly the T-cycles the CPU took (single speed)');
 });
@@ -100,10 +100,10 @@ test('CPU.syncPpu: CGB write phases (palette -2 on CGB-D, -1 on CGB-C, WX/LYC +1
     // ld a,0; ldh (45),a; ldh (47),a; ldh (4B),a; ldh (0F),a   (writes 12 T-cycles apart)
     const prog = [0x3E, 0x00, 0xE0, 0x45, 0xE0, 0x47, 0xE0, 0x4B, 0xE0, 0x0F, 0x18, 0xFE];
     // dots after the LYC write at which BGP / WX / IF are seen, and the PPU's half dot at IF.
-    // Single speed: LYC +1, BGP -2 (C: -1), WX +1, IF +1. Double speed (2 T-cycles a dot):
-    // LYC, BGP, WX 0, IF +1 -> 18.5 dots.
+    // Single speed: LYC +1, BGP -2 (C: -1), WX +1, IF +1; BGP and WX + PIPE_WP (1, FITTED, see
+    // ppu.js). Double speed (2 T-cycles a dot): LYC, BGP, WX 0 (+ 2 PIPE_WP), IF +1 -> 18.5 dots.
     for (const [rev, ds, bgp, wx, iff, half] of [
-        ['D', false, 9, 24, 36, 0], ['C', false, 10, 24, 36, 0], ['D', true, 6, 12, 18, 1], ['C', true, 6, 12, 18, 1]]) {
+        ['D', false, 10, 25, 36, 0], ['C', false, 11, 25, 36, 0], ['D', true, 7, 13, 18, 1], ['C', true, 7, 13, 18, 1]]) {
         const m = machine(prog, { cgb: true });
         m.ppu.cgbRevision = rev;
         m.io.doubleSpeed = ds;
@@ -127,8 +127,25 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
         mmu.ioHandler = { doubleSpeed: ds };
         const ppu = new PPU(mmu);
         ppu.lcdc = lcdc; ppu.cgbRevision = rev;
-        return ppu.writePhase(addr, val);
+        return ppu.writePhase0(addr, val);
     };
+    const q = (cgb, ds, addr, val, lcdc = 0x91) => {
+        const mmu = new MMU();
+        mmu.cgbHardware = cgb;
+        mmu.ioHandler = { doubleSpeed: ds };
+        const ppu = new PPU(mmu);
+        ppu.lcdc = lcdc;
+        return ppu.writePhase(addr, val) - ppu.writePhase0(addr, val);
+    };
+    // writePhase = the table + PIPE_WP (1 T-cycle, 2 in double speed; FITTED, see ppu.js) for
+    // the registers the pixel pipeline reads; not for STAT, LY, LYC and the LCD enable bit
+    for (const ds of [false, true]) for (const cgb of [false, true]) {
+        if (ds && !cgb) continue;
+        for (const a of [0xFF42, 0xFF43, 0xFF47, 0xFF4A, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
+        assert.equal(q(cgb, ds, 0xFF40, 0x93), ds ? 2 : 1);
+        for (const a of [0xFF41, 0xFF44, 0xFF45]) assert.equal(q(cgb, ds, a, 1), 0);
+        assert.equal(q(cgb, ds, 0xFF40, 0x11), 0);
+    }
     // DMG: LCDC -2 (but LCD on/off at the M-cycle end; BG_EN / OBJ_EN changes: two steps, the
     // second at -1), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2, STAT two steps (0, +1)
     assert.equal(p(false, false, 'D', 0xFF40, 0x99), -2);
@@ -165,22 +182,13 @@ test('PPU.prePhase: two-step writes (DMG STAT and LCDC, CGB double-speed LCDC)',
     assert.equal(p(false, false, 0xFF41, 0x40), 0, 'DMG STAT: $FF at 0');
     assert.equal(p(true, false, 0xFF41, 0x40), NO_PRE, 'CGB STAT: one step');
     assert.equal(p(true, true, 0xFF41, 0x40), NO_PRE);
-    assert.equal(p(false, false, 0xFF40, 0x90), -2, 'DMG LCDC, BG_EN changes');
+    assert.equal(p(false, false, 0xFF40, 0x90), -2 + 1, 'DMG LCDC, BG_EN changes (-2 + PIPE_WP)');
     assert.equal(p(false, false, 0xFF40, 0x99), NO_PRE, 'DMG LCDC, only fetcher bits');
     assert.equal(p(false, false, 0xFF40, 0x10), NO_PRE, 'DMG LCD off: one step at 0');
     assert.equal(p(true, false, 0xFF40, 0x90), NO_PRE, 'CGB single speed LCDC: one step');
-    assert.equal(p(true, true, 0xFF40, 0x98), -2, 'CGB double speed: BG_EN and others change');
+    assert.equal(p(true, true, 0xFF40, 0x98), -2 + 2, 'CGB double speed: BG_EN and others change (-2 + 2 PIPE_WP)');
     assert.equal(p(true, true, 0xFF40, 0x90), NO_PRE, 'CGB double speed: only BG_EN');
     assert.equal(p(true, true, 0xFF40, 0x99), NO_PRE, 'CGB double speed: only other bits');
-});
-
-test('PPU.objEndEarly: object lines end 3 dots early in single speed only (gambatte *_ds_* m3stat)', () => {
-    for (const [cgb, ds, want] of [[false, false, 3], [true, false, 3], [true, true, 0]]) {
-        const mmu = new MMU();
-        mmu.cgbHardware = cgb;
-        mmu.ioHandler = { doubleSpeed: ds };
-        assert.equal(new PPU(mmu).objEndEarly(), want);
-    }
 });
 
 // STAT write on the DMG: STAT is $FF for one T-cycle (Pan Docs "Spurious STAT interrupts").
@@ -411,7 +419,7 @@ test('speed-switch stall: VRAM/OAM locking frozen as in the mode it began in (Pa
     }
 });
 
-test('speed switch: the CPU locks the PPU for exactly the 8200 T-cycle stall', () => {
+test('speed switch: the PPU runs on, unlocked, while the CPU waits (Gambatte Memory::stop)', () => {
     // ld a,01; ldh (4D),a; stop; jr -2
     const m = machine([0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00, 0x18, 0xFE], { cgb: true });
     const rec = instrument(m);
@@ -420,8 +428,6 @@ test('speed switch: the CPU locks the PPU for exactly the 8200 T-cycle stall', (
     m.ppu.speedStall = (on) => { calls.push([on, rec.dots]); ss(on); };
     for (let i = 0; i < 5; i++) m.cpu.step();
     assert.equal(m.io.doubleSpeed, true);
-    assert.equal(calls.length, 2);
-    assert.deepEqual([calls[0][0], calls[1][0]], [true, false]);
-    assert.equal(calls[1][1] - calls[0][1], 8200 / 2, 'the PPU ran the stall (in dots, double speed) while locked');
+    assert.equal(calls.length, 0, 'no VRAM/OAM lock: only the CPU halts');
     assert.equal(m.ppu.stallLock, 0);
 });

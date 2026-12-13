@@ -23,47 +23,49 @@ function machine(cgb) {
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const quietLog = (fn) => { const l = console.log; console.log = () => {}; try { return fn(); } finally { console.log = l; } };
 
-test('PPU savestate carries earlyOamIrq (defaults to false for old states)', () => {
+test('PPU savestate carries the line timeline; older states (no tl) still load', () => {
     const { ppu } = machine(true);
-    ppu.earlyOamIrq = true;
+    for (let i = 0; i < 144 * 456 + 300; i += 4) ppu.step(4); // into line 144 (VBlank timeline)
     const s = clone(ppu.save());
-    assert.equal(s.earlyOamIrq, true);
-
+    assert.equal(s.tl, 2);
     const other = machine(true).ppu;
-    other.earlyOamIrq = false;
     other.load(s);
-    assert.equal(other.earlyOamIrq, true);
-
-    delete s.earlyOamIrq; // state from an older version
-    other.earlyOamIrq = true;
-    other.load(s);
-    assert.equal(other.earlyOamIrq, false);
+    assert.deepEqual(clone(other.save()), s);
+    // a state from before the timeline fields: loads, continues in VBlank and reaches line 0
+    const old = clone(s);
+    for (const k of ['tl', 'm2a', 'm0a', 'inV', 'vline', 'vstep', 'hbAdj', 'hdmaAt', 'lycLine', 'wyAt', 'irqAge']) delete old[k];
+    const o = machine(true).ppu;
+    o.load(old);
+    assert.equal(o.inV, true);
+    let guard = 0;
+    while (o.mode !== 2 && guard++ < 10000) o.step(4); // (LY reads 0 already in line 153)
+    assert.equal(o.ly, 0);
+    assert.equal(o.mode, 2);
 });
 
-test('CGB line-144 early mode-2 STAT request is not raised twice after a save/load', () => {
+test('CGB line-144 mode-2 STAT request: a save/load in between changes nothing', () => {
     const run = (m, cycles) => { let c = 0; while (c < cycles) c += m.cpu.step(); };
     const a = quietLog(() => machine(true));
     a.mmu.writeByte(0xFF41, 0x20); // STAT: mode 2 (OAM) interrupt enabled
-    // run to HBlank of line 143, then let the early request of line 144 happen: the PPU raises
-    // it itself a few dots before VBlank; a CPU step can span that instant, so stop right
-    // after the flag is set by stepping the PPU the way the CPU does (one M-cycle at a time).
+    // run to HBlank of line 143, then up to the line-144 mode-2 request (SameBoy: a mode-2
+    // request at the start of line 144 too), stepping the PPU one M-cycle at a time
     let guard = 0;
     while (!(a.ppu.ly === 143 && a.ppu.mode === 0) && guard++ < 200000) a.cpu.step();
     assert.equal(a.ppu.ly, 143);
+    a.mmu.io[0x0F] &= ~0x02;
     guard = 0;
-    while (!a.ppu.earlyOamIrq && guard++ < 1000) a.ppu.step(4);
-    assert.ok(a.ppu.earlyOamIrq, 'flag became set');
-    assert.equal(a.ppu.ly, 143, 'still before VBlank');
+    while (!(a.mmu.io[0x0F] & 0x02) && guard++ < 1000) a.ppu.step(4);
+    assert.ok(a.mmu.io[0x0F] & 0x02, 'request raised');
 
     const state = clone({ cpu: a.cpu.save(), mmu: a.mmu.save(), ppu: a.ppu.save(), apu: a.apu.save(), io: a.io.save() });
     const b = quietLog(() => machine(true));
     b.cpu.load(state.cpu); b.mmu.load(state.mmu); b.ppu.load(state.ppu); b.apu.load(state.apu); b.io.load(state.io);
-    assert.equal(b.ppu.earlyOamIrq, true);
 
     for (const m of [a, b]) m.mmu.io[0x0F] &= ~0x02; // acknowledge the STAT request already raised
-    run(a, 3000); run(b, 3000);
-    assert.equal(a.mmu.io[0x0F] & 0x02, 0, 'reference raises no second request');
-    assert.equal(b.mmu.io[0x0F] & 0x02, 0, 'loaded machine raises no second request either');
+    for (let i = 0; i < 40; i++) {
+        run(a, 100); run(b, 100);
+        assert.equal(b.mmu.io[0x0F] & 0x02, a.mmu.io[0x0F] & 0x02, 'same STAT requests');
+    }
     assert.deepEqual(clone(b.ppu.save()), clone(a.ppu.save()));
 });
 
@@ -104,7 +106,10 @@ test('every PPU/MMU/IO/CPU field set by the reset paths is saved (guards against
     const transient = {
         ppu: ['mmu', 'canvas', 'ctx', 'frameBuffer', 'pix32', 'colors', 'colors32', 'dmgBg32', 'dmgObj32',
             'cgbBg32', 'cgbObj32', 'bgIdx', 'bgPrio', 'sprDone', 'penOrder', 'penSeen', 'spCount',
-            'spO', 'spX', 'spRow', 'spOrder', 'lut', 'sgbOut'],
+            'spO', 'spX', 'spRow', 'spOrder', 'lut', 'sgbOut',
+            // the PPU's own dot clock, the time of its last interrupt request (saved as irqAge),
+            // and step()-internal scratch (late, m2edge)
+            'clk', 'irqT', 'late', 'm2edge'],
         io: ['cpu', 'mmu', 'sgb', 'buttons', 'holders', 'padMask', 'onSerialByte', 'serialIn', 'link', 'joypadState'],
         mmu: ['verbose', 'rom', 'romBankCount', 'romBankMask', 'romBank0Offset', 'romBankOffset', 'mbc1Shift',
             'hasBattery', 'hasRtc', 'ramDirty', 'eram', 'ramOffset', 'ramAddrMask', 'ramOr', 'ramWriteMask',

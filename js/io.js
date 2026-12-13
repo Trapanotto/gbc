@@ -59,6 +59,8 @@ export class IO {
         // T-cycles since TMA was last reloaded into TIMA (-1: long ago). A CPU write
         // in the M-cycle of the reload (reloadedAgo === 0) sees the reload window.
         this.reloadedAgo = -1;
+        // T-cycles until a CGB speed switch's DIV reset lands (0 = none; see CPU.speedSwitch)
+        this.divResetIn = 0;
 
         // Serial port
         this.sb = 0;            // FF01
@@ -296,7 +298,7 @@ export class IO {
             this.serialClock = false;
             if (this.mmu.apu) this.mmu.apu.fsTimer = 0;
             this.tima = 0; this.tma = 0; this.tac = 0;
-            this.reloadDelay = 0; this.reloadedAgo = -1;
+            this.reloadDelay = 0; this.reloadedAgo = -1; this.divResetIn = 0;
             this.sb = 0; this.sc = 0;
             this.serialCycles = 0; this.serialRx = -1; this.serialStall = 0; this.serialBits = 0;
             this.mmu.io[0x0F] = 0;
@@ -317,6 +319,7 @@ export class IO {
         this.tac = 0;
         this.reloadDelay = 0;
         this.reloadedAgo = -1;
+        this.divResetIn = 0;
         this.sb = 0;
         this.sc = 0;
         this.serialCycles = 0;
@@ -423,9 +426,16 @@ export class IO {
     // the selected bit was 1 this is a falling edge and TIMA ticks.
     // The serial bit clock (internal clock) is another counter bit: a running transfer
     // is re-timed onto the restarted counter (a set bit falling to 0 is one bit clock).
-    resetDiv() {
+    // `ahead` (CGB speed switch, see speedSwitchDivReset): T-cycles by which the timer's falling-edge
+    // detector runs ahead of the reset.
+    resetDiv(ahead = 0) {
         this.ackTimer = false;
         if (this.timerSignal()) this.incrementTima();
+        else if (ahead !== 0 && (this.tac & 0x04) !== 0) {
+            // the selected bit rises within `ahead` T-cycles: an edge 1 -> 0 all the same
+            const half = 1 << TAC_BIT[this.tac & 3];
+            if ((this.divCounter & ((half << 1) - 1)) >= half - ahead) this.incrementTima();
+        }
         this.syncSb();
         if ((this.divCounter & this.serialMask()) !== 0) this.serialMasterEdge(); // bit 7 (2) falls
         this.divCounter = 0;
@@ -433,6 +443,30 @@ export class IO {
         // The APU frame sequencer is clocked by a falling edge of a DIV bit
         const cpu = this.cpu;
         if (cpu && cpu.apu) { cpu.flushApu(); cpu.apu.divReset(); }
+    }
+
+    // The CPU clock changes speed (CPU.speedSwitch). The APU's frame-sequencer counter counts
+    // system cycles and stands for the divider bits above the speed bit (APU.fsTimer ===
+    // (divCounter >> doubleSpeed) & 0x1FFF), so it is re-derived from the divider at the change.
+    setDoubleSpeed(on) {
+        const cpu = this.cpu;
+        if (cpu && cpu.apu) cpu.flushApu();
+        this.doubleSpeed = on;
+        const apu = cpu && cpu.apu;
+        if (apu && typeof apu.fsTimer === 'number') apu.fsTimer = (this.divCounter >> (on ? 1 : 0)) & 0x1FFF;
+    }
+
+    // The DIV reset of a CGB speed switch (CPU.speedSwitch). Its immediate TIMA increment is decided
+    // one M-cycle ahead for the faster timer clocks: a selected bit that is 0 but rises within the
+    // next M-cycle still counts as a falling edge. Gambatte Tima::speedChange (lastUpdate_ -= 4 for
+    // TAC clocks 1-3, CGB C) and AGE spsw-tima (hardware-verified on CGB B, C and E): on CGB B/C for
+    // the 262144, 65536 and 16384 Hz clocks; on CGB E only for 262144 Hz (the OFS of spsw-tima-cgbE).
+    // CGB D is assumed to behave like E. 4096 Hz: never (AGE: its edge is "1 m-cycle late").
+    speedSwitchDivReset() {
+        const clk = this.tac & 3;
+        const ppu = this.cpu && this.cpu.ppu;
+        const revC = !!ppu && ppu.cgbRevision === 'C';
+        this.resetDiv(clk === 1 || (clk !== 0 && revC) ? MCYCLE : 0);
     }
 
     // CPU write phase of a timer register: T-cycles relative to the CPU's T_WRITE at which the
@@ -456,6 +490,15 @@ export class IO {
     // Advance the divider and serial clock by `cycles` CPU T-cycles. Exact for
     // any `cycles`: one call of n equals n/4 calls of 4.
     updateTimers(cycles) {
+        if (this.divResetIn !== 0) {
+            const d = this.divResetIn;
+            this.divResetIn = 0;
+            if (cycles < d) { this.updateTimers(cycles); this.divResetIn = d - cycles; return; }
+            this.updateTimers(d);
+            this.speedSwitchDivReset();
+            if (cycles > d) this.updateTimers(cycles - d);
+            return;
+        }
         if (this.reloadedAgo >= 0) this.reloadedAgo = this.reloadedAgo + cycles > 8 ? -1 : this.reloadedAgo + cycles;
         const old = this.divCounter;
         this.divCounter = (old + cycles) & 0xFFFF;
@@ -696,6 +739,7 @@ export class IO {
             reloadDelay: this.reloadDelay,
             // only a reload within the last 8 T-cycles is observable (a long updateTimers() call can leave a larger value)
             reloadedAgo: this.reloadedAgo >= 0 && this.reloadedAgo <= 8 ? this.reloadedAgo : -1,
+            divResetIn: this.divResetIn,
             sb: this.sb,
             sc: this.sc,
             serialCycles: this.serialCycles,
@@ -721,6 +765,7 @@ export class IO {
         this.reloadDelay = (data.reloadDelay ?? 0) & 7;
         // Absent in older states: "long ago"
         this.reloadedAgo = typeof data.reloadedAgo === 'number' && data.reloadedAgo >= 0 && data.reloadedAgo <= 8 ? data.reloadedAgo : -1;
+        this.divResetIn = Math.min(2 * MCYCLE, Math.max(0, data.divResetIn | 0)); // absent in older states: none
         this.sb = (data.sb ?? 0) & 0xFF;
         this.sc = (data.sc ?? 0) & 0x83;
         this.serialCycles = Math.max(0, data.serialCycles ?? 0);

@@ -86,11 +86,15 @@ const LOOKAHEAD = T_IRQ;
 // PPU phase of a CPU write to IF (FF0F), see wr()
 const IF_WRITE_PHASE = 1;
 const APU_BATCH = 128; // see advance()
+// DMG HALT wake (haltExtra): a PPU request raised up to this many T-cycles before the sample
+const HALT_LATE_T = 1;
 
-// CGB speed switch: after STOP the CPU is stopped for 2050 M-cycles = 8200 T-cycles
-// while DIV does not tick (Pan Docs, FF4D KEY1; so the timer, the serial clock and the
-// DIV-driven APU frame sequencer are frozen too; the PPU and the APU channels run on).
-export const SPEED_SWITCH_T = 8200;
+// CGB speed switch: after STOP the CPU waits in HALT mode for 0x20000 CPU T-cycles, counted
+// from the start of STOP's operand M-cycle (Gambatte Memory::stop, SameBoy stop(); see
+// CPU.speedSwitch). An interrupt request ends the wait like any HALT, which then costs one more
+// M-cycle on CGB (Gambatte Memory::event intevent_interrupts: cc += 4 * isCgb()).
+export const SPEED_SWITCH_T = 0x20000 + 4;
+const SPEED_WAKE_T = 0;
 
 // Kinds of OAM access for PPU.oamBug() (DMG OAM corruption bug)
 const OAMBUG_WRITE = 0;
@@ -126,6 +130,7 @@ export class CPU {
         // State
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
+        this.justHalted = false; // in the first M-cycle of HALT (see haltExtra)
 
         // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
         // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
@@ -466,21 +471,16 @@ export class CPU {
 
         if (this.special & S_HALTED) {
             if (pending === 0) {
+                this.justHalted = false;
                 this.pend += 4;
                 return this.endStep();
             }
             // Any pending interrupt ends HALT (even with IME=0); the wake M-cycle is followed by
-            // the dispatch (IME=1) or the opcode fetch (IME=0). Waking costs one M-cycle more than
-            // noticing the interrupt outside HALT when the request was raised in the second half of
-            // the M-cycle before the sample (DMG; always on CGB): SameBoy GB_cpu_run (halted: 4
-            // T-cycles on CGB, 2 + sample + 2 on DMG), Gambatte Memory::event intevent_interrupts
-            // (cc += 4 * (isCgb() || cc - irqTime < 2)). The timer, the serial port and the joypad
-            // raise IF on the M-cycle edge (IO.updateTimers), i.e. in that second half, so they
-            // always pay it. The LCD sources (VBlank, STAT) do not here: the PPU's interrupt times
-            // are calibrated against a wake without the extra M-cycle (see the PPU notes), so
-            // applying the rule to them is left to that calibration (FITTED exclusion).
+            // the dispatch (IME=1) or the opcode fetch (IME=0), one M-cycle later than outside
+            // HALT in the cases haltExtra() gives.
             this.special &= ~S_HALTED;
-            if ((pending & 0x03) === 0) this.pend += 4;
+            if (this.haltExtra(pending)) this.pend += 4;
+            this.justHalted = false;
         }
 
         if (this.ime && pending !== 0) {
@@ -515,9 +515,23 @@ export class CPU {
     // Equivalent to cycles/4 halted step() calls in which no interrupt became
     // pending; the caller guarantees that (see IO.cyclesUntilNextIrq()).
     idle(cycles) {
+        this.justHalted = false;
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
         return cycles;
+    }
+
+    // Waking from HALT costs one M-cycle more than noticing the request outside HALT (SameBoy
+    // GB_cpu_run: a halted CGB samples IE & IF before its 4-T-cycle step, a halted DMG after 2 of
+    // them, but in its first halted M-cycle (just_halted) like the CGB; Gambatte Memory::event
+    // intevent_interrupts: cc += 4 * (isCgb() || cc - irqTime < 2)): always on CGB and in the
+    // first halted M-cycle; on the DMG otherwise when the request was raised in the last
+    // HALT_LATE_T + 1 T-cycles up to the sample (this core samples at the end of the M-cycle,
+    // SameBoy 2 T-cycles into it). The timer, serial and joypad raise IF on the M-cycle edge.
+    haltExtra(pending) {
+        if (this.mmu.cgbHardware || this.justHalted || (pending & ~0x03) !== 0) return true;
+        const ppu = this.ppu; // no PPU timing (unit-test buses): an LCD request raised long ago
+        return ppu !== null && typeof ppu.irqAge === 'function' && ppu.irqAge() <= HALT_LATE_T;
     }
 
     // Interrupt dispatch, 5 M-cycles: two idle cycles, push PC high, push PC
@@ -720,6 +734,7 @@ export class CPU {
         const pending = this.mmu.ie & this.mmu.io[0x0F] & 0x1F;
         if (pending === 0) {
             this.special |= S_HALTED;
+            this.justHalted = true;
         } else if (!this.ime) {
             // HALT bug: HALT is skipped and the following byte is read twice.
             this.special |= S_HALT_BUG;
@@ -729,28 +744,71 @@ export class CPU {
     }
 
     stop() {
+        const mmu = this.mmu;
+        const io = mmu.ioHandler;
+        if (io && mmu.cgbMode && io.prepareSpeedSwitch && this.bus !== null) { this.speedSwitch(io); return; }
         this.pc = (this.pc + 1) & 0xFFFF; // STOP is 2 bytes (10 00)
-        this.sync(); // cycles so far run at the old speed / with the old DIV
-        const io = this.mmu.ioHandler;
-        let switched = false;
-        if (io && this.mmu.cgbMode && io.prepareSpeedSwitch) {
+        this.sync();
+        if (io && mmu.cgbMode && io.prepareSpeedSwitch) { // no bus (unit tests): the switch alone
             io.doubleSpeed = !io.doubleSpeed;
             io.prepareSpeedSwitch = false;
-            switched = true;
         }
         // STOP resets the DIV counter.
         if (io && typeof io.resetDiv === 'function') io.resetDiv();
-        // Speed switch: the CPU stays stopped for SPEED_SWITCH_T T-cycles (at the new
-        // speed) with the system counter halted.
-        if (switched && this.bus !== null) {
-            this.flushed += SPEED_SWITCH_T;
-            // the PPU's VRAM/OAM access stays locked as it is now (PPU.speedStall)
-            const lock = typeof this.ppu.speedStall === 'function';
-            if (lock) this.ppu.speedStall(true);
-            this.advanceDivStopped(SPEED_SWITCH_T);
-            if (lock) this.ppu.speedStall(false);
-        }
         // Low-power STOP mode (wait for joypad) is not emulated: continue execution.
+    }
+
+    // CGB speed switch (STOP with KEY1 bit 0 set, CGB mode), called after the opcode fetch.
+    // Times below are from the operand read: Gambatte's Memory::stop(cc - 4) runs at the
+    // operand's access time (Gambatte accesses at the start of an M-cycle, this core at T_READ
+    // / T_WRITE, the end: the same instant).
+    //  - The operand byte is read and skipped (STOP is 2 bytes; AGE spsw-stop-prefetch).
+    //  - DIV is reset at the operand read (Gambatte nontrivial_ff_write(0x04, 0, cc); SameBoy
+    //    enter_stop_mode writes DIV).
+    //  - The speed changes at once when going back to normal speed, two M-cycles later when
+    //    going to double speed (Gambatte: lcd_/psg_ speedChange(cc + 8 * !isDoubleSpeed())).
+    //  - The CPU then sits in HALT mode until the next opcode fetch, SPEED_SWITCH_T CPU T-cycles
+    //    after the operand read (Gambatte intevent_unhalt at cc + 0x20000 + 4, i.e. the next
+    //    access; SameBoy speed_switch_halt_countdown 0x20008). Everything but the CPU runs
+    //    meanwhile, DIV and the timer included (AGE spsw-tima: "the timer keeps running"; 0x20000
+    //    is a multiple of the 16-bit counter's period, so DIV reads 0 again at the end, AGE
+    //    spsw-div). An interrupt request (IE & IF) ends that HALT early, as any HALT (Gambatte
+    //    intevent_interrupts unhalts; SameBoy clears speed_switch_halt_countdown; AGE
+    //    caution/WARNING.md: "prematurely terminate the HALT mode period that follows STOP").
+    //  - With an interrupt already requested when STOP executes there is no HALT and no operand
+    //    fetch: the operand byte is the next opcode (SameBoy stop(): "When entering with IF&IE, the
+    //    2nd byte of STOP is actually executed"), so an IME=1 dispatch starts right after the opcode
+    //    fetch. DIV then restarts later than in the plain switch: at the end of the dispatch's first
+    //    M-cycle on CGB E, of its second on CGB B/C (SameBoy: "the CPU-side DIV-reset signal being
+    //    held", div_cycles = -4; the one M-cycle more on B/C is the OFS_B of AGE
+    //    caution/spsw-interrupts, hardware-verified on CGB B and E, which measures both the DIV and
+    //    the TIMA phase against the dispatch). CGB D is assumed to behave like E. The speed changes
+    //    when STOP ends (unverified; SameBoy changes it within 6 T-cycles).
+    speedSwitch(io) {
+        const mmu = this.mmu;
+        io.prepareSpeedSwitch = false;
+        const divReset = typeof io.speedSwitchDivReset === 'function';
+        if ((mmu.ie & mmu.io[0x0F] & 0x1F) !== 0 && divReset) {
+            this.sync();
+            io.divResetIn = this.ppu && this.ppu.cgbRevision === 'C' ? 2 * MCYCLE : MCYCLE;
+            io.setDoubleSpeed(!io.doubleSpeed);
+            return;
+        }
+        const pc = this.pc;
+        this.rd(pc); // the operand
+        this.pc = (pc + 1) & 0xFFFF;
+        this.sync();
+        if (divReset) io.speedSwitchDivReset(); else io.resetDiv();
+        const up = !io.doubleSpeed;
+        let left = SPEED_SWITCH_T - 4; // to the start of the next opcode fetch M-cycle
+        if (up) { this.pend += 8; left -= 8; this.sync(); }
+        if (divReset) io.setDoubleSpeed(up); else io.doubleSpeed = up;
+        while (left > 0) {
+            if ((mmu.ie & mmu.io[0x0F] & 0x1F) !== 0) { this.pend += SPEED_WAKE_T; break; }
+            this.pend += 4;
+            left -= 4;
+            this.sync();
+        }
     }
 
     // Executes `opcode` (already fetched: 1 M-cycle counted). Every further
@@ -1197,6 +1255,7 @@ export class CPU {
             eiPending: this.eiPending,
             haltBug: this.haltBug,
             locked: this.locked,
+            justHalted: this.justHalted,
             gbaMode: this.gbaMode
         };
     }
@@ -1219,6 +1278,7 @@ export class CPU {
         this.eiPending = !!data.eiPending;
         this.haltBug = !!data.haltBug;
         this.locked = !!data.locked;
+        this.justHalted = !!data.justHalted; // absent in older states: false
         this.gbaMode = !!data.gbaMode; // absent in older states: CGB
     }
 }

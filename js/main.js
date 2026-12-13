@@ -555,7 +555,7 @@ class Gameboy {
         const cold = this.romLoaded && !!this.mmu.startBoot();
         this.cpu.gbaMode = !!this.settings.get('gbaMode');
         this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode, cold);
-        this.ppu.reset(cold);
+        this.ppu.reset(cold, true);
         this.apu.reset(cold);
         this.io.reset(cold);
         if (this.romLoaded) this.start();

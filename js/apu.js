@@ -725,7 +725,7 @@ export class APU {
     // not after a speed switch (STOP) since the last trigger - the speedchange*_ch1_duty0_pos6_to_pos7
     // results then sit one tick the other way, which cpu.js's STOP timing / this core cannot tell apart yet.
     pulseNearStep(ch, wasActive) {
-        if (wasActive && this.model < MODEL_CGB_D && this.doubleSpeed && !ch.switched && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
+        if (wasActive && this.model < MODEL_CGB_D && this.doubleSpeed && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
     }
 
     // A channel trigger in the step before an envelope event, up to 2 ticks (4 cycles) short of

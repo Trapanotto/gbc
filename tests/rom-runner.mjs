@@ -116,7 +116,7 @@ export async function runRom(romPath, {
         // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
         if (model === 'cgb') mmu.cgbHardware = true;
         const cold = bootRom ? mmu.startBoot() : false; // cold start through the boot ROM, else the post-boot state
-        cpu.reset(mmu.cgbHardware, mmu.cgbMode, cold); ppu.reset(cold); apu.reset(cold); io.reset(cold);
+        cpu.reset(mmu.cgbHardware, mmu.cgbMode, cold); ppu.reset(cold, true); apu.reset(cold); io.reset(cold);
         // 'C' / 'D' select the PPU revision; the APU models C, D and E separately (its default is E). 'D' (the default)
         // keeps the APU default, 'C' and 'E' set it explicitly ('E' = PPU revision D, which also covers CGB E).
         ppu.cgbRevision = cgbRevision === 'C' ? 'C' : 'D';

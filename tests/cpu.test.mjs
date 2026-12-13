@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CPU } from '../js/cpu.js';
+import { CPU, SPEED_SWITCH_T } from '../js/cpu.js';
 
 // ---- helpers ----
 class FlatMMU {
@@ -512,8 +512,9 @@ test('HALT with IME=1 and an interrupt already pending services it, returning af
     mmu.ie = 0x00; mmu.io[0x0F] = 0x01; // requested but masked by IE
     cpu.step();    // HALT really halts
     assert.equal(cpu.halted, true);
-    mmu.ie = 0x01; // now pending: wake and dispatch
-    assert.equal(cpu.step(), 20);
+    mmu.ie = 0x01; // now pending, in the first halted M-cycle: wake and dispatch one M-cycle
+    // later (SameBoy GB_cpu_run just_halted: that M-cycle samples like a CGB, see CPU.haltExtra)
+    assert.equal(cpu.step(), 24);
     assert.equal(cpu.pc, 0x40);
     assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x103);
 });
@@ -815,7 +816,10 @@ test('T-cycles: HALT wakes at the first T4 sample after IF rises; HALT bug with 
     assert.equal(cpu.pc, 0x102);
 });
 
-test('T-cycles: CGB speed switch stops the CPU for 8200 T-cycles with DIV stopped', () => {
+test('T-cycles: CGB speed switch: the CPU waits 0x20000 T-cycles from the operand read, the rest runs', () => {
+    // Gambatte Memory::stop / SameBoy speed_switch_halt_countdown (see CPU.speedSwitch): the next
+    // opcode fetch comes SPEED_SWITCH_T T-cycles after the operand read; DIV is reset at the
+    // operand read, the timer and the APU frame sequencer keep running (AGE spsw-tima, spsw-div).
     const { cpu, mmu } = mk([0x10, 0x00, 0x10, 0x00]);
     mmu.dmaState = 0; mmu.cgbMode = true;
     const ppu = { t: 0, step(c) { this.t += c; }, tick(c) { this.t += io.doubleSpeed ? c / 2 : c; } }; // CPU T-cycles in, dots counted
@@ -824,18 +828,18 @@ test('T-cycles: CGB speed switch stops the CPU for 8200 T-cycles with DIV stoppe
         updateTimers(c) { this.t += c; }, resetDiv() { this.resets++; } };
     mmu.ioHandler = io;
     cpu.attachBus({ ppu, apu, io });
-    assert.equal(cpu.step(), 4 + 8200);
+    const n = cpu.step();
+    assert.equal(n, 4 + SPEED_SWITCH_T);   // opcode fetch, then operand read .. next fetch
+    assert.equal(SPEED_SWITCH_T, 0x20000 + 4);
+    assert.equal(cpu.pc, 0x102);           // the operand byte is skipped
     assert.equal(io.doubleSpeed, true);
     assert.equal(io.resets, 1);
-    assert.equal(io.t, 4);                 // DIV/timer/serial did not see the stall
-    assert.equal(ppu.t, (8200 + 4) / 2);   // the PPU runs on (system clock: half the CPU clock now)
+    assert.equal(io.t, n);                 // DIV/timer/serial run on
     cpu.flushApu();
-    assert.equal(apu.stopped, 8200 / 2);   // APU channels run, its frame sequencer does not
-    assert.equal(apu.divStopped, false);
-    // no switch armed: plain STOP, no stall
+    assert.equal(apu.stopped, 0);          // nothing is stopped
+    // no switch armed: plain STOP, no wait
     assert.equal(cpu.step(), 4);
 });
-
 test('T-cycles: an OAM DMA in flight redirects CPU accesses on its bus (bus conflict)', () => {
     const { cpu, mmu } = mk([0x1A, 0x12]);               // LD A,(DE); LD (DE),A
     mmu.dmaState = 1; mmu.dmaActive = true;

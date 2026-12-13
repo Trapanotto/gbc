@@ -123,10 +123,13 @@ test('STAT blocking: mode0 source does not re-trigger while LYC line is high', (
     run(ppu, 456 * 3 - 4);
     assert.equal(mmu.io[0x0F] & 2, 2);
     mmu.io[0x0F] = 0;
-    // Enter line 3: HBlank (high) -> OAM with LYC=LY: line stays high, no edge
+    // Enter line 3: HBlank (high) -> OAM. LY=LYC is compared one dot after LY changes and no
+    // line in between (SameBoy display.c state 6: ly_for_comparison = -1, the LY=LYC source keeps
+    // its old, low value), so the line drops for that dot and LYC=LY gives a new edge
     run(ppu, 8);
     assert.equal(ppu.ly, 3);
-    assert.equal(mmu.io[0x0F] & 2, 0);
+    assert.equal(mmu.io[0x0F] & 2, 2);
+    mmu.io[0x0F] = 0;
     // Through to HBlank of line 3: still high (LYC), so no new IRQ
     run(ppu, 300);
     assert.equal(ppu.mode, 0);
@@ -192,9 +195,10 @@ function finishLine(ppu) {
     assert.ok(!ppu.linePending);
 }
 
-// The first line after LCD on is a full 456 dots; LY reads 1 during its last 4 dots
-// (blargg oam_bug 1-lcd_sync, mooneye lcdon_timing-GS).
-test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, LY changes 4 dots early', () => {
+// The first line after LCD on is 4 dots short: line 1 begins (LY = 1, its mode-2 interrupt)
+// 452 dots after the write (SameBoy display.c from LCD on; blargg oam_bug 1-lcd_sync, mooneye
+// lcdon_timing-GS).
+test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, line 1 begins 452 dots later', () => {
     const { ppu, mmu } = makePpu();
     ppu.writeByte(0xFF40, 0x11);
     ppu.writeByte(0xFF45, 99);
@@ -206,12 +210,12 @@ test('LCD turn-on: first line is mode 0 without OAM STAT IRQ, LY changes 4 dots 
     let dots = 0;
     while (ppu.readByte(0xFF44) === 0) { ppu.step(4); dots += 4; }
     assert.equal(dots, 452);
-    assert.equal(ppu.readByte(0xFF41) & 3, 0); // still HBlank
+    assert.equal(ppu.readByte(0xFF41) & 3, 0); // STAT shows mode 2 one dot later
     assert.equal(ppu.readByte(0xFF41) & 4, 0); // LY=LYC flag reads 0 while LY changes
-    while (ppu.ly === 0) { const n = ppu.cyclesUntilNextEvent(); ppu.step(n); dots += n; }
-    assert.equal(dots, 456);
     assert.equal(ppu.mode, 2);
     assert.equal(mmu.io[0x0F] & 2, 2); // real HBlank of line 0 / OAM of line 1 do interrupt
+    ppu.step(1);
+    assert.equal(ppu.readByte(0xFF41) & 3, 2);
 });
 
 test('mid-line SCX write splits the line', () => {
@@ -343,18 +347,19 @@ test('cyclesUntilNextEvent: exact amount triggers the transition, one less does 
         ppu.writeByte(0xFF40, 0x93 | 0x20);
         ppu.writeByte(0xFF45, 77);
         ppu.writeByte(0xFF41, 0x78);
-        const snap = () => [ppu.mode, ppu.ly, ppu.stat, mmu.io[0x0F], ppu.frameComplete, mmu.hdma].join();
+        // the timeline state (some events only change which line LYC is compared with, or
+        // when the next step of a line is due)
+        const snap = () => [ppu.mode, ppu.ly, ppu.stat, mmu.io[0x0F], ppu.frameComplete, mmu.hdma,
+            ppu.lyCmp, ppu.m2a, ppu.m0a, ppu.inV, ppu.vline, ppu.vstep, ppu.hdmaDue, ppu.lcdOnLine].join();
         let total = 0, odd = 0;
         while (total < 70224 * 2 + 1000) {
             let n = ppu.cyclesUntilNextEvent();
             assert.ok(Number.isInteger(n) && n >= 1);
             if (n > 2 && (odd++ & 1)) { ppu.step(1); total++; n = ppu.cyclesUntilNextEvent(); } // split steps
             const before = snap();
-            // a line-153 step may only change which line LYC is compared with (PPU.run153)
-            const l153 = ppu.l153 < 3;
             if (n > 1) { ppu.step(n - 1); assert.equal(snap(), before); }
             ppu.step(1);
-            if (!l153) assert.notEqual(snap(), before);
+            assert.notEqual(snap(), before);
             mmu.io[0x0F] = 0;
             ppu.frameComplete = false;
             total += n;
@@ -382,22 +387,22 @@ test('every line is 456 dots; sprites, SCX and window lengthen mode 3 only', () 
         ppu.step(n);
         dots += n;
         if (mode === 3) m3[ly] = n;
-        // every new line begins on a 456 boundary (LY 153 -> 0 is not a new line - on the DMG
-        // it happens as line 153 begins, so 152 -> 0 is; the following frame start is, although
-        // LY stays 0)
-        const newLine = ppu.ly === ly + 1 || (ly === 152 && ppu.ly === 0) || (mode === 1 && ppu.mode === 2);
-        if (newLine) { lines++; assert.equal(dots % 456, 0, `line ${ly}`); }
+        // every line begins on a 456 boundary: LY of lines 1-143 changes there (SameBoy state
+        // 6), LY of lines 144-153 one dot earlier (VBlank lines start 3 dots early, LY 2 dots
+        // in); line 153 shows LY = 0 from 3 dots in (DMG), line 0 starts on the boundary
+        if (ppu.ly === ly + 1) { lines++; assert.equal(dots % 456, ppu.ly <= 143 ? 0 : 455, `line ${ppu.ly}`); }
+        if (ly === 153 && ppu.ly === 0) assert.equal(dots % 456, 3, 'line 153: LY = 0');
+        if (mode === 1 && ppu.mode === 2) { lines++; assert.equal(dots % 456, 0, 'line 0'); }
     }
     assert.equal(dots, 70224);
     assert.equal(lines, 154);
-    // line 0 runs 4 dots ahead of its mode-2 STAT change (LINE0_EARLY in ppu.js)
-    assert.ok(ppu.ly === 0 && ppu.mode === 2 && ppu.cycles === 4);
+    assert.ok(ppu.ly === 0 && ppu.mode === 2 && ppu.cycles === 0);
     assert.equal(m3[10], 172);
     assert.ok(m3[20] > 172 + 60, `sprite line mode 3 = ${m3[20]}`);
     assert.ok(m3[20] <= 289);
-    // OAM X = 0: 11-dot penalty; mode 0 becomes visible in the M-cycle in which an
-    // OBJ-extended mode 3 ends, modelled as ending 3 dots earlier (see computeMode3Len)
-    assert.equal(m3[50], 172 + 11 - 3);
+    // OAM X = 0: 11-dot penalty (object lines no longer end 3 dots early: that FITTED
+    // OBJ_END_EARLY was an offset of the old line start)
+    assert.equal(m3[50], 172 + 11);
     assert.equal(m3[70], 172 + 6); // window line
     ppu.writeByte(0xFF43, 3);
     stepUntil(ppu, () => ppu.ly === 10 && ppu.mode === 0);
@@ -405,60 +410,47 @@ test('every line is 456 dots; sprites, SCX and window lengthen mode 3 only', () 
 });
 
 test('LY=153 quirk: LY reads 153 for 4 dots (CGB-D: 8), then 0; LYC=0 matches on line 153', () => {
-    // DMG (and CGB-C in single speed): LY reads 153 in the last 4 dots of line 152 (as every
-    // line's number shows 4 dots before it starts) and 0 from the start of line 153; the LY=LYC
-    // flag compares 153 for 2 dots, nothing for 4 (flag clear), then 0.
+    // SameBoy display.c, line 153 (V = its start, 3 dots before the 456 boundary): LY = 153 at
+    // V + 2. DMG / CGB-C: LY = 0 and LYC compares 153 at V + 6, no line compared from V + 8 (DMG:
+    // flag clear), 0 from V + 12. CGB-D/E: 153 compared from V + 4, LY = 0 at V + 8, 0 from V + 12.
+    // Samples k dots after LY becomes 153: [LY, LY=LYC flag] with LYC = 153 / 0.
+    const seq = (cgb, lyc, n) => {
+        const { ppu } = makePpu(cgb);
+        if (cgb) ppu.mmu.cgbHardware = true;
+        ppu.writeByte(0xFF45, lyc);
+        stepUntil(ppu, () => ppu.ly === 153);
+        const out = [];
+        for (let k = 0; k < n; k++) { out.push([ppu.readByte(0xFF44), (ppu.readByte(0xFF41) >> 2) & 1]); ppu.step(1); }
+        return out;
+    };
+    const rows = (spec) => spec.flatMap(([n, ly, f]) => Array.from({ length: n }, () => [ly, f]));
+    assert.deepEqual(seq(false, 153, 12), rows([[4, 153, 0], [2, 0, 1], [4, 0, 0], [2, 0, 0]]));
+    assert.deepEqual(seq(false, 0, 12), rows([[4, 153, 0], [2, 0, 0], [4, 0, 0], [2, 0, 1]]));
+    assert.deepEqual(seq(true, 153, 12), rows([[2, 153, 0], [4, 153, 1], [4, 0, 1], [2, 0, 0]]));
+    // LYC = 0: the interrupt comes from line 153 (V + 12); line 0 gives no new edge
     const { ppu, mmu } = makePpu();
     ppu.writeByte(0xFF45, 0);
     ppu.writeByte(0xFF41, 0x40);
-    stepUntil(ppu, () => ppu.ly === 152);
-    ppu.step(456 - 4 - ppu.cycles);
-    assert.equal(ppu.readByte(0xFF44), 153);
-    assert.equal(ppu.readByte(0xFF41) & 4, 0);
+    stepUntil(ppu, () => ppu.ly === 153);
     mmu.io[0x0F] = 0;
-    ppu.step(4); // line 153 begins
-    assert.equal(ppu.readByte(0xFF44), 0);
-    assert.equal(ppu.mode, 1);
-    assert.equal(ppu.readByte(0xFF41) & 4, 0);
-    ppu.step(5);
-    assert.equal(ppu.readByte(0xFF41) & 4, 0);
+    ppu.step(9);
     assert.equal(mmu.io[0x0F] & 2, 0);
-    ppu.step(1); // 6 dots in: compares 0
-    assert.equal(ppu.readByte(0xFF41) & 4, 4);
+    ppu.step(1);
     assert.equal(mmu.io[0x0F] & 2, 2);
     mmu.io[0x0F] = 0;
-    // last 4 dots of line 153: the DMG reads mode 0 (line 0 has begun, no OAM scan yet)
-    ppu.step(456 - 4 - ppu.cycles);
-    assert.equal(ppu.readByte(0xFF41) & 7, 4);
-    ppu.step(4); // line 0's mode 2: LY still 0, no new LYC edge
+    stepUntil(ppu, () => ppu.mode === 2);
     assert.equal(ppu.ly, 0);
-    assert.equal(ppu.mode, 2);
+    assert.equal(ppu.readByte(0xFF41) & 3, 0); // DMG line 0: STAT mode 0 for the first dot
+    ppu.step(4);
+    assert.equal(ppu.readByte(0xFF41) & 3, 2);
     assert.equal(mmu.io[0x0F] & 2, 0);
-    // LYC=153 only matches during the first 2 dots of line 153
-    ppu.writeByte(0xFF45, 153);
-    stepUntil(ppu, () => ppu.ly === 152);
-    ppu.step(456 - ppu.cycles);
-    assert.equal(ppu.readByte(0xFF41) & 4, 4);
-    ppu.step(2);
-    assert.equal(ppu.readByte(0xFF41) & 4, 0);
-
-    // CGB-D: LY reads 153 for 8 dots; the flag compares 153 for the first 4 dots, then 0
+    // CGB: mode 1 until line 0's mode 2
     const c = makePpu(true);
     c.mmu.cgbHardware = true;
-    c.ppu.writeByte(0xFF45, 153);
-    c.ppu.writeByte(0xFF41, 0x40);
-    stepUntil(c.ppu, () => c.ppu.ly === 152);
-    c.ppu.step(456 - 4 - c.ppu.cycles);
-    assert.equal(c.ppu.readByte(0xFF44), 153);
-    c.ppu.step(4 + 3);
-    assert.equal(c.ppu.readByte(0xFF44), 153);
-    assert.equal(c.ppu.readByte(0xFF41) & 4, 4);
-    c.ppu.step(1);
-    assert.equal(c.ppu.readByte(0xFF44), 0);
-    assert.equal(c.ppu.readByte(0xFF41) & 4, 0);
-    assert.equal(c.ppu.readByte(0xFF41) & 3, 1); // the CGB keeps mode 1 until line 0's mode 2
-    c.ppu.step(456 - 1 - c.ppu.cycles);
+    stepUntil(c.ppu, () => c.ppu.mode === 2 && c.ppu.ly === 0 && c.ppu.cycles === 0 && c.ppu.frameComplete);
     assert.equal(c.ppu.readByte(0xFF41) & 3, 1);
+    c.ppu.step(1);
+    assert.equal(c.ppu.readByte(0xFF41) & 3, 2);
 });
 
 test('LCD off: a blank frame is presented every 70224 cycles', () => {
@@ -537,7 +529,7 @@ test('mode 3: fast path and dot-accurate line model agree (random lines)', () =>
         ppu.lcdc = 0x80 | rnd(0x80);
         ppu.windowEnableLatch = true;
         ppu.ly = 20; ppu.windowLine = 5; ppu.mode = 2; ppu.cycles = 0;
-        ppu.step(80);
+        ppu.step(81);
         assert.equal(ppu.mode, 3);
         const formula = ppu.mode3Len;
         const line = () => Array.from(ppu.pix32.subarray(20 * 160, 21 * 160));
@@ -548,7 +540,7 @@ test('mode 3: fast path and dot-accurate line model agree (random lines)', () =>
         ppu.beginSlow();
         const m = ppu.lm, snap = Object.assign({}, m);
         ppu.runLine(1e9, true);
-        const len = Math.min(289, m.end - 1 - (m.drawn ? 3 : 0)); // mode 0 from the last pixel's dot
+        const len = Math.min(289, m.end - 1); // mode 0 from the last pixel's dot
         Object.assign(m, snap);
         ppu.finishLine(); ppu.flushLine();
         const ctx = `iter ${iter}`;
@@ -887,7 +879,7 @@ test('mode 3: only the first object at OAM X = 0 pays the 11-dot penalty, others
     for (let i = 0; i < 3; i++) setSprite(mmu, i, -8, 20, 0, 0);
     ppu.writeByte(0xFF40, 0x93);
     stepUntil(ppu, () => ppu.ly === 20 && ppu.mode === 0);
-    assert.equal(ppu.mode3Len, 172 + 11 + 6 + 6 - 3);
+    assert.equal(ppu.mode3Len, 172 + 11 + 6 + 6);
 });
 
 test('LCD off keeps the LY=LYC flag and STAT line; LCD on compares again', () => {
@@ -895,6 +887,7 @@ test('LCD off keeps the LY=LYC flag and STAT line; LCD on compares again', () =>
     ppu.writeByte(0xFF41, 0x40);           // LYC interrupt
     ppu.writeByte(0xFF45, 5);
     stepUntil(ppu, () => ppu.ly === 5);
+    ppu.step(1);                           // LY=LYC compares the new line a dot after LY changes
     assert.equal(ppu.readByte(0xFF41) & 4, 4);
     ppu.writeByte(0xFF40, 0x13);           // off: flag frozen, mode 0
     assert.equal(ppu.readByte(0xFF41) & 7, 4);
@@ -920,7 +913,7 @@ test('DMG OAM bug: corrupts the row being scanned in mode 2 only, never on CGB',
     stepUntil(ppu, () => ppu.ly === 2 && ppu.mode === 2);
     fill(mmu);
     const ref = mmu.oam.slice();
-    ppu.step(8);                           // 3rd M-cycle of mode 2: row 3
+    ppu.step(12);                          // row 3: rows advance every 4 dots from L + 3 (SCAN_DMG)
     ppu.oamBug(0);                         // write corruption
     const a = ref[24] | (ref[25] << 8), b = ref[16] | (ref[17] << 8), c = ref[20] | (ref[21] << 8);
     const w = ((a ^ c) & (b ^ c)) ^ c;
@@ -1044,7 +1037,7 @@ test('accurate: mode 3 length comes from the line model (objects, window, SCX)',
         if (mode === 3) { m3[ly] = n; assert.equal(ppu.mode3Len, n); }
     }
     assert.equal(m3[10], 172);
-    assert.equal(m3[50], 172 + 11 - 3);
+    assert.equal(m3[50], 172 + 11);
     assert.equal(m3[70], 172 + 6);
     assert.ok(m3[20] > 232 && m3[20] <= 289);
     // switching objects off in mode 3 ends that line's mode 3 earlier (no formula involved)
