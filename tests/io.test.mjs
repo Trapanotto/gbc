@@ -254,7 +254,7 @@ test('serial: internal clock transfer takes 4096 cycles, sets SB=FF, clears SC b
     run(io, 4092);
     assert.equal(IF(mmu) & 0x08, 0);
     assert.equal(io.readByte(0xFF02) & 0x80, 0x80);
-    assert.equal(io.readByte(0xFF01), 0x42);
+    assert.equal(io.readByte(0xFF01), 0x7F, 'after the 7th bit clock the first byte is gone, 1s shifted in');
     run(io, 4);
     assert.equal(IF(mmu) & 0x08, 0x08);
     assert.equal(io.readByte(0xFF01), 0xFF);
@@ -305,22 +305,50 @@ test('serial: CGB fast clock is 128 cycles per byte; double speed does not chang
     assert.equal(IF(mmu), 0);
 });
 
-test('serial: the internal clock is the divider, so a transfer started mid-period is shorter', () => {
+// Counter position that the serial master clock would have without any DIV write: it is high while
+// divider bit 8 (bit 3 for the CGB fast clock) is set. Tests that poke divCounter directly must keep it.
+function setDiv(io, v, fast = false) { io.divCounter = v; io.serialClock = ((v >> (fast ? 3 : 8)) & 1) === 1; }
+
+test('serial: the internal clock is the divider (end = counter aligned to 256 + 4096, Gambatte)', () => {
     const { io, mmu } = mk();
-    io.divCounter = 0x1CC;                // 0x34 cycles before the next falling edge of DIV bit 8
+    // bit 8 clear: the first shift is the 2nd falling edge of bit 7, the 8th is 4096 - (c & 255) away
+    setDiv(io, 0x0CC);
     io.writeByte(0xFF02, 0x81);
-    run(io, 4096 - 0x1CC - 4);
+    assert.equal(io.serialCycles, 4096 - 0xCC);
+    // bit 8 set: the start forces the high master clock through its edge: the same end
+    mmu.io[0x0F] = 0; io.writeByte(0xFF02, 0x01);
+    setDiv(io, 0x1CC);
+    io.writeByte(0xFF02, 0x81);
+    assert.equal(io.serialCycles, 4096 - 0xCC);
+    run(io, io.serialCycles - 4);
     assert.equal(IF(mmu) & 8, 0);
     run(io, 4);
     assert.equal(IF(mmu) & 8, 8);
-    // CGB fast clock follows DIV bit 3
+    // CGB fast clock follows divider bit 2 (a bit every 16 cycles)
     mmu.io[0x0F] = 0; mmu.cgbMode = true;
-    io.divCounter = 0x0C;
+    setDiv(io, 0x0C, true);
     io.writeByte(0xFF02, 0x83);
-    run(io, 116 - 4);
+    assert.equal(io.serialCycles, 128 - 4);
+    run(io, 124 - 4);
     assert.equal(IF(mmu) & 8, 0);
     run(io, 4);
     assert.equal(IF(mmu) & 8, 8);
+});
+
+test('serial: SB shifts one bit per serial clock (7F just before the end); SB writes join the shifting', () => {
+    const { io } = mk();
+    io.writeByte(0xFF01, 0x00);
+    io.writeByte(0xFF02, 0x81);
+    const seen = [];
+    for (let i = 0; i < 8; i++) { run(io, 512); seen.push(io.readByte(0xFF01)); }
+    assert.deepEqual(seen, [0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0x7F, 0xFF]);
+    // a write in the middle: later clocks shift the new value
+    io.writeByte(0xFF01, 0x00);
+    io.writeByte(0xFF02, 0x81);
+    run(io, 1024);
+    io.writeByte(0xFF01, 0x80);
+    run(io, 512);
+    assert.equal(io.readByte(0xFF01), 0x01);
 });
 
 test('serial: external clock with no partner never completes and does not call the hook', () => {
@@ -435,28 +463,72 @@ test('DIV write: falling edge of the selected bit ticks TIMA, for every clock se
     io.updateTimers(1); assert.equal(io.readByte(0xFF05), 0x43);
 });
 
-test('DIV write during a serial transfer: the bit clock follows the restarted counter', () => {
-    // Internal clock, 8192 Hz: bit clocks on the falling edges of counter bit 8 (every 512 T).
-    for (const [at, bitSet] of [[200, false], [600, false], [1000, true], [1300, true]]) {
-        const { io, mmu } = mk();
-        io.writeByte(0xFF01, 0x55); io.writeByte(0xFF02, 0x81);
-        assert.equal(io.serialCycles, 4096);        // counter at 0: 8 full bit periods
-        io.updateTimers(at);
-        assert.equal((io.divCounter & 0x100) !== 0, bitSet);
-        const edgesLeft = Math.ceil((4096 - at) / 512) - (bitSet ? 1 : 0);
-        io.writeByte(0xFF04, 0);
-        io.updateTimers(edgesLeft * 512 - 4);
-        assert.equal(IF(mmu) & 8, 0, `at=${at}`);
-        io.updateTimers(4);
-        assert.equal(IF(mmu) & 8, 8, `at=${at}`);
+// Bit-level reference of SameBoy's serial clock (timing.c GB_serial_master_edge / GB_set_internal_div_counter,
+// memory.c GB_IO_SC): returns the T-cycle (counted from the SC write) at which the 8th bit is shifted, with
+// one DIV write 'resetAt' cycles after the start (-1: none).
+function serialRef(startCounter, resetAt) {
+    let counter = startCounter, clock = ((startCounter >> 8) & 1) === 1, count = 0;
+    if (clock) clock = false; // the SC write forces a high master clock through its edge (no shift: no transfer yet)
+    const edge = () => { clock = !clock; if (!clock && ++count === 8) return true; return false; };
+    for (let t = 1; t < 100000; t++) {
+        const old = counter;
+        counter = (counter + 1) & 0xFFFF;
+        if ((old & ~counter & 0x80) && edge()) return t;
+        if (t === resetAt) {
+            if ((counter & 0x80) && edge()) return t;
+            counter = 0;
+        }
     }
-    // the reset that is the 8th falling edge ends the transfer at once
+    return -1;
+}
+
+test('DIV write during a serial transfer: bit clocks follow the restarted counter (SameBoy master clock)', () => {
+    for (const start of [0, 0x40, 0xCC, 0x100, 0x1CC, 0x1FF]) {
+        for (const at of [-1, 50, 200, 300, 520, 700, 1000, 1300, 3000, 3900]) {
+            const { io, mmu } = mk();
+            setDiv(io, start);
+            io.writeByte(0xFF01, 0x55); io.writeByte(0xFF02, 0x81);
+            const want = serialRef(start, at);
+            let t = 0, fired = 0;
+            while (t < want + 8 && !fired) {
+                if (t === at) io.writeByte(0xFF04, 0);
+                io.updateTimers(1); t++;
+                if (IF(mmu) & 8) fired = t;
+            }
+            assert.equal(fired, want, `start=${start.toString(16)} resetAt=${at}`);
+        }
+    }
+});
+
+test('serial: the interrupt acknowledge swallows a request raised right behind it (Gambatte ackIrq)', () => {
     const { io, mmu } = mk();
+    // timer: overflow in flight, IF raised 4 T-cycles later
+    io.writeByte(0xFF07, 0x05); io.tima = 0xFF; io.divCounter = 12; // next falling edge in 4 cycles, IF 8 T away
+    io.ackIrq(0x04);
+    run(io, 16);
+    assert.equal(IF(mmu) & 4, 0, 'swallowed');
+    assert.equal(io.readByte(0xFF05), io.tma);
+    // too far away: not merged
+    io.tima = 0xFF; io.divCounter = 0;
+    io.ackIrq(0x04);
+    run(io, 32);
+    assert.equal(IF(mmu) & 4, 4);
+    // serial
+    mmu.io[0x0F] = 0; setDiv(io, 0);
     io.writeByte(0xFF02, 0x81);
-    io.updateTimers(4096 - 200);                // 7 edges done, bit 8 now set
-    io.writeByte(0xFF04, 0);
-    assert.equal(IF(mmu) & 8, 8);
+    run(io, io.serialCycles - 8);
+    io.ackIrq(0x08);
+    run(io, 8);
+    assert.equal(IF(mmu) & 8, 0);
     assert.equal(io.readByte(0xFF02) & 0x80, 0);
+});
+
+test('post-boot divider: CGB-flagged cartridge hands over earlier than a DMG-compat one', () => {
+    const mk2 = (cgbMode) => { const { io, mmu } = mk(); mmu.cgbHardware = true; mmu.cgbMode = cgbMode; mmu.bootRomActive = false; io.reset(); return io; };
+    assert.equal(mk2(true).divCounter, 0x1EA0);
+    assert.equal(mk2(false).divCounter, 0x2678);
+    assert.equal(mk2(true).serialClock, false);  // bit 8 of 0x1EA0 is clear
+    assert.equal(mk2(false).serialClock, false); // bit 8 of 0x2678 is clear
 });
 
 // ---- Joypad IRQ gating ----

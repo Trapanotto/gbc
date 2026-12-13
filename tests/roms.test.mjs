@@ -14,8 +14,11 @@
 //
 // Mooneye hardware-applicability rule: the suffix after the last '-' in the file name names the
 // hardware the test was written for. We run a ROM when the suffix has no hardware tag, or when it
-// targets DMG (dmgABC*, dmgABCmgb, GS) or CGB (cgb, cgbABCDE, C). We skip dmg0, cgb0, mgb, sgb,
-// sgb2, agb, ags, S (SGB) and A (AGB) because this emulator models DMG(ABC) and CGB(ABCDE) only.
+// targets DMG (dmgABC*, dmgABCmgb, G, GS) or CGB (cgb, cgbABCDE, C) or AGB (A, via cpu.gbaMode). We exclude dmg0, cgb0, mgb,
+// sgb, sgb2 and S (SGB) because this emulator models DMG(ABC), CGB(C/D/E) and AGB register hand-over only.
+// Cases that are not applicable (other hardware, ROMs that are not self-checking tests such as most
+// non-FF82-writing GBMicrotest ROMs, the MGB-only madness ROM) are listed as 'excluded' in the summary
+// and are neither run nor counted in pass/total; their baseline keys, if any, are stale and ignored.
 // Directories skipped: manual-only, madness, utils.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -47,19 +50,32 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     };
     const rel = (p) => path.relative(romsDir, p).split(path.sep).join('/');
 
-    function mooneyeApplicable(file) {
+    // Cases that are not applicable to anything this emulator models (other hardware models, ROMs that are not
+    // self-checking, ...) are listed here instead of being run, and printed as 'excluded' in the summary.
+    const excluded = []; // { group, key, reason }
+    const exclude = (group, file, reason) => excluded.push({ group, key: typeof file === 'string' && !path.isAbsolute(file) ? file : rel(file), reason });
+
+    // Reason why a Mooneye / wilbertpol ROM targets hardware this emulator does not model, else null.
+    // Suffix meaning (c-sp howto, Mooneye 'Test naming', wilbertpol README): dmg0 = DMG-CPU 0, mgb, sgb, sgb2, S = sgb+sgb2,
+    // G = dmg+mgb, GS = dmg+mgb+sgb+sgb2, C = cgb+agb+ags, A = agb+ags (run with cpu.gbaMode), cgb0 = CGB-CPU 0.
+    function mooneyeSkipReason(file) {
         const m = /-([A-Za-z0-9]+)\.gbc?$/.exec(file);
-        if (!m) return true;
+        if (!m) return null;
         const t = m[1];
-        if (/^(dmg0|cgb0|mgb|sgb2?|agb|ags|S|A)$/.test(t)) return false;
-        if (/^dmgABC/.test(t) || t === 'GS' || /^cgb(ABCDE.*)?$/.test(t) || t === 'C') return true;
-        return true; // no recognised hardware tag
+        if (t === 'dmg0') return 'DMG-CPU 0 only (not modelled)';
+        if (t === 'cgb0') return 'CGB-CPU 0 only (not modelled)';
+        if (t === 'mgb') return 'MGB only (not modelled)';
+        if (t === 'sgb' || t === 'sgb2' || t === 'S') return 'SGB / SGB2 only (not modelled)';
+        return null; // dmg*, G, GS, C, cgb*, A (AGB via gbaMode) or no recognised hardware tag
     }
+    const mooneyeApplicable = (file) => mooneyeSkipReason(file) === null;
 
     // Mooneye ROMs for CGB hardware (suffix C / cgb / cgbABCDE) usually carry a DMG header, so the
     // header alone would run them on a DMG; run them on CGB hardware (DMG-compatibility mode when
-    // the header has no CGB flag).
+    // the header has no CGB flag). ROMs for DMG/MGB (dmg*, G, GS) are forced onto DMG hardware. '-A' ROMs run as AGB
+    // (rom-runner: CGB hardware + gbaMode).
     const cgbHardwareTest = (file) => /^mooneye\//.test(rel(file)) && /-(C|cgb|cgbABCDE)\.gbc?$/.test(file);
+    const dmgHardwareTest = (file) => /-(dmg\w*|G|GS)\.gbc?$/.test(file);
 
     // [group, maxFrames, files, model?] (model as in runRom: default 'auto' = from the header)
     const blargg = path.join(romsDir, 'blargg');
@@ -81,7 +97,9 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     const mooneyeFiles = walk(mooneye).filter((f) => {
         const r = rel(f);
         if (/^mooneye\/(manual-only|madness|utils)\//.test(r)) return false;
-        return mooneyeApplicable(f);
+        const why = mooneyeSkipReason(f);
+        if (why) { const p = r.split('/'); exclude(`mooneye/${p[1]}${p.length > 3 ? '/' + p[2] : ''}`, f, why); return false; }
+        return true;
     });
     for (const sub of ['acceptance', 'emulator-only', 'misc']) {
         const dirs = new Set();
@@ -102,7 +120,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // (the ROM path, plus '#subtest' / '@model' when one ROM is run several ways) and ref a reference
     // screenshot that the final frame must match exactly.
     const suites = groups.map(([name, maxFrames, files, groupModel]) => [name, files.map((f) => ({
-        key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : 'auto') },
+        key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : dmgHardwareTest(f) && /^mooneye\//.test(rel(f)) ? 'dmg' : 'auto') },
     }))]);
     const exists = (f) => existsSync(f) ? f : null;
     const shot = (file, model, ref, maxFrames = 300, cgbRevision = 'D', keyModel = model) => ({
@@ -134,6 +152,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         if (/[\\/]ppu[\\/]/.test(f)) {
             const dmgRef = exists(base + '_dmg_blob.png');
             const cgbD = exists(base + '_cgb_d.png'), cgbC = exists(base + '_cgb_c.png');
+            if (!dmgRef && !cgbD && !cgbC) exclude('mealybug/ppu', f, 'no reference screenshot for a modelled revision');
             if (dmgRef) mbDmg.push(shot(f, 'dmg', dmgRef));
             if (cgbD) mbCgb.push(shot(f, 'cgb', cgbD));
             else if (cgbC) mbCgb.push(shot(f, 'cgb', cgbC, 300, 'C'));
@@ -151,11 +170,16 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // tests are CGB-E only). Skipped: sgb/ (SGB-only) and revision-specific ROMs for other revisions
     // (-A, -cgb0*, -cgbB*); -cgbDE is kept.
     const same = path.join(romsDir, 'same-suite');
-    const sameFiles = walk(same).filter((f) => !/[\\/]sgb[\\/]/.test(f) && !/-(A|cgb0\w*|cgbB\w*)\.gbc?$/.test(f));
+    const sameFiles = walk(same).filter((f) => {
+        // revisions in the tag: 0 (CGB-CPU 0) and B are not modelled; C is (cgbRevision 'C'), D/E are (default 'D')
+        const why = /[\\/]sgb[\\/]/.test(f) ? 'SGB-only' : /-A\.gbc?$/.test(f) ? 'AGB-only' : /-cgb0?(?![\w]*[CDE])\w*\.gbc?$/.test(f) ? 'CGB-CPU 0 / B only (not modelled)' : null;
+        if (why) exclude(path.dirname(rel(f)), f, why);
+        return !why;
+    });
     const sameDirs = [...new Set(sameFiles.map((f) => path.dirname(rel(f))))].sort();
     for (const d of sameDirs) {
         suites.push([d, sameFiles.filter((f) => path.dirname(rel(f)) === d).map((f) => ({
-            key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 600, stopOnLdBB: true, clock: 'emulated' },
+            key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 600, stopOnLdBB: true, clock: 'emulated', cgbRevision: /-cgb0?B?C\.gbc?$/.test(f) ? 'C' : 'D' },
         }))]);
     }
 
@@ -200,10 +224,12 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             cs.push(refShot(sp, path.join(mooneyeCsp, 'manual-only', 'sprite_priority-dmg.png'), { key: 'mooneye-extra/manual-only/sprite_priority.gb@dmg', opts: { model: 'dmg', runFrames: 300 } }));
             cs.push(refShot(sp, path.join(mooneyeCsp, 'manual-only', 'sprite_priority-cgb.png'), { key: 'mooneye-extra/manual-only/sprite_priority.gb@cgb', opts: { model: 'cgb', runFrames: 300 } }));
         }
-        // mgb_oam_dma_halt_sprites: reference is a 3-grey image of an MGB; DMG shades 0xAA/0x55 map to its 0xB0/0x68.
+        // madness/mgb_oam_dma_halt_sprites: 'mgb' in the name = Game Boy Pocket only (Mooneye test naming) and the reference
+        // image is a capture of an MGB (3 greys 0xFFFFFF/0xB0B0B0/0x686868, not the DMG shades). The emulator has no MGB
+        // model and the DMG result is not specified, so this is excluded, not failed. (On DMG hardware we draw no sprite
+        // where the MGB capture has an 18 px sprite blob around x=80,y=42..47.)
         const mg = path.join(mooneyeCsp, 'madness', 'mgb_oam_dma_halt_sprites.gb');
-        if (hasPng(mg)) cs.push(refShot(mg, path.join(mooneyeCsp, 'madness', 'mgb_oam_dma_halt_sprites_expected.png'),
-            { key: 'mooneye-extra/madness/mgb_oam_dma_halt_sprites.gb@dmg', refMap: [[0xB0B0B0, 0xAAAAAA], [0x686868, 0x555555]], opts: { model: 'dmg', runFrames: 300 } }));
+        if (hasPng(mg)) exclude('mooneye-extra (screenshots)', 'mooneye-extra/madness/mgb_oam_dma_halt_sprites.gb@dmg', 'MGB only (no MGB model)');
         suites.push(['mooneye-extra (screenshots)', cs]);
     }
 
@@ -212,30 +238,47 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // Skipped directories: manual-only, madness (handled above), utils, logic-analysis (logic analyser captures).
     const wilbert = path.join(romsDir, 'mooneye-test-suite-wilbertpol');
     if (hasDir('mooneye-test-suite-wilbertpol')) {
-        const files = walk(wilbert).filter((f) => !/^mooneye-test-suite-wilbertpol\/(manual-only|madness|utils|logic-analysis)\//.test(rel(f)) && mooneyeApplicable(f));
+        const files = walk(wilbert).filter((f) => {
+            if (/^mooneye-test-suite-wilbertpol\/(manual-only|madness|utils|logic-analysis)\//.test(rel(f))) return false;
+            const why = mooneyeSkipReason(f);
+            if (why) { const r = rel(f).split('/'); exclude(`wilbertpol/${r.length > 3 ? r[1] + '/' + r[2] : r[1]}`, f, why); }
+            return !why;
+        });
         const dirs = new Set(files.map((f) => { const r = rel(f).split('/'); return r.length > 3 ? r[1] + '/' + r[2] : r[1]; }));
         for (const d of [...dirs].sort()) {
             const fs = files.filter((f) => { const r = rel(f).split('/'); return (r.length > 3 ? r[1] + '/' + r[2] : r[1]) === d; });
             suites.push([`wilbertpol/${d}`, fs.map((f) => ({
                 key: rel(f), file: f,
-                opts: { maxFrames: 600, stopOnED: true, model: /-(C|cgb)\.gb$/.test(f) ? 'cgb' : 'auto' },
+                opts: { maxFrames: 600, stopOnED: true, model: /-(C|cgb)\.gb$/.test(f) ? 'cgb' : dmgHardwareTest(f) ? 'dmg' : 'auto' },
             }))]);
         }
     }
 
     // --- GBMicrotest: HRAM 0xFF82 == 0x01 passes, 0xFF fails (only that byte counts). DMG-CPU-08 -> dmg. 6 frames
     // (the howto says 2 suffice); is_if_set_during_ime0 needs ~380 ms.
+    // Not every ROM of the collection is a self-checking test: the experiment / sweep ROMs (000-oam_lock, 001/002 vram
+    // locks, 004-tima_*, 007, 400-dma, 500, 80x-ppu-latch-*, audio_testbench, flood_vram, minimal, temp, ...) only leave
+    // their sampled value on screen (e.g. 000-oam_lock stores the OAM read to $8000 and loops; the README says
+    // tests show stripes/black) and never store to HRAM 0xFF82. They are detected from the ROM image: no
+    // `LDH ($82),A` (E0 82) and no `LD ($FF82),A` (EA 82 FF) anywhere -> excluded, not failed.
     if (hasDir('gbmicrotest')) {
-        const files = walk(path.join(romsDir, 'gbmicrotest'));
-        suites.push(['gbmicrotest', files.map((f) => ({
-            key: rel(f), file: f, opts: { model: 'dmg', hramResult: true, maxFrames: /is_if_set_during_ime0/.test(f) ? 40 : 6 },
-        }))]);
+        const cases = [];
+        for (const f of walk(path.join(romsDir, 'gbmicrotest'))) {
+            const b = readFileSync(f);
+            let writes = false;
+            for (let i = 0; i + 1 < b.length && !writes; i++) writes = (b[i] === 0xE0 && b[i + 1] === 0x82) || (b[i] === 0xEA && b[i + 1] === 0x82 && b[i + 2] === 0xFF);
+            if (!writes) { exclude('gbmicrotest', f, 'not self-checking (never writes HRAM 0xFF82)'); continue; }
+            cases.push({ key: rel(f), file: f, opts: { model: 'dmg', hramResult: true, maxFrames: /is_if_set_during_ime0/.test(f) ? 40 : 6 } });
+        }
+        suites.push(['gbmicrotest', cases]);
     }
 
     // --- AGE test roms: LD B,B when done; Fibonacci registers pass, or a screenshot per device when ROM-name.png
     // files exist. The device tags in the names (dmgC, cgbBCE, ncmBC: CGB in non-CGB mode) select the model:
-    // dmgC -> dmg; cgb/ncm with C -> CGB-C (cgbRevision 'C'); with E -> CGB-D (the emulator's other revision;
-    // CGB E is not modelled separately); B alone is not modelled and is skipped.
+    // dmgC -> dmg; cgb/ncm with C -> CGB-C (cgbRevision 'C', PPU and APU); with E (or D) -> CGB-E (cgbRevision 'E':
+    // PPU revision D, APU revision E); B is not modelled: a tag with B only would be excluded (none exists; B is
+    // always accompanied by C or E, and the C run covers B/C). Cases that exist only for E ('-cgbE', '-ncmE') are run
+    // on the E model; they are meaningful because the APU models E and PPU 'D' is the late revision (D/E timing).
     if (hasDir('age-test-roms')) {
         const age = path.join(romsDir, 'age-test-roms');
         const TAG = /^(dmgC|cgb[A-E]+|ncm[A-E]+)$/;
@@ -244,7 +287,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             const letters = tag.replace(/^(cgb|ncm)/, '');
             const out = [];
             if (letters.includes('C')) out.push({ model: 'cgb', rev: 'C', k: 'cgb-c' });
-            if (letters.includes('E') || letters.includes('D')) out.push({ model: 'cgb', rev: 'D', k: 'cgb-e' });
+            if (letters.includes('E') || letters.includes('D')) out.push({ model: 'cgb', rev: 'E', k: 'cgb-e' });
             return out;
         };
         const byDir = new Map();
@@ -255,6 +298,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             if (pngs.length) for (const n of pngs) items.push([n.slice(base.length + 1, -4), path.join(path.dirname(f), n)]);
             else for (const t of base.split('-').filter((p) => TAG.test(p))) items.push([t, null]);
             const cs = [];
+            for (const [tag] of items) if (!runsFor(tag).length) exclude('age-test-roms', `${rel(f)}@${tag}`, 'CGB revision not modelled');
             for (const [tag, ref] of items) for (const r of runsFor(tag)) {
                 cs.push({
                     key: `${rel(f)}@${r.k}`, file: f, ref: ref || undefined,
@@ -297,7 +341,12 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         const f = png('little-things-gb', 'tellinglys.gb');
         const inputs = [];
         let fr = 60;
-        for (const b of ['a', 'b', 'select', 'start', 'right', 'left', 'up', 'down']) { inputs.push([fr, b, true], [fr + 6, b, false]); fr += 15; }
+        // The ROM reads LY when the joypad interrupt fires; presses on exact frame boundaries would always land on the
+        // same LY ("Emulator fires joypad interrupt at same line each time"), so each press gets its own sub-frame offset.
+        for (const b of ['a', 'b', 'select', 'start', 'right', 'left', 'up', 'down']) {
+            const off = (((inputs.length / 2) + 1) * 0.6180339887) % 1;
+            inputs.push([fr + off, b, true], [fr + 6 + off, b, false]); fr += 15;
+        }
         for (const [model, refName] of [['dmg', 'tellinglys-dmg.png'], ['cgb', 'tellinglys-cgb.png']]) {
             if (existsSync(f) && existsSync(png('little-things-gb', refName))) {
                 misc.push(['little-things-gb', refShot(f, png('little-things-gb', refName), { key: `${rel(f)}@${model}`, opts: { model, runFrames: fr + 420, inputs } })]);
@@ -329,7 +378,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         const byDir = new Map();
         const mk = (f, model, extra) => ({
             key: `${rel(f)}${extra.png ? '#png' : ''}@${model}`, file: f, ...extra.rule,
-            opts: { model, cgbRevision: 'C', runFrames: 16, captureFrame: true, clock: 'emulated', audioProbe: extra.audio },
+            opts: { model, cgbRevision: process.env.GAMBATTE_REV || 'C', runFrames: 16, captureFrame: true, clock: 'emulated', audioProbe: extra.audio },
         });
         for (const f of gfiles) {
             const bn = path.basename(f).replace(/\.gbc?$/, '');
@@ -410,14 +459,27 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         const missing = Object.keys(baseline).filter((p) => !(p in results));
         if (missing.length) console.log(`NOTE: ${missing.length} baseline entries were not run this time${partial || defaultSubset ? ' (suite selection / GAMBATTE_STRIDE)' : ''}${missing.length <= 10 ? ': ' + missing.join(', ') : ''}`);
 
-        console.log('\n=== Summary (passed / total) ===');
+        // Excluded (not applicable) cases: not run, not in the totals; listed per group with the reason.
+        const exclPer = new Map();
+        const exclActive = excluded.filter((x) => wanted(x.group));
+        for (const x of exclActive) exclPer.set(x.group, (exclPer.get(x.group) || 0) + 1);
+        const groupsShown = [...new Set([...per.keys(), ...exclPer.keys()])].sort((a, b) => (per.has(a) ? 0 : 1) - (per.has(b) ? 0 : 1));
+        console.log('\n=== Summary (passed / total, excluded = not applicable to a modelled device, not counted) ===');
         let tp = 0, tt = 0;
-        for (const [n, [p, t]] of per) {
-            console.log(`  ${n.padEnd(40)} ${String(p).padStart(4)} / ${t}`);
+        for (const n of groupsShown) {
+            const [p, t] = per.get(n) || [0, 0];
+            const ex = exclPer.get(n);
+            console.log(`  ${n.padEnd(40)} ${String(p).padStart(4)} / ${t}${ex ? `   (+${ex} excluded)` : ''}`);
             tp += p; tt += t;
         }
         for (const s of SUITES) if (!existsSync(path.join(romsDir, s))) console.log(`  (${s}: not downloaded - run node tools/fetch-test-roms.mjs)`);
-        console.log(`  ${'TOTAL'.padEnd(40)} ${String(tp).padStart(4)} / ${tt}   (${((Date.now() - t0) / 1000).toFixed(0)} s wall)`);
+        console.log(`  ${'TOTAL'.padEnd(40)} ${String(tp).padStart(4)} / ${tt}   excluded (not applicable): ${exclActive.length}   (${((Date.now() - t0) / 1000).toFixed(0)} s wall)`);
+        if (exclActive.length) {
+            const byReason = new Map();
+            for (const x of exclActive) byReason.set(x.reason, (byReason.get(x.reason) || 0) + 1);
+            console.log('  excluded by reason: ' + [...byReason].map(([r, n]) => `${n} x ${r}`).join('; '));
+            if (VERBOSE) for (const x of exclActive) console.log(`    excluded ${x.key}  [${x.reason}]`);
+        }
         if (defaultSubset) console.log('  (Gambatte: only every ' + process.env.GAMBATTE_STRIDE + '-th case ran - GAMBATTE_STRIDE)');
 
         if (UPDATE) {
@@ -425,6 +487,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             // a partial / subset run must not drop the entries of the groups that did not run
             const keep = partial || defaultSubset ? baseline : {};
             for (const p of Object.keys({ ...keep, ...results }).sort()) out[p] = p in results ? results[p].status : keep[p];
+            for (const x of excluded) if (!(x.key in results)) delete out[x.key]; // excluded cases are not baseline entries
             writeFileSync(baselinePath, JSON.stringify(out, null, 2) + '\n');
             console.log(`\nBaseline rewritten: ${baselinePath}`);
             return;

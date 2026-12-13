@@ -465,6 +465,17 @@ export class APU {
         ch1.enabled = true;
         ch1.vol = 0;
         ch1.envRunning = false;
+        // The chime's last note: NR13=C1 NR14=87 (frequency 7C1, a duty step every 252 cycles); the
+        // duty position / step phase it has reached at the hand-over is a property of the boot ROM
+        // (measured by Gambatte ch1_init_pos_1..8 per hardware).
+        this.nr13 = 0xC1; this.nr14 = 0x87;
+        ch1.freq = 0x7C1;
+        // Frame sequencer step at the hand-over: the DMG boot ROM powers the APU on early and
+        // the number of DIV-APU events since then leaves the sequencer one step ahead of the
+        // CGB boot ROM's (measured: Gambatte ch2_init_env_counter_timing_2..4, reset_env_counter_timing_11).
+        this.fsStep = this.cgbMode ? 0 : 1;
+        ch1.dutyLatch = ch1.duty;
+        if (this.cgbMode) { ch1.dutyPos = 6; ch1.timer = 146; } else { ch1.dutyPos = 2; ch1.timer = 22; }
     }
 
     step(cycles) {
@@ -1065,7 +1076,7 @@ export class APU {
                     this.clk = 0;
                     this.clearRegisters(); // duty positions and wave sample buffer start at 0
                     this.fsStep = 0;       // next DIV-APU event is step 0 (but see fsSkip)
-                    this.fsSkip = this.fsTimer >= 4096; // DIV bit already set: the first event is skipped
+                    this.fsSkip = this.fsTimer + this.mLen >= 4096; // DIV bit already set (as of the end of this M-cycle): the first event is skipped
                 }
                 this.nr52 = val & 0x80;
                 break;
@@ -1233,7 +1244,6 @@ class PulseChannel {
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
         this.envExtra = false;
-        this.dutyLatch = this.duty;
         this.since = 1000;
         if (!wasEnabled) this.suppressed = true;
         this.timer = startTicks * APU_TICK;

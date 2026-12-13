@@ -8,20 +8,47 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22', '26']
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node-version }}
+
+      - name: Restore accuracy test ROMs
+        id: roms-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: tests/roms
+          key: roms-${{ runner.os }}-${{ hashFiles('tools/fetch-test-roms.mjs') }}
 
       - name: Fetch accuracy test ROMs
+        id: fetch-roms
+        if: steps.roms-restore.outputs.cache-hit != 'true'
         # ROM tests skip themselves when the ROMs are missing, so a failed download should not fail the job.
         continue-on-error: true
         run: node tools/fetch-test-roms.mjs
 
+      - name: Save accuracy test ROMs
+        # Only cache a complete download: a failed fetch leaves partial suites that would otherwise stick.
+        if: steps.roms-restore.outputs.cache-hit != 'true' && steps.fetch-roms.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: tests/roms
+          key: roms-${{ runner.os }}-${{ hashFiles('tools/fetch-test-roms.mjs') }}
+
       - name: Run tests
+        timeout-minutes: 15
         run: npm test

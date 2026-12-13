@@ -79,7 +79,8 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  *   in IO.setButton: a b select start right left up down), applied when that frame begins.
  * @param {'wall'|'emulated'} [opts.clock] MBC3 RTC clock source: 'wall' (default, Date.now) or 'emulated'
  *   (derived from the emulated cycle count, deterministic).
- * @param {'C'|'D'} [opts.cgbRevision] CPU-CGB revision modelled by the PPU (ppu.cgbRevision): 'D' (default) or 'C'.
+ * @param {'C'|'D'|'E'} [opts.cgbRevision] CPU-CGB revision: 'D' (default; PPU D, APU at its default E), 'C' (PPU and
+ *   APU revision C) or 'E' (PPU D, APU E). opts.apuRevision ('C'|'D'|'E') overrides the APU revision alone.
  * @param {Uint8Array} [opts.bootRom] run through this boot ROM (256 bytes DMG, 2304 bytes CGB): the machine cold-starts
  *   at PC=0 in power-on state (mmu.startBoot). Without it the post-boot register state is set directly.
  * @param {boolean} [opts.gba] CGB hardware as a Game Boy Advance (cpu.gbaMode); implied for Mooneye '-A' ROMs, which
@@ -90,7 +91,7 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  */
 export async function runRom(romPath, {
     maxFrames = 3600, model = 'auto', stopOnLdBB = false, stopOnED = false, hramResult = false, audioProbe = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
-    cgbRevision = 'D', accuracy = '', bootRom = null, gba = undefined,
+    cgbRevision = 'D', apuRevision = '', accuracy = '', bootRom = null, gba = undefined,
 } = {}) {
     const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
     console.log = console.warn = console.info = () => {};
@@ -116,7 +117,10 @@ export async function runRom(romPath, {
         if (model === 'cgb') mmu.cgbHardware = true;
         const cold = bootRom ? mmu.startBoot() : false; // cold start through the boot ROM, else the post-boot state
         cpu.reset(mmu.cgbHardware, mmu.cgbMode, cold); ppu.reset(cold); apu.reset(cold); io.reset(cold);
-        ppu.cgbRevision = cgbRevision;
+        // 'C' / 'D' select the PPU revision; the APU models C, D and E separately (its default is E). 'D' (the default)
+        // keeps the APU default, 'C' and 'E' set it explicitly ('E' = PPU revision D, which also covers CGB E).
+        ppu.cgbRevision = cgbRevision === 'C' ? 'C' : 'D';
+        if ('cgbRevision' in apu && (apuRevision || cgbRevision !== 'D')) apu.cgbRevision = apuRevision || cgbRevision;
         // ROM_ACCURACY=fast runs the whole suite with the fast line renderer (both must pass)
         ppu.accuracy = accuracy || process.env.ROM_ACCURACY || 'accurate';
         if (captureFrame) ppu.setDmgColors(GREY_DMG_COLORS);

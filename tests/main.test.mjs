@@ -93,7 +93,7 @@ test('page script initialises and wires the UI', () => {
     assert.equal(gb.romLoaded, false);
     assert.equal(gb.running, false);
     assert.equal(env.pendingFrames(), 0, 'nothing is scheduled before a ROM is loaded');
-    for (const id of ['rom-file', 'mobile-rom-file', 'game-selector', 'mobile-game-selector']) {
+    for (const id of ['rom-file', 'mobile-rom-file']) {
         assert.equal(env.el(id).listenerCount('change'), 1, id + ' change handler');
     }
     for (const id of ['btn-reset', 'btn-pause', 'btn-save', 'btn-load', 'btn-debug', 'btn-turbo', 'btn-copy',
@@ -178,7 +178,7 @@ test('CGB ROM (header flag 0x80): drag & drop loads it in CGB mode', async () =>
     assert.equal(gb.io.doubleSpeed, false);
 });
 
-test('ROM from the game list (URL) and from the mobile file input; load failures are reported', async () => {
+test('ROM from a URL and from the mobile file input; load failures are reported', async () => {
     const realFetch = globalThis.fetch;
     const rom = makeRom();
     globalThis.fetch = async (url) => {
@@ -186,26 +186,15 @@ test('ROM from the game list (URL) and from the mobile file input; load failures
         return { ok: true, arrayBuffer: async () => rom.buffer.slice(0) };
     };
     try {
-        for (const id of ['game-selector', 'mobile-game-selector']) {
-            const sel = env.el(id);
-            sel.value = 'roms/' + id + '.gb';
-            sel.dispatch('change');
-            await env.settle();
-            assert.equal(gb.romName, id + '.gb');
-            assert.equal(env.el('status-text').textContent, 'Running: ' + id + '.gb');
-        }
-        env.el('game-selector').value = 'roms/missing.gb';
-        env.el('game-selector').dispatch('change');
-        await env.settle();
+        await gb.loadROMFromUrl('roms/listed-a.gb');
+        assert.equal(gb.romName, 'listed-a.gb');
+        assert.equal(env.el('status-text').textContent, 'Running: listed-a.gb');
+        await gb.loadROMFromUrl('roms/missing.gb');
         assert.equal(env.el('status-text').textContent, 'Load Failed: roms/missing.gb');
         env.location.protocol = 'file:';
-        env.el('game-selector').dispatch('change');
-        await env.settle();
+        await gb.loadROMFromUrl('roms/missing.gb');
         assert.match(env.el('status-text').textContent, /No web server/);
         env.location.protocol = 'http:';
-        env.el('game-selector').value = ''; // empty selection: nothing happens
-        env.el('game-selector').dispatch('change');
-        await env.settle();
     } finally {
         if (realFetch) globalThis.fetch = realFetch; else delete globalThis.fetch;
     }
@@ -1181,9 +1170,7 @@ test('recent ROMs: only user-loaded files are kept; reopen without the file pick
     const realFetch = globalThis.fetch;
     globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => makeRom().buffer.slice(0) });
     try {
-        env.el('game-selector').value = 'roms/listed.gb';
-        env.el('game-selector').dispatch('change');
-        await env.settle();
+        await gb.loadROMFromUrl('roms/listed.gb');
     } finally {
         if (realFetch) globalThis.fetch = realFetch; else delete globalThis.fetch;
     }

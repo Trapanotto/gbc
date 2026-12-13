@@ -361,7 +361,7 @@ export class CPU {
     // The peripherals are brought to T_READ / T_WRITE of this M-cycle, the access
     // happens, and the rest of the M-cycle (MCYCLE - T_x, 0 while both are T4) is
     // left pending. While an OAM DMA copies bytes, an access to the bus it reads
-    // from reaches the DMA's address instead (MMU.dmaBusAddr()).
+    // from conflicts with it (MMU.dmaConflictRead() / dmaConflictWrite()).
     rd(addr) {
         this.pend += T_READ;
         const mmu = this.mmu;
@@ -370,8 +370,7 @@ export class CPU {
             this.sync();
             if ((addr >= 0xFF10 && addr < 0xFF40) || addr === 0xFF76 || addr === 0xFF77) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_READ);
-            const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
-            v = a === addr ? mmu.readByte(addr) : (a < 0 ? 0xFF : mmu.readByte(a));
+            v = mmu.dmaActive ? mmu.dmaConflictRead(addr) : mmu.readByte(addr);
         } else {
             v = mmu.readByte(addr);
         }
@@ -401,8 +400,7 @@ export class CPU {
             else this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
             else if (addr >= 0xFE00 && addr < 0xFF00 && this.ppu !== null) this.ppu.oamBug(OAMBUG_WRITE);
-            const a = mmu.dmaActive ? mmu.dmaBusAddr(addr) : addr;
-            if (a >= 0) mmu.writeByte(a, val);
+            if (mmu.dmaActive) mmu.dmaConflictWrite(addr, val); else mmu.writeByte(addr, val);
         } else {
             mmu.writeByte(addr, val);
         }
@@ -471,10 +469,18 @@ export class CPU {
                 this.pend += 4;
                 return this.endStep();
             }
-            // Any pending interrupt ends HALT (even with IME=0). The M-cycle that
-            // noticed it is the first of the dispatch (IME=1) or the opcode fetch
-            // of the next instruction (IME=0): leaving HALT costs no extra cycle.
+            // Any pending interrupt ends HALT (even with IME=0); the wake M-cycle is followed by
+            // the dispatch (IME=1) or the opcode fetch (IME=0). Waking costs one M-cycle more than
+            // noticing the interrupt outside HALT when the request was raised in the second half of
+            // the M-cycle before the sample (DMG; always on CGB): SameBoy GB_cpu_run (halted: 4
+            // T-cycles on CGB, 2 + sample + 2 on DMG), Gambatte Memory::event intevent_interrupts
+            // (cc += 4 * (isCgb() || cc - irqTime < 2)). The timer, the serial port and the joypad
+            // raise IF on the M-cycle edge (IO.updateTimers), i.e. in that second half, so they
+            // always pay it. The LCD sources (VBlank, STAT) do not here: the PPU's interrupt times
+            // are calibrated against a wake without the extra M-cycle (see the PPU notes), so
+            // applying the rule to them is left to that calibration (FITTED exclusion).
             this.special &= ~S_HALTED;
+            if ((pending & 0x03) === 0) this.pend += 4;
         }
 
         if (this.ime && pending !== 0) {
@@ -534,6 +540,9 @@ export class CPU {
         this.sp = sp;
         if (pending !== 0) {
             const bit = pending & -pending; // lowest set bit = highest priority
+            // A timer/serial request raised right after the acknowledge merges with it (IO.ackIrq;
+            // Gambatte Memory::ackIrq updates those sources a few cycles past the ack first).
+            if (this.io !== null) this.io.ackIrq(bit);
             mmu.io[0x0F] &= ~bit;
             // bit 1,2,4,8,16 -> vector 0x40,0x48,0x50,0x58,0x60
             this.pc = 0x40 + 8 * (31 - Math.clz32(bit));

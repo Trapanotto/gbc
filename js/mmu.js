@@ -150,6 +150,7 @@ export class MMU {
         this.hram = new Uint8Array(127);
         this.io = new Uint8Array(128);
         this.oam = new Uint8Array(160);
+        this.extraOam = new Uint8Array(0x48); // CGB-C RAM in the unusable area FEA0-FEFF (extraOamIndex)
 
         this.opri = 0; // FF6C Object Priority Mode
         this.ie = 0;
@@ -268,6 +269,7 @@ export class MMU {
         // Clear memory to prevent artifacts from previous games
         this.vram.fill(0);
         this.oam.fill(0);
+        this.extraOam.fill(0);
         this.wram.fill(0);
         this.hram.fill(0);
         this.io.fill(0);
@@ -427,18 +429,32 @@ export class MMU {
             if (addr < 0xF000) return this.wram[addr - 0xE000];
             return this.wram[this.wramOffset + addr - 0x2000];
         }
-        if (addr < 0xFEA0) {
-            if (this.dmaActive || (this.ppuBlocks && this.ppu.oamBlocked())) return 0xFF;
-            return this.oam[addr - 0xFE00];
-        }
         if (addr < 0xFF00) {
-            // Unusable area: 0 on DMG, repeating high-nibble pattern on CGB
-            return this.cgbHardware ? (addr & 0xF0) | ((addr >> 4) & 0x0F) : 0;
+            // OAM and the unusable area FEA0-FEFF answer like OAM: FF while an OAM DMA owns it
+            // or the PPU blocks it (Gambatte Memory::nontrivial_read; SameBoy read_high_memory;
+            // Gambatte oamdma_src*_busypopFE9F / busypopFEFF on DMG-08 and CGB-04C).
+            if (this.dmaActive || (this.ppuBlocks && this.ppu.oamBlocked())) return 0xFF;
+            if (addr < 0xFEA0) return this.oam[addr - 0xFE00];
+            return this.readUnusable(addr);
         }
         if (addr < 0xFF80) return this.readIO(addr);
         if (addr < 0xFFFF) return this.hram[addr - 0xFF80];
         if (addr === 0xFFFF) return this.ie;
         return 0;
+    }
+
+    // Unusable area FEA0-FEFF (when OAM is accessible). DMG: reads 00, writes do nothing. CGB
+    // revision C (and older): 24 bytes of RAM, address bits 3-4 ignored (Gambatte ioamhram_[p & 0xE7]
+    // on its CGB-04C; SameBoy GB_read_oam / write_oam for CGB 0-C). Later revisions (D/E, modelled
+    // as E here): no storage, reads give the high nibble twice (SameBoy CGB_E / AGB).
+    extraOamIndex(addr) {
+        return this.cgbHardware && this.ppu !== null && this.ppu.cgbRevision === 'C' ? (addr & 0xE7) - 0xA0 : -1;
+    }
+
+    readUnusable(addr) {
+        if (!this.cgbHardware) return 0;
+        const i = this.extraOamIndex(addr);
+        return i >= 0 ? this.extraOam[i] : (addr & 0xF0) | ((addr >> 4) & 0x0F);
     }
 
     /** 4000-7FFF read that fell outside the ROM image: open bus, or a mapper window (MBC6 flash). */
@@ -528,12 +544,12 @@ export class MMU {
             else this.wram[this.wramOffset + addr - 0x2000] = val;
             return;
         }
-        if (addr < 0xFEA0) {
+        if (addr < 0xFF00) {
             if (this.dmaActive || (this.ppuBlocks && this.ppu.oamWriteBlocked())) return;
-            this.oam[addr - 0xFE00] = val;
+            if (addr < 0xFEA0) this.oam[addr - 0xFE00] = val;
+            else if (this.extraOamIndex(addr) >= 0) this.extraOam[this.extraOamIndex(addr)] = val;
             return;
         }
-        if (addr < 0xFF00) return;
         if (addr < 0xFF80) { this.writeIO(addr, val); return; }
         if (addr < 0xFFFF) { this.hram[addr - 0xFF80] = val; return; }
         if (addr === 0xFFFF) this.ie = val;
@@ -978,6 +994,43 @@ export class MMU {
         return last >= 0xE000 ? last - 0x2000 : last;
     }
 
+    // CPU write during an OAM DMA. A write that conflicts with the DMA (dmaBusAddr) never
+    // reaches its address: the CPU drives its data onto the bus the DMA is copying from, so the
+    // byte the DMA writes to OAM in this M-cycle becomes the CPU's (Gambatte memory.cpp
+    // nontrivial_write, verified by its oamdma_src*_busypush* hardware tests on DMG-08 / CGB-04C):
+    //  - DMG: OAM gets the CPU's byte; with a WRAM source (C0-FF) the two drivers AND.
+    //  - CGB, write below C000: OAM gets the CPU's byte, 00 with a VRAM source.
+    //  - CGB, write to C000-FDFF while the DMA reads the cartridge, VRAM or E0-FF: the WRAM bus is
+    //    free, but the address bits come from the DMA: the byte lands in WRAM at the DMA source's
+    //    bit 12 (bank 0 or the switchable bank) | the CPU address's low 12 bits. With a WRAM
+    //    source the write is lost.
+    //  - CGB, cartridge-bus write while the DMA reads E000+ (dmaBusAddr -1): OAM gets the byte.
+    dmaConflictWrite(addr, val) {
+        const a = this.dmaBusAddr(addr);
+        if (a === addr) { this.writeByte(addr, val); return; }
+        if (a < 0) { this.oam[this.dmaIndex - 1] = val; return; } // CGB, cartridge bus while the DMA reads E000+
+        const pos = this.dmaIndex - 1;
+        const srcHi = this.dmaSrc >> 8;
+        if (this.cgbHardware) {
+            if (addr < 0xC000) this.oam[pos] = (srcHi >= 0x80 && srcHi < 0xA0) ? 0 : val;
+            else if (!(srcHi >= 0xC0 && srcHi < 0xE0)) this.writeByte(a, val);
+        } else {
+            this.oam[pos] = srcHi >= 0xC0 ? this.oam[pos] & val : val;
+        }
+    }
+
+    // CPU read during an OAM DMA: dmaBusAddr's address. On CGB a conflicting read of the VRAM bus
+    // also clears the byte the DMA writes to OAM in this M-cycle (Gambatte memory.cpp
+    // nontrivial_read; oamdma_src8000_busypop9FFF / busyread8000 on CGB-04C).
+    dmaConflictRead(addr) {
+        const a = this.dmaBusAddr(addr);
+        if (a === addr) return this.readByte(addr);
+        if (a < 0) return this.oam[this.dmaIndex - 1]; // CGB, cartridge bus while the DMA reads E000+: its FF
+        const v = this.readByte(a);
+        if (this.cgbHardware && addr >= 0x8000 && addr < 0xA000) this.oam[this.dmaIndex - 1] = 0;
+        return v;
+    }
+
     resetDma() {
         this.dmaState = 0;
         this.dmaStart = 0;
@@ -1011,7 +1064,9 @@ export class MMU {
             if (i < 160) {
                 let src = this.dmaSrc + i;
                 if (src >= 0xE000) src -= 0x2000;
-                this.oam[i] = this.readByte(src);
+                // E000-FFFF: the echo of WRAM on DMG; on CGB nothing answers and the DMA copies FF
+                // (Gambatte oam_dma_src_invalid, oamdma_srcE000..FF00_* on CGB-04C).
+                this.oam[i] = this.cgbHardware && this.dmaSrc >= 0xE000 ? 0xFF : this.readByte(src);
                 this.dmaIndex = i + 1;
             } else {
                 this.dmaActive = false; // released one M-cycle after the last byte
@@ -1166,6 +1221,7 @@ export class MMU {
             hram: u8ToB64(this.hram),
             io: u8ToB64(this.io),
             oam: u8ToB64(this.oam),
+            extraOam: u8ToB64(this.extraOam),
             ie: this.ie,
             bootRomActive: this.bootRomActive,
             opri: this.opri,
@@ -1236,6 +1292,7 @@ export class MMU {
         copyInto(this.hram, decodeBytes(data.hram));
         copyInto(this.io, decodeBytes(data.io));
         copyInto(this.oam, decodeBytes(data.oam));
+        copyInto(this.extraOam, decodeBytes(data.extraOam));
 
         this.ie = d(data.ie, 0);
         this.bootRomActive = !!data.bootRomActive && this.bootRom !== null;

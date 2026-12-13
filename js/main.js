@@ -170,27 +170,6 @@ class Gameboy {
 
         // Turbo / rewind / pause / quick save keys come from the bindings (io.input.onAction)
 
-        const gameSelector = document.getElementById('game-selector');
-        if (gameSelector) {
-            gameSelector.addEventListener('change', async (e) => {
-                const romName = e.target.value;
-                if (romName) {
-                    await this.loadROMFromUrl(romName);
-                }
-            });
-        }
-
-        // Mobile ROM selection
-        const mobileGameSelector = document.getElementById('mobile-game-selector');
-        if (mobileGameSelector) {
-            mobileGameSelector.addEventListener('change', async (e) => {
-                const romName = e.target.value;
-                if (romName) {
-                    await this.loadROMFromUrl(romName);
-                }
-            });
-        }
-
         const mobileFileInput = document.getElementById('mobile-rom-file');
         if (mobileFileInput) {
             mobileFileInput.addEventListener('change', (e) => this.loadROM(e.target.files[0]));

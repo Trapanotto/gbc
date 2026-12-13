@@ -21,15 +21,6 @@
     <div class="main-layout">
         <!-- Mobile ROM Selection Header -->
         <div class="mobile-header">
-            <select id="mobile-game-selector" class="game-select mobile">
-                <option value="" disabled selected>Choose Game</option>
-                <option value="tetris.gb">Tetris</option>
-                <option value="supermarioland.gb">Super Mario Land DX</option>
-                <option value="supermarioland2.gb">Super Mario Land 2 DX</option>
-                <option value="supermarioland3.gb">Wario Land: Super Mario Land 3</option>
-                <option value="pokemonrot.gb">Pokémon Rot</option>
-                <option value="zeldadx.gbc">Zelda: Link’s Awakening DX</option>
-            </select>
             <label for="mobile-rom-file" class="file-btn mobile">📂 LOAD</label>
             <input type="file" id="mobile-rom-file" accept=".gb,.gbc,.rom" style="display:none;">
             <button id="btn-menu-mobile" class="file-btn mobile menu-btn-mobile" aria-label="Open menu: save states, recent ROMs, settings">MENU</button>
@@ -50,19 +41,6 @@
         <div class="sidebar-column">
             <div class="header-section">
                 <h1 class="logo">TrapanottoGBC</h1>
-            </div>
-
-            <div class="system-controls">
-                <label class="section-label">GAMES</label>
-                <select id="game-selector" class="game-select">
-                    <option value="" disabled selected>Select a Game</option>
-                    <option value="tetris.gb">Tetris</option>
-                    <option value="supermarioland.gb">Super Mario Land DX</option>
-                    <option value="supermarioland2.gb">Super Mario Land 2 DX</option>
-                    <option value="supermarioland3.gb">Wario Land: Super Mario Land 3</option>
-                    <option value="pokemonrot.gb">Pokémon Rot</option>
-                    <option value="zeldadx.gbc">The Legend of Zelda: Link’s Awakening DX</option>
-                </select>
             </div>
 
             <div class="load-wrapper">

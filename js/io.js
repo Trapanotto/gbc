@@ -13,9 +13,11 @@ const TAC_BIT = [9, 3, 5, 7];
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
 const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
+const ACK_WINDOW = 8;   // T-cycles after the interrupt acknowledge in which a request of the same timer/serial source is merged with it (+4 on CGB)
 const MCYCLE = 4;       // T-cycles per CPU M-cycle
 const RELOAD_DELAY = 4; // T-cycles from a TIMA overflow to the TMA reload + interrupt (one M-cycle)
 const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div)
+const CGB_NATIVE_BOOT_DIV = 0x1EA0; // same, for a CGB-flagged cartridge (the compat-mode palette setup is skipped): Gambatte initstate.cpp (cycleCounter 0x102A0 - divLastUpdate -0x1C00), div/start_inc_*_cgb04c
 const CGB_BOOT_DIV = 0x2678; // same, after the CGB boot ROM (mooneye boot_div-cgbABCDE; 0x2678..0x267B all satisfy it)
 
 const BUTTON_NAMES = ['right', 'left', 'up', 'down', 'a', 'b', 'select', 'start'];
@@ -64,6 +66,11 @@ export class IO {
         this.serialCycles = 0;  // T-cycles left in a running transfer (0 = none; external clock only with a link partner)
         this.serialRx = -1;     // byte the link partner delivered for the running transfer (-1: none)
         this.serialStall = 0;   // 1: internal-clock transfer past its last bit, waiting for the partner's reply
+        // Interrupt requests of the timer / serial port that the CPU's interrupt acknowledge swallows (ackIrq)
+        this.ackTimer = false;
+        this.ackSerial = false;
+        this.serialClock = false; // serial master clock (SameBoy serial_master_clock): flips on every falling edge of divider bit 7 (bit 2 with the CGB fast clock)
+        this.serialBits = 0;    // bit clocks of the running internal-clock transfer already shifted into SB (0..8)
         this.onSerialByte = null; // (byte) => void, called when a transfer starts being clocked out
         this.serialIn = null;     // () => byte shifted in; null = no partner (0xFF)
         this.link = null;         // LinkPort (js/link.js) while a link cable is plugged in; null = no cable
@@ -277,15 +284,17 @@ export class IO {
     }
 
     reset() {
+        this.ackTimer = this.ackSerial = false;
         if (this.mmu.bootRomActive) {
             // Power-on: system counter, timer and IF clear, P1 reads CF, serial idle
             this.joypadState = 0xCF;
             this.divCounter = 0;
+            this.serialClock = false;
             if (this.mmu.apu) this.mmu.apu.fsTimer = 0;
             this.tima = 0; this.tma = 0; this.tac = 0;
             this.reloadDelay = 0; this.reloadedAgo = -1;
             this.sb = 0; this.sc = 0;
-            this.serialCycles = 0; this.serialRx = -1; this.serialStall = 0;
+            this.serialCycles = 0; this.serialRx = -1; this.serialStall = 0; this.serialBits = 0;
             this.mmu.io[0x0F] = 0;
             if (this.link !== null) this.link.resync();
             this.prepareSpeedSwitch = false;
@@ -296,7 +305,8 @@ export class IO {
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
-        this.divCounter = this.cgbHardware ? CGB_BOOT_DIV : DMG_BOOT_DIV;
+        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) : DMG_BOOT_DIV;
+        this.serialClock = (this.divCounter & 0x100) !== 0; // flipped at each bit-7 fall since power-on, nothing else touched it
         if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;
         this.tma = 0;
@@ -308,6 +318,7 @@ export class IO {
         this.serialCycles = 0;
         this.serialRx = -1;
         this.serialStall = 0;
+        this.serialBits = 0;
         if (this.link !== null) this.link.resync();
         this.prepareSpeedSwitch = false;
         this.doubleSpeed = false;
@@ -402,9 +413,12 @@ export class IO {
     // The serial bit clock (internal clock) is another counter bit: a running transfer
     // is re-timed onto the restarted counter (a set bit falling to 0 is one bit clock).
     resetDiv() {
+        this.ackTimer = false;
         if (this.timerSignal()) this.incrementTima();
-        this.retimeSerial();
+        this.syncSb();
+        if ((this.divCounter & this.serialMask()) !== 0) this.serialMasterEdge(); // bit 7 (2) falls
         this.divCounter = 0;
+        if (this.serialCycles > 0 && this.serialStall === 0 && (this.sc & 0x81) === 0x81 && this.link === null) this.serialCycles = this.serialEnd(8 - this.serialBits);
         // The APU frame sequencer is clocked by a falling edge of a DIV bit
         const cpu = this.cpu;
         if (cpu && cpu.apu) { cpu.flushApu(); cpu.apu.divReset(); }
@@ -434,6 +448,8 @@ export class IO {
         if (this.reloadedAgo >= 0) this.reloadedAgo = this.reloadedAgo + cycles > 8 ? -1 : this.reloadedAgo + cycles;
         const old = this.divCounter;
         this.divCounter = (old + cycles) & 0xFFFF;
+        const sh = (this.sc & 0x02) !== 0 && this.mmu.cgbMode ? 3 : 8; // falling edges of divider bit 2 / 7 pass multiples of 8 / 256
+        if ((((old + cycles) >> sh) - (old >> sh)) & 1) this.serialClock = !this.serialClock;
         if (this.serialCycles > 0) this.advanceSerial(cycles);
         if (this.link !== null) this.link.advance(cycles); // link partner's request waiting for SC=$80
         if (this.reloadDelay > 0 || (this.tac & 0x04) !== 0) this.timerAdvance(old, cycles);
@@ -448,7 +464,7 @@ export class IO {
             this.reloadDelay = 0;
             this.tima = this.tma;
             this.reloadedAgo = cycles - pos;
-            this.mmu.io[0x0F] |= 0x04;
+            if (this.ackTimer) this.ackTimer = false; else this.mmu.io[0x0F] |= 0x04;
         }
         if ((this.tac & 0x04) === 0) return;
 
@@ -468,7 +484,7 @@ export class IO {
                 if (reloadAt > cycles) { this.reloadDelay = reloadAt - cycles; return; }
                 this.tima = this.tma;
                 this.reloadedAgo = cycles - reloadAt;
-                this.mmu.io[0x0F] |= 0x04;
+                if (this.ackTimer) this.ackTimer = false; else this.mmu.io[0x0F] |= 0x04;
                 e += period; // the next edge is >= 16 cycles later, i.e. after the reload
             } else {
                 this.tima++;
@@ -485,16 +501,18 @@ export class IO {
     writeSC(val) {
         const cgb = this.cgb;
         const old = this.sc;
+        // SameBoy (GB_IO_SC write): the bit counter restarts, and a master clock that is high
+        // is forced through its edge (it shifts a running transfer once more) before SC changes.
+        this.syncSb();
+        this.serialBits = 0;
+        if (this.serialClock) this.serialMasterEdge();
         this.sc = val & (cgb ? 0x83 : 0x81);
         if ((this.sc & 0x81) === 0x81) {
             // Internal clock: the byte in SB starts being shifted out. The serial clock is
             // derived from the divider (bit 8, or bit 3 for the CGB fast clock): the transfer
             // ends on its 8th falling edge, so it is up to one bit period shorter than 8 bits.
             const fast = cgb && (this.sc & 0x02) !== 0;
-            const total = fast ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL;
-            // 8 bit clocks = 8 falling edges of counter bit 8 (bit 3 fast): the first one is
-            // the next time the counter reaches a multiple of the bit period.
-            this.serialCycles = total - (this.divCounter & ((total >> 3) - 1));
+            this.serialCycles = this.serialEnd(8 - this.serialBits);
             this.serialRx = -1;
             this.serialStall = 0;
             if (this.onSerialByte) this.onSerialByte(this.sb);
@@ -506,21 +524,47 @@ export class IO {
                 this.serialCycles = 0;
                 this.serialRx = -1;
                 this.serialStall = 0;
+                this.serialBits = 0;
             }
             if (this.link !== null) this.link.scChanged();
         }
     }
 
-    // DIV write / STOP during an internal-clock transfer: the bit clocks still to come
-    // follow the restarted counter (call before clearing it).
-    retimeSerial() {
-        // (Not with a link cable: js/link.js schedules the exchange from the start time.)
+    // Divider bit that clocks the serial port: bit 7 (bit 2 with the CGB fast clock). The master clock
+    // flips on each of its falling edges and a bit is shifted when it goes low, i.e. every 512 (16)
+    // cycles. (SameBoy GB_serial_master_edge / GB_set_internal_div_counter; Gambatte serial end =
+    // counter-aligned-to-256 + 0x1000, memory.cpp case 0x02.)
+    serialMask() { return this.cgb && (this.sc & 0x02) !== 0 ? 0x04 : 0x80; }
+
+    // T-cycles from now until the `n`-th bit shift of an internal-clock transfer.
+    serialEnd(n) {
+        const half = (this.serialMask() << 1) >> 0; // distance between falling edges: 256 or 8
+        const toEdge = half - (this.divCounter & (half - 1));
+        return toEdge + (this.serialClock ? 0 : half) + (n - 1) * 2 * half;
+    }
+
+    // The master clock edge: a bit is shifted when the clock goes low during a running transfer
+    // (the 8th raises the interrupt).
+    serialMasterEdge() {
+        this.serialClock = !this.serialClock;
+        if (this.serialClock || (this.sc & 0x81) !== 0x81 || this.link !== null) return;
+        this.sb = ((this.sb << 1) | 1) & 0xFF;
+        if (++this.serialBits === 8) {
+            this.serialBits = 0;
+            this.serialCycles = 0;
+            this.sc &= 0x7F;
+            this.mmu.io[0x0F] |= 0x08;
+        }
+    }
+
+    // SB shifts left once per serial bit clock (SameBoy advance_serial; Gambatte serial/start_wait_read_sb:
+    // a read between the 7th and 8th clock sees 7F). Without a link partner the bits shifted in are 1.
+    // Computed lazily from the clocks still to come, since the 8th falls at serialCycles.
+    syncSb() {
         if (this.serialCycles <= 0 || this.serialStall !== 0 || (this.sc & 0x81) !== 0x81 || this.link !== null) return;
-        const period = (this.cgb && (this.sc & 0x02) !== 0 ? SERIAL_CYCLES_FAST : SERIAL_CYCLES_NORMAL) >> 3;
-        let edges = Math.ceil(this.serialCycles / period);       // falling edges still due
-        if (this.divCounter & (period >> 1)) edges--;            // the reset itself is one
-        if (edges > 0) this.serialCycles = edges * period;
-        else this.advanceSerial(this.serialCycles);              // that was the last bit
+        const period = this.serialMask() << 2; // 512 or 16
+        const done = 8 - Math.ceil(this.serialCycles / period);
+        while (this.serialBits < done) { this.sb = ((this.sb << 1) | 1) & 0xFF; this.serialBits++; }
     }
 
     advanceSerial(cycles) {
@@ -539,9 +583,10 @@ export class IO {
         this.serialCycles = 0;
         this.serialRx = -1;
         this.serialStall = 0;
+        this.serialBits = 0;
         this.sb = rx >= 0 ? rx : (this.serialIn ? (this.serialIn() & 0xFF) : 0xFF);
         this.sc &= 0x7F;
-        this.mmu.io[0x0F] |= 0x08;
+        if (this.ackSerial) this.ackSerial = false; else this.mmu.io[0x0F] |= 0x08;
         if (this.link !== null) this.link.transferDone(timedOut);
     }
 
@@ -565,6 +610,31 @@ export class IO {
         return n;
     }
 
+    // The CPU is acknowledging interrupt `bit` (clearing it in IF as the dispatch's last act; call it
+    // just before the clear). A request of the same source that is raised within the next ACK_WINDOW
+    // T-cycles (one M-cycle more on CGB) is merged with the acknowledged one: Gambatte Memory::ackIrq
+    // runs the serial and timer events slightly ahead of the clear (cc + 3 + cgb / cc + 2 + cgb in its
+    // clock). The window here is measured from the CPU's clear point and bracketed by Gambatte
+    // tima/tc00_irq_late_retrigger_{1,2,3,ds_1,ds_2} and serial/start_wait_trigger_int8_read_if_*
+    // (it does not shrink in double speed).
+    ackIrq(bit) {
+        this.ackTimer = this.ackSerial = false;
+        const w = ACK_WINDOW + (this.cgbHardware ? MCYCLE : 0);
+        if (bit === 0x04) {
+            this.ackTimer = this.timerIrqIn() <= w;
+        } else if (bit === 0x08) {
+            this.ackSerial = this.serialCycles > 0 && this.serialCycles <= w && this.serialStall === 0 && (this.sc & 0x81) === 0x81;
+        }
+    }
+
+    // T-cycles until the timer next requests its interrupt (NEVER when none is in sight).
+    timerIrqIn() {
+        if (this.reloadDelay > 0) return this.reloadDelay;
+        if ((this.tac & 0x04) === 0 || this.tima !== 0xFF) return NEVER;
+        const period = 2 << TAC_BIT[this.tac & 3];
+        return period - (this.divCounter & (period - 1)) + RELOAD_DELAY;
+    }
+
     readByte(addr) {
         switch (addr) {
             case 0xFF00: return this.readJoypad();
@@ -574,7 +644,7 @@ export class IO {
             case 0xFF07: return this.tac | 0xF8;
             case 0xFF4D: // KEY1
                 return (this.doubleSpeed ? 0x80 : 0x00) | (this.prepareSpeedSwitch ? 0x01 : 0x00) | 0x7E;
-            case 0xFF01: return this.sb;
+            case 0xFF01: this.syncSb(); return this.sb;
             case 0xFF02: return this.sc | (this.cgb ? 0x7C : 0x7E);
         }
         return 0xFF;
@@ -584,9 +654,10 @@ export class IO {
         switch (addr) {
             case 0xFF00: this.writeJoypad(val); return;
             case 0xFF04: this.resetDiv(); return;
-            case 0xFF01: this.sb = val & 0xFF; return;
+            case 0xFF01: this.syncSb(); this.sb = val & 0xFF; return;
             case 0xFF02: this.writeSC(val); return;
             case 0xFF05:
+                this.ackTimer = false;
                 if (this.inReloadCycle()) return; // cycle B: TMA wins
                 this.tima = val & 0xFF;
                 this.reloadDelay = 0; // cycle A: cancels the pending reload and its interrupt
@@ -595,7 +666,7 @@ export class IO {
                 this.tma = val & 0xFF;
                 if (this.inReloadCycle()) this.tima = this.tma; // cycle B: the new TMA goes through
                 return;
-            case 0xFF07: this.writeTac(val); return;
+            case 0xFF07: this.ackTimer = false; this.writeTac(val); return;
             case 0xFF4D: // KEY1
                 this.prepareSpeedSwitch = (val & 0x01) !== 0;
                 return;
@@ -618,7 +689,11 @@ export class IO {
             sc: this.sc,
             serialCycles: this.serialCycles,
             serialRx: this.serialRx,
-            serialStall: this.serialStall
+            serialStall: this.serialStall,
+            serialBits: this.serialBits,
+            ackTimer: this.ackTimer,
+            ackSerial: this.ackSerial,
+            serialClock: this.serialClock
         };
     }
 
@@ -641,6 +716,10 @@ export class IO {
         // Link cable state (absent in older states: nothing in flight)
         this.serialRx = Number.isInteger(data.serialRx) && data.serialRx >= 0 && data.serialRx <= 0xFF ? data.serialRx : -1;
         this.serialStall = data.serialStall ? 1 : 0;
+        this.serialBits = Math.min(8, Math.max(0, data.serialBits | 0));
+        this.ackTimer = !!data.ackTimer;
+        this.ackSerial = !!data.ackSerial;
+        this.serialClock = typeof data.serialClock === 'boolean' ? data.serialClock : (this.divCounter & 0x100) !== 0;
         if (this.link !== null) this.link.resync(); // re-requests a reply still awaited, or gives up
         else if (this.serialStall !== 0 && this.serialRx < 0 && this.serialCycles > 1) this.serialCycles = 1; // no partner: 0xFF now
     }

@@ -105,14 +105,20 @@ const CGB_2X_LCD_ON_DOTS = 2;
 // the mode-2 interrupt, so this is a mode-0-only effect. Relative to LCD-on, mode 0 comes 2
 // dots early in both speeds (single: this; double: CGB_2X_LCD_ON_DOTS moves everything).
 const CGB_MODE0_EARLY = 2;
-// LY reads 153 only for this many dots of line 153, then 0.
-const LY153_DOTS = 4;
 const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
-// LY reads the next line number this many dots before the end of HBlank.
+// LY reads the next line number this many dots before the next line's mode 2 (in HBlank) or the
+// next VBlank line starts (SameBoy display.c: every line, lines 144-153 included, writes LY a few
+// dots before its mode 2 / its LY=LYC comparison; wilbertpol ly143_144_145, vblank_if_timing).
 const LY_EARLY_DOTS = 4;
 // Line 0 (after VBlank): the mode 2 STAT request comes this many dots into the line rather
 // than at its start as on lines 1-143, while its time relative to VBlank stays the same
 // (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
+// FITTED: hardware measurements of STAT (wilbertpol ly00_mode2_3/ly00_mode3_0, gbmicrotest
+// poweron_stat_*) put line 0's mode changes where every other line has them, and SameBoy's
+// line 0 differs from the others only by its mode-2 interrupt coming 1 dot later; but with the
+// pipeline at its normal place (0 here) 187 suite ROMs fail (Mealybug and Gambatte rasters timed
+// from the line-0 mode-2 interrupt, CGB HDMA on line 0), and delaying only the interrupt by 1-4
+// dots fails intr_1_2_timing and Gambatte ly0 m2irq. STAT reads do not follow it (readByte).
 const LINE0_EARLY = 4;
 // ---- Mode 3 dot model (see runLine) ----------------------------------------
 // A dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
@@ -345,7 +351,11 @@ export class PPU {
         this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
         this.mode3Len = MODE3_MIN; // length of the current line's mode 3
         this.winTriggered = false; // window drawn on the current line
-        this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
+        this.lyWrapped = false;    // line 153 once LY reads 0 (see run153)
+        this.l153 = 3;             // line-153 steps done (3: none pending; see run153)
+        this.lyCmp = -2;           // line compared with LYC if not LY (see updateLycFlag)
+        this.l0m0 = false;         // DMG line 0: mode 0 not visible yet (see line0Lag)
+        this.skipFrame = false;    // first frame after LCD on: not shown (blankFirstFrame)
         this.lcdOnLine = false;    // first line after LCD turn-on (pseudo mode 0)
         // Renderer: 'accurate' (dot-stepped state machine for every line) or 'fast' (whole-line
         // renderer, see the header). Host setting: saved in states for reference, not restored
@@ -426,6 +436,7 @@ export class PPU {
         this.linePending = false;
         this.winTriggered = false;
         this.lyWrapped = false;
+        this.l153 = 3; this.lyCmp = -2; this.skipFrame = false; this.l0m0 = false;
         this.lcdOnLine = false;
         this.spCount = 0;
         this.scanIdx = 0;
@@ -433,6 +444,11 @@ export class PPU {
         this.statLine = false;
         this.earlyOamIrq = false;
         this.hblankExtra = 0;
+        // Not modelled yet: the DMG boot ROM hands over in line 153 (LY already 0), 57..60 dots
+        // before line 0's OAM scan (gbmicrotest poweron_*: all 61 PPU ones pass there, none at 56
+        // or 61). Starting there passes ~36 more suite ROMs but fails 8 gbmicrotest
+        // hblank_int_scx{1,2,5,6}_if_d/_nops_a, which then show the DMG mode-0 interrupt 2 dots
+        // late for SCX = 1, 2, 5, 6 (see the report); so the PPU still starts at line 0's mode 2.
         this.updateLycFlag();
         this.updateStatLine(false);
 
@@ -479,6 +495,7 @@ export class PPU {
         this.linePending = false;
         this.winTriggered = false;
         this.lyWrapped = false;
+        this.l153 = 3; this.lyCmp = -2; this.skipFrame = false; this.l0m0 = false;
         this.lcdOnLine = false;
         this.spCount = 0;
         this.scanIdx = 0;
@@ -582,7 +599,22 @@ export class PPU {
         switch (addr) {
             case 0xFF40: return this.lcdc;
             case 0xFF41:
-                if (this.inLyEarly()) return (this.stat & ~0x04) | 0x80; // LY=LYC flag is 0 while LY changes
+                if (this.inLyEarly() && this.lycClearsEarly()) return (this.stat & ~0x04) | 0x80;
+                // DMG, last dots of line 153 (line 0 has begun, its OAM scan not yet): STAT reads
+                // mode 0 (SameBoy display.c, line 0: STAT &= ~3 on DMG only; wilbertpol
+                // ly00_mode1_0-GS, ly00_mode0_2-GS; gbmicrotest poweron_stat_006).
+                if (this.mode === 1 && this.lyWrapped && !this.mmu.cgbHardware && (this.lcdc & 0x80) &&
+                    this.cycles >= LINE_DOTS - LY_EARLY_DOTS) return (this.stat & ~0x03) | 0x80;
+                // Line 0: STAT keeps the timeline of every other line (mode 2 for 80 dots from its
+                // start, then mode 3; wilbertpol ly00_mode2_3 / ly00_mode3_0, measured from the
+                // LY=153 change; gbmicrotest line_153_lyc0_stat_timing_h/j), although the pipeline
+                // runs LINE0_EARLY dots ahead of it (see LINE0_EARLY). So STAT reads the previous
+                // mode for the first LINE0_EARLY dots of mode 3 and, on the DMG, of mode 0 (the CGB
+                // mode-0 change is pinned by Gambatte gdma_cycles_* / window late_wy_* on line 0).
+                if (this.hblankExtra && this.cycles < LINE0_EARLY && (this.lcdc & 0x80)) {
+                    if (this.mode === 3) return (this.stat & ~0x03) | 0x82;
+                    if (this.l0m0 && this.mode === 0) return (this.stat & ~0x03) | 0x83;
+                }
                 return this.stat | 0x80;
             case 0xFF42: return this.scy;
             case 0xFF43: return this.scx;
@@ -604,8 +636,18 @@ export class PPU {
 
     // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
     inLyEarly() {
+        if (this.mode === 1) return !this.lyWrapped && this.ly < 153 && this.cycles >= LINE_DOTS - LY_EARLY_DOTS && (this.lcdc & 0x80) !== 0;
         return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
             this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra - LY_EARLY_DOTS;
+    }
+
+    // While LY changes (inLyEarly) the PPU compares no line with LYC (SameBoy display.c:
+    // ly_for_comparison = -1 for the first dots of every line but line 0). DMG and CGB up to
+    // revision C then clear the LY=LYC flag; CGB-D/E keep its last value (SameBoy
+    // GB_STAT_update: the flag is only updated while ly_for_comparison != -1 or on <= CGB-C;
+    // wilbertpol ly_lyc_144-C).
+    lycClearsEarly() {
+        return !this.mmu.cgbHardware || this.cgbRevision === 'C';
     }
 
     // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
@@ -613,7 +655,9 @@ export class PPU {
     oamBlocked() {
         if (!(this.lcdc & 0x80)) return false;
         const m = this.mode;
-        if (m === 2 || m === 3) return true;
+        if (m === 2 || m === 3 || this.line0Lag()) return true;
+        // line 0 begins in the last dots of line 153 (SameBoy: oam_read_blocked as LY is written)
+        if (m === 1) return this.lyWrapped && this.cycles >= LINE_DOTS - LY_EARLY_DOTS;
         return m === 0 && this.ly < 143 && this.inLyEarly();
     }
 
@@ -622,8 +666,9 @@ export class PPU {
     vramBlocked() {
         if (!(this.lcdc & 0x80)) return false;
         const m = this.mode;
-        if (m === 3) return true;
-        return m === 2 && this.cycles >= MODE2_DOTS - 4;
+        if (m === 3 || this.line0Lag()) return true;
+        // (line 0: one M-cycle before STAT shows mode 3, i.e. as mode 3 begins, see LINE0_EARLY)
+        return m === 2 && this.cycles >= MODE2_DOTS - 4 + this.hblankExtra;
     }
 
     // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
@@ -635,7 +680,14 @@ export class PPU {
     }
 
     vramWriteBlocked() {
-        return this.mode === 3 && (this.lcdc & 0x80) !== 0;
+        return (this.mode === 3 || this.line0Lag()) && (this.lcdc & 0x80) !== 0;
+    }
+
+    // DMG, line 0, first LINE0_EARLY dots of mode 0 (l0m0): STAT still reads mode 3 (readByte),
+    // video memory stays locked as in mode 3 (gbmicrotest poweron_vram_069, poweron_oam_069) and
+    // the mode-0 interrupt waits (Gambatte m0enable/m0int_* on line 0 after power-on).
+    line0Lag() {
+        return this.l0m0 && this.mode === 0;
     }
 
     // ---- DMG OAM corruption bug (Pan Docs "OAM Corruption Bug") ----------
@@ -809,6 +861,7 @@ export class PPU {
                 if (m3 && isOn) this.m3Retime();
                 if (wasOn && !isOn) {
                     this.lm.slow = false; // the partly drawn line stays as it is
+                    if (this.skipFrame) this.blankLine(); // unless it is not shown at all
                     // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
                     // flag keeps its last value (no comparisons while off; mooneye
                     // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
@@ -822,6 +875,7 @@ export class PPU {
                     this.earlyOamIrq = false;
                     this.hblankExtra = 0;
                     this.lyWrapped = false;
+                    this.l153 = 3; this.lyCmp = -2; this.skipFrame = false; this.l0m0 = false;
                     this.lcdOnLine = false;
                 } else if (!wasOn && isOn) {
                     // LCD on: line 0 starts without OAM scan, reported as mode 0 (no mode-2 or
@@ -831,7 +885,9 @@ export class PPU {
                     this.windowLine = 0;
                     this.windowEnableLatch = (this.wy === 0);
                     this.lyWrapped = false;
+                    this.l153 = 3; this.lyCmp = -2; this.skipFrame = false; this.l0m0 = false;
                     this.lcdOnLine = true;
+                    this.skipFrame = true;
                     this.mode3Len = MODE3_MIN;
                     this.lm.slow = false;
                     this.enter(0, 0);
@@ -902,8 +958,12 @@ export class PPU {
 
     // ---- STAT line ------------------------------------------------------
 
+    // LY=LYC flag. lyCmp: the line compared with LYC when it is not LY (line 153, see run153):
+    // -2 none (LY), -1 no line (flag cleared or kept, see lycClearsEarly), else that line.
     updateLycFlag() {
-        if (this.ly === this.lyc) this.stat |= 0x04; else this.stat &= ~0x04;
+        const v = this.lyCmp === -2 ? this.ly : this.lyCmp;
+        if (v < 0) { if (this.lycClearsEarly()) this.stat &= ~0x04; return; }
+        if (v === this.lyc) this.stat |= 0x04; else this.stat &= ~0x04;
     }
 
     // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
@@ -917,7 +977,7 @@ export class PPU {
         }
         const s = this.stat;
         switch (this.mode) {
-            case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
+            case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine && !this.l0m0; break;
             case 1: line = (s & 0x10) !== 0; break;
             case 2: line = (s & 0x20) !== 0; break;
         }
@@ -1006,11 +1066,13 @@ export class PPU {
                     this.mode3Len = len;
                     this.cycles -= len;
                     this.finishLine();
+                    this.l0m0 = this.hblankExtra !== 0 && !this.mmu.cgbHardware;
                     this.setMode(0);
                     if (mmu.cgbMode) this.hdmaDue = true;
                     break;
                 }
                 case 0: { // HBlank (376 - mode3Len dots); the model still outputs its last pixels
+                    if (this.l0m0 && this.cycles >= LINE0_EARLY) { this.l0m0 = false; this.updateStatLine(true); }
                     if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
                         const at = 1 - this.cgbMode0Early();
                         if (this.cycles < at) { this.lmCatchUp(this.cycles); return; }
@@ -1050,6 +1112,7 @@ export class PPU {
                         this.enter(ly, 1);
                         mmu.io[0x0F] |= 1; // VBlank IRQ
                         this.frameComplete = true;
+                        if (this.skipFrame) this.blankFirstFrame();
                         if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
                             this.sgbMask = 0;
                             this.sgbFreezeFrames = 0;
@@ -1063,35 +1126,86 @@ export class PPU {
                     }
                     break;
                 }
-                case 1: { // VBlank (10 lines x 456)
-                    if (this.ly === 153 && !this.lyWrapped) {
-                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
-                        if (this.cycles < LY153_DOTS) return;
-                        this.lyWrapped = true;
-                        this.ly = 0;
-                        this.updateLycFlag();
-                        this.updateStatLine(true);
-                    }
-                    if (this.cycles < LINE_DOTS) return;
-                    this.cycles -= LINE_DOTS;
-                    if (this.lyWrapped) {
-                        this.lyWrapped = false;
-                        this.windowLine = 0;
-                        this.windowEnableLatch = (this.wy === 0);
-                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
-                        // HBlank is longer by as much, so line 1 starts on time.
-                        this.cycles += LINE0_EARLY;
-                        this.hblankExtra = LINE0_EARLY;
-                        this.scanIdx = 0;
-                        this.spCount = 0;
-                        this.enter(0, 2);
-                    } else {
-                        this.enter(this.ly + 1, 1);
-                    }
+                case 1: // VBlank (10 lines x 456)
+                    if (!this.vblankStep()) return;
                     break;
-                }
             }
         }
+    }
+
+    // The first frame after the LCD is switched on is not shown: the screen stays blank until the
+    // next one (SameBoy display.c: GB_FRAMESKIP_LCD_TURNED_ON; little-things-gb firstwhite).
+    // Its lines are blanked as they are completed (flushLine) or cut off by LCD off (writeByte).
+    blankFirstFrame() {
+        this.skipFrame = false;
+        this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
+    }
+
+    blankLine() {
+        if (this.ly < 144) this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0], this.ly * 160, this.ly * 160 + 160);
+    }
+
+    // Mode 1 (both renderers): run the line-153 sequence (run153) and the line ends up to the
+    // current dot. Returns false when nothing more happens before the current dot.
+    vblankStep() {
+        if (this.l153 < 3) { this.run153(); if (this.l153 < 3) return false; }
+        if (this.cycles < LINE_DOTS) return false;
+        this.cycles -= LINE_DOTS;
+        if (this.lyWrapped) {
+            this.lyWrapped = false;
+            this.lyCmp = -2;
+            this.windowLine = 0;
+            this.windowEnableLatch = (this.wy === 0);
+            // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+            // HBlank is longer by as much, so line 1 starts on time.
+            this.cycles += LINE0_EARLY;
+            this.hblankExtra = LINE0_EARLY;
+            this.scanIdx = 0;
+            this.spCount = 0;
+            this.enter(0, 2);
+        } else {
+            if (this.ly === 152) this.l153 = 0;
+            this.enter(this.ly + 1, 1);
+        }
+        return true;
+    }
+
+    // Line 153 (SameBoy Core/display.c, "Line 153"; in dots after this model's line start, which
+    // is about 6 dots into SameBoy's line: LY reads 153 from 4 dots before it, see inLyEarly):
+    //  LY: DMG and CGB-C in single speed read 0 at once, so 153 for one M-cycle (Gambatte
+    //    ly0/lycint152_ly153_*, wilbertpol ly_new_frame-GS, "4 cycles" on MGB); CGB-D/E and
+    //    CGB-C in double speed read 153 for 4 more dots (8 in all: wilbertpol ly_new_frame-C).
+    //  LY=LYC: DMG compares 153 for 2 dots, then no line (flag cleared, see lycClearsEarly)
+    //    until it compares 0 at 6 dots (SameBoy: ly_for_comparison 153, -1, 0 at 6, 8, 12 dots
+    //    of its line; Gambatte lycint152_lyc0irq/lyc0flag, lycEnable lyc0_ff45_disable_2 on DMG).
+    //    The CGB compares 153 until 4 dots in, then 0: Gambatte's CGB LYC=0 tests
+    //    (lycEnable lyc0_*_disable, ly0 lyc0irq_late_retrigger_ds) fail with the DMG sequence.
+    // l153 counts the steps done (3 = none pending).
+    run153() {
+        const io = this.mmu.ioHandler;
+        const cgb = this.mmu.cgbHardware;
+        const late = cgb && (this.cgbRevision !== 'C' || !!(io && io.doubleSpeed));
+        for (;;) {
+            const s = this.l153;
+            const t = s === 0 ? (late ? 4 : 0) : s === 1 ? (cgb ? 4 : 2) : (cgb ? 4 : 6);
+            if (this.cycles < t) return;
+            this.l153 = s + 1;
+            if (s === 0) { this.ly = 0; this.lyWrapped = true; this.lyCmp = 153; }
+            else if (s === 1) { if (cgb) continue; this.lyCmp = -1; }
+            else this.lyCmp = -2;
+            this.updateLycFlag();
+            this.updateStatLine(true);
+            if (this.l153 >= 3) return;
+        }
+    }
+
+    // Dots until the next line-153 step (l153 < 3).
+    next153() {
+        const io = this.mmu.ioHandler;
+        const cgb = this.mmu.cgbHardware;
+        const late = cgb && (this.cgbRevision !== 'C' || !!(io && io.doubleSpeed));
+        const s = this.l153;
+        return (s === 0 ? (late ? 4 : 0) : s === 1 ? (cgb ? 4 : 2) : (cgb ? 4 : 6)) - this.cycles;
     }
 
     // Accurate mode, mode 3: run the line model up to the current dot and return the mode 3
@@ -1222,10 +1336,12 @@ export class PPU {
                     if (this.cycles < this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0)) return;
                     this.cycles -= this.mode3Len;
                     this.finishLine();
+                    this.l0m0 = this.hblankExtra !== 0 && !this.mmu.cgbHardware;
                     this.setMode(0);
                     if (this.mmu.cgbMode) this.hdmaDue = true; // HBlank DMA, see below
                     break;
                 case 0: { // HBlank (376 - mode3Len cycles)
+                    if (this.l0m0 && this.cycles >= LINE0_EARLY) { this.l0m0 = false; this.updateStatLine(true); }
                     if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
                         if (this.cycles < 1 - this.cgbMode0Early()) return;
                         this.hdmaDue = false;
@@ -1259,6 +1375,7 @@ export class PPU {
                         this.enter(ly, 1);
                         this.mmu.io[0x0F] |= 1; // VBlank IRQ
                         this.frameComplete = true;
+                        if (this.skipFrame) this.blankFirstFrame();
                         if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
                             this.sgbMask = 0;
                             this.sgbFreezeFrames = 0;
@@ -1270,31 +1387,9 @@ export class PPU {
                     }
                     break;
                 }
-                case 1: { // VBlank (10 lines x 456)
-                    if (this.ly === 153 && !this.lyWrapped) {
-                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
-                        if (this.cycles < LY153_DOTS) return;
-                        this.lyWrapped = true;
-                        this.ly = 0;
-                        this.updateLycFlag();
-                        this.updateStatLine(true);
-                    }
-                    if (this.cycles < LINE_DOTS) return;
-                    this.cycles -= LINE_DOTS;
-                    if (this.lyWrapped) {
-                        this.lyWrapped = false;
-                        this.windowLine = 0;
-                        this.windowEnableLatch = (this.wy === 0);
-                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
-                        // HBlank is longer by as much, so line 1 starts on time.
-                        this.cycles += LINE0_EARLY;
-                        this.hblankExtra = LINE0_EARLY;
-                        this.enter(0, 2);
-                    } else {
-                        this.enter(this.ly + 1, 1);
-                    }
+                case 1: // VBlank (10 lines x 456)
+                    if (!this.vblankStep()) return;
                     break;
-                }
             }
         }
     }
@@ -1313,11 +1408,12 @@ export class PPU {
             case 3: r = (this.accuracy === 'fast' ? this.mode3Len : this.predictMode3Len()) -
                 (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
             case 0:
+                if (this.l0m0) { r = LINE0_EARLY - this.cycles; break; }
                 if (this.hdmaDue) { r = 1 - this.cgbMode0Early() - this.cycles; break; }
                 r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
                 if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
                 break;
-            default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
+            default: r = this.l153 < 3 ? this.next153() : LINE_DOTS - this.cycles; break;
         }
         return r > 0 ? r : 1;
     }
@@ -1373,6 +1469,8 @@ export class PPU {
             this.renderRange(0, 160);
             if (this.winTriggered) this.windowLine++;
         }
+        // first frame after LCD on: not shown (see blankFirstFrame)
+        if (this.skipFrame) this.blankLine();
         // drawn during a speed-switch stall without access to video memory (speedStall)
         if (this.lineBlack) {
             this.lineBlack = false;
@@ -2053,6 +2151,10 @@ export class PPU {
             linePending: this.linePending,
             winTriggered: this.winTriggered,
             lyWrapped: this.lyWrapped,
+            l153: this.l153,
+            skipFrame: this.skipFrame,
+            l0m0: this.l0m0,
+            lyCmp: this.lyCmp,
             lcdOnLine: this.lcdOnLine,
             cgbRevision: this.cgbRevision,
             halfT: this.halfT,
@@ -2123,6 +2225,12 @@ export class PPU {
         this.rebuildAllPalettes();
 
         this.lyWrapped = !!data.lyWrapped;
+        // absent in older states: their line 153 wrapped LY after 4 dots, comparing LY
+        this.l153 = data.l153 >= 0 && data.l153 <= 3 ? data.l153 | 0
+            : (this.mode === 1 && this.ly === 153 && !this.lyWrapped ? 0 : 3);
+        this.skipFrame = !!data.skipFrame;
+        this.l0m0 = !!data.l0m0 && this.mode === 0;
+        this.lyCmp = data.lyCmp === -1 || data.lyCmp === 153 ? data.lyCmp : -2;
         this.lcdOnLine = !!data.lcdOnLine;
         this.cgbRevision = data.cgbRevision === 'C' ? 'C' : 'D'; // absent in older states
         this.halfT = data.halfT === 1 ? 1 : 0; // absent in older states

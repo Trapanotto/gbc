@@ -431,18 +431,27 @@ test('RETI enables interrupts immediately', () => {
 // ---- HALT ----
 // The M-cycle in which HALT notices the interrupt is the first M-cycle of the dispatch
 // (IME=1) or the opcode fetch of the next instruction (IME=0): no extra wake-up cycle
-// (mooneye di_timing-GS, halt_ime1_timing2-GS, halt_ime0_nointr_timing).
+// (mooneye di_timing-GS, halt_ime1_timing2-GS, halt_ime0_nointr_timing). The timer, serial
+// and joypad requests rise in the second half of an M-cycle and cost one wake M-cycle more
+// (SameBoy GB_cpu_run, Gambatte Memory::event; gambatte tima/*, wilbertpol timer_if).
 test('HALT with IME=1: waits, then wakes and dispatches (20 cycles, no extra wake-up cycle)', () => {
     const { cpu, mmu } = mk([0x76, 0x00]);
-    cpu.ime = true; mmu.ie = 0x04;
+    cpu.ime = true; mmu.ie = 0x01;
     assert.equal(cpu.step(), 4);
     assert.equal(cpu.halted, true);
     for (let i = 0; i < 10; i++) assert.equal(cpu.step(), 4);
     assert.equal(cpu.pc, 0x101);
-    mmu.io[0x0F] = 0x04;
+    mmu.io[0x0F] = 0x01;
     assert.equal(cpu.step(), 20);
     assert.equal(cpu.halted, false);
-    assert.equal(cpu.pc, 0x50);
+    assert.equal(cpu.pc, 0x40);
+    // timer: one wake M-cycle more
+    const t = mk([0x76, 0x00]);
+    t.cpu.ime = true; t.mmu.ie = 0x04;
+    t.cpu.step(); t.cpu.step();
+    t.mmu.io[0x0F] = 0x04;
+    assert.equal(t.cpu.step(), 24);
+    assert.equal(t.cpu.pc, 0x50);
     assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x101); // returns after HALT
     assert.equal(mmu.io[0x0F], 0);
 });
@@ -594,7 +603,7 @@ test('idle(n) equals n/4 halted steps with no pending interrupt', () => {
     assert.equal(b.cpu.pc, a.cpu.pc);
     // wakes up normally afterwards
     b.mmu.io[0x0F] = 0x04;
-    assert.equal(b.cpu.step(), 20);
+    assert.equal(b.cpu.step(), 24);    // timer wake: one extra M-cycle
     assert.equal(b.cpu.pc, 0x50);
 });
 
@@ -629,7 +638,7 @@ function mkBus(bytes, org = 0x8000) {
     mmu.dmaState = 0;
     const ppu = { t: 0, step(c) { this.t += c; }, tick(c) { this.t += c; } };
     const apu = { step() {} };
-    const io = { doubleSpeed: false, updateTimers() {} };
+    const io = { doubleSpeed: false, updateTimers() {}, ackIrq() {} };
     const log = [];
     const rb = mmu.readByte.bind(mmu), wb = mmu.writeByte.bind(mmu);
     mmu.readByte = (a) => { log.push(['r', a, ppu.t]); return rb(a); };
@@ -758,7 +767,7 @@ function mkIrqBus(bytes, at) {
     mmu.dmaState = 0;
     const ppu = { step() {}, tick() {} };
     const apu = { step() {} };
-    const io = { t: 0, doubleSpeed: false, updateTimers(c) { this.t += c; if (this.t >= at) mmu.io[0x0F] |= 4; } };
+    const io = { t: 0, doubleSpeed: false, ackIrq() {}, updateTimers(c) { this.t += c; if (this.t >= at) mmu.io[0x0F] |= 4; } };
     cpu.attachBus({ ppu, apu, io });
     return { cpu, mmu, io };
 }
@@ -794,7 +803,7 @@ test('T-cycles: HALT wakes at the first T4 sample after IF rises; HALT bug with 
         while (cpu.halted) t += cpu.step();
         // halted M-cycle k samples IF at T = 4k; the first one that sees it is also the
         // fetch of INC A, so HALT + halted cycles + INC A take 4 * ceil(at / 4) + 4
-        assert.equal(t, 4 * Math.ceil(at / 4) + 4, `IF at T${at}`);
+        assert.equal(t, 4 * Math.ceil(at / 4) + 4 + 4, `IF at T${at}`); // + the timer wake M-cycle
         assert.equal(cpu.a, 1);
         assert.ok(io.t >= at);
     }
@@ -811,7 +820,7 @@ test('T-cycles: CGB speed switch stops the CPU for 8200 T-cycles with DIV stoppe
     mmu.dmaState = 0; mmu.cgbMode = true;
     const ppu = { t: 0, step(c) { this.t += c; }, tick(c) { this.t += io.doubleSpeed ? c / 2 : c; } }; // CPU T-cycles in, dots counted
     const apu = { t: 0, divStopped: false, stopped: 0, step(c) { this.t += c; if (this.divStopped) this.stopped += c; } };
-    const io = { t: 0, doubleSpeed: false, prepareSpeedSwitch: true, resets: 0,
+    const io = { t: 0, doubleSpeed: false, ackIrq() {}, prepareSpeedSwitch: true, resets: 0,
         updateTimers(c) { this.t += c; }, resetDiv() { this.resets++; } };
     mmu.ioHandler = io;
     cpu.attachBus({ ppu, apu, io });
@@ -834,8 +843,10 @@ test('T-cycles: an OAM DMA in flight redirects CPU accesses on its bus (bus conf
     mmu.stepDma = () => { steps++; };
     mmu.stepOamDma = () => { steps++; };
     mmu.dmaBusAddr = (a) => (a < 0xFE00 && a !== 0x100 && a !== 0x101 ? 0xC042 : a);
+    mmu.dmaConflictRead = (a) => mmu.readByte(mmu.dmaBusAddr(a));
+    mmu.dmaConflictWrite = (a, v) => mmu.writeByte(mmu.dmaBusAddr(a), v);
     mmu.mem[0xC042] = 0x99; mmu.mem[0xC000] = 0x11;
-    cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {} } });
+    cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {}, ackIrq() {} } });
     cpu.d = 0xC0; cpu.e = 0x00;
     cpu.step();
     assert.equal(cpu.a, 0x99);                           // read reached the DMA's address

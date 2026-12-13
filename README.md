@@ -5,11 +5,10 @@ Game-Boy- und Game-Boy-Color-Emulator in reinem JavaScript (ES-Module, kein Buil
 ## Starten
 
 `index.html` per Doppelklick öffnen – ein Webserver ist nicht nötig. Ohne Server lädt die Seite das
-Bündel `gbc.bundle.js`; ROMs kommen dann über „Load ROM“ oder per Drag & Drop auf die Seite
-(die Spieleliste kann ohne Server keine Dateien nachladen).
+Bündel `gbc.bundle.js`. ROMs kommen über „Load ROM“ oder per Drag & Drop auf die Seite; zuletzt geladene
+ROMs stehen unter RECENT.
 
-Mit lokalem Webserver (`npm start`, dann http://localhost:8080, oder z. B. VS Code Live Server) werden die Module aus `js/` direkt geladen und die
-Spieleliste funktioniert, wenn die ROM-Dateien neben der `index.html` liegen. ROMs sind nicht Teil des Repos.
+Mit lokalem Webserver (`npm start`, dann http://localhost:8080, oder z. B. VS Code Live Server) werden die Module aus `js/` direkt geladen. ROMs sind nicht Teil des Repos.
 
 Nach Änderungen an `js/*.js` das Bündel neu bauen: `npm run build` (ein Test prüft, dass es aktuell ist).
 
@@ -70,7 +69,7 @@ node tools/fetch-test-roms.mjs
 Das Skript lädt außerdem dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite, rtc3test sowie Gambatte, wilbertpol, GBMicrotest, AGE und weitere Suiten (teils Bildvergleiche
 gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/main.js`) mit einem nachgebauten DOM.
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 4301 von 6262 Fällen; die Lücken liegen vor allem beim PPU-/STAT-Timing, bei DMA und beim Geschwindigkeitswechsel); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 4939 von 6234 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 ## Genauigkeit

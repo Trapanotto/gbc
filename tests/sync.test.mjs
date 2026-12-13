@@ -367,10 +367,13 @@ test('first line after LCD on: no OAM scan, so no objects (both renderers)', () 
         mmu.oam.set([16, 8 + 40, 1, 0], 0); // object on lines 0-7
         ppu.writeByte(0xFF40, 0x11);        // LCD off
         ppu.writeByte(0xFF40, 0x93);        // LCD on, objects on
-        toLine(ppu, 1, 2);
-        assert.ok(!objectShown(ppu, mmu, 40, 0), accuracy + ': line 0');
+        // (that frame is not shown - PPU.blankFirstFrame - so the scan results are checked)
+        toLine(ppu, 0, 3);
+        assert.equal(ppu.spCount, 0, accuracy + ': line 0');
+        toLine(ppu, 1, 3);
+        assert.equal(ppu.spCount, 1, accuracy + ': line 1');
         toLine(ppu, 2, 2);
-        assert.ok(objectShown(ppu, mmu, 40, 1), accuracy + ': line 1');
+        assert.equal(pix(ppu, 40, 1), pix(ppu, 0, 1), accuracy + ': first frame after LCD on not shown');
     }
 });
 
