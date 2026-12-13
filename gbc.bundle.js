@@ -1072,8 +1072,10 @@ class PPU {
         this.ly = 0;
         this.lyc = 0;
         this.bgp = 0xFC; // post-boot value
-        this.obp0 = 0xE4;
-        this.obp1 = 0xE4;
+        // The boot ROMs never write OBP0/OBP1: they keep their power-on value, FF on DMG/SGB and
+        // 00 on CGB/AGB (wilbertpol boot_hwio-G/-C, gbmicrotest poweron_obp0/obp1_000).
+        this.obp0 = this.obp1 = this.mmu.cgbHardware ? 0x00 : 0xFF;
+        this.updateDmgPalette(1); this.updateDmgPalette(2);
         this.wy = 0;
         this.wx = 0;
         this.windowLine = 0;
@@ -7257,12 +7259,14 @@ class APU {
         ch1.envRunning = false;
         // The chime's last note: NR13=C1 NR14=87 (frequency 7C1, a duty step every 252 cycles); the
         // duty position / step phase it has reached at the hand-over is a property of the boot ROM
-        // (measured by Gambatte ch1_init_pos_1..8 per hardware).
+        // FITTED to Gambatte ch1_init_pos_1..8 (hardware): not derived from the boot ROM. A derivation
+        // needs the chime loop's cycle counts and the APU power-on write time relative to DIV, which the
+        // boot ROM disassembly gives only together with the unmodelled boot ROM's exact DIV phase.
         this.nr13 = 0xC1; this.nr14 = 0x87;
         ch1.freq = 0x7C1;
         // Frame sequencer step at the hand-over: the DMG boot ROM powers the APU on early and
         // the number of DIV-APU events since then leaves the sequencer one step ahead of the
-        // CGB boot ROM's (measured: Gambatte ch2_init_env_counter_timing_2..4, reset_env_counter_timing_11).
+        // CGB boot ROM's (FITTED, not derived; Gambatte ch2_init_env_counter_timing_2..4, reset_env_counter_timing_11).
         this.fsStep = this.cgbMode ? 0 : 1;
         ch1.dutyLatch = ch1.duty;
         if (this.cgbMode) { ch1.dutyPos = 6; ch1.timer = 146; } else { ch1.dutyPos = 2; ch1.timer = 22; }
@@ -7281,6 +7285,7 @@ class APU {
         // calculation is processed before the restart hold counts down.
         const io = this.mmu !== null ? this.mmu.ioHandler : null;
         const m = io && io.doubleSpeed ? 2 : 4;
+        if (m !== this.mLen) { this.ch1.switched = true; this.ch2.switched = true; } // speed switch (see pulseNearStep)
         this.mLen = m;
         const fsAt = 8192 - m; // see stepChunk
         while (cycles > 0) {
@@ -7438,6 +7443,15 @@ class APU {
         }
         this.ch1RestartHold = 2 - lf + (this.cgbMode && model !== MODEL_CGB_D ? 2 : 0);
         this.sweepCountdown = ((nr10 >> 4) & 7) ^ 7;
+        // A trigger right before a sweep clock edge does not count that edge (Gambatte
+        // channel1.cpp SweepUnit::nr4Init: the first event is `period` edges after
+        // `(cc + 2 + cgb * 2) >> 14`, i.e. an edge less than 2 (4 on the CGB) 2 MHz ticks ahead
+        // is already behind the trigger). Window measured against the CPU access as this core
+        // sees it (end of the M-cycle): the edge is due within 4 (DMG) / 8 (CGB) cycles;
+        // hardware: gambatte/sound/ch1_init_reset_sweep_counter_timing_1..12.
+        if ((this.fsStep & 3) === 2 && !this.divStopped && 8192 - this.fsTimer <= (this.cgbMode ? 8 : 4)) {
+            this.sweepCountdown = (this.sweepCountdown - 1) & 7;
+        }
     }
 
     // NR10 write (SameBoy GB_apu_write NR10 + nr10_write_glitch).
@@ -7494,6 +7508,28 @@ class APU {
         return (ch.freq ^ 0x7FF) * 2 + delay + 1;
     }
 
+    // CGB-C and older, retrigger of a running channel in double speed: a duty step due within the
+    // next 2 ticks still happens first (the position is not held). Source: Gambatte duty_unit.cpp
+    // nr4Change (the step is period + 4 ticks after the access, - 2 for a running channel,
+    // aligned to the 1 MHz grid) against the hardware results of gambatte/sound/
+    // ch1_duty0_pos6_to_pos7_timing_ds_1..6 (CGB-C); SameSuite channel_1_freq_change_timing-cgb0BC
+    // keeps the SameBoy start delay of a trigger from off, so the first step is not moved. FITTED:
+    // not after a speed switch (STOP) since the last trigger - the speedchange*_ch1_duty0_pos6_to_pos7
+    // results then sit one tick the other way, which cpu.js's STOP timing / this core cannot tell apart yet.
+    pulseNearStep(ch, wasActive) {
+        if (wasActive && this.model < MODEL_CGB_D && this.doubleSpeed && !ch.switched && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
+    }
+
+    // A channel trigger in the step before an envelope event, up to 2 ticks (4 cycles) short of
+    // it, loads the period counter one longer: the next envelope event does not count (Gambatte
+    // envelope_unit.cpp nr4Init: if (((cc + 2) & 0x7000) == 0) ++period, cc being the access
+    // as this core sees it, the end of the M-cycle). Hardware: gambatte/sound/
+    // ch2_init_reset_env_counter_timing_1..16. Time to the event (the DIV-APU event of step 7):
+    envFirstSkipped() {
+        const toEv = ((7 - this.fsStep) & 7) * 8192 + 8192 - this.fsTimer;
+        return toEv > 4 && toEv <= 8196;
+    }
+
     // Noise trigger (SameBoy GB_apu_write NR44). On the DMG a trigger off the 1 MHz grid
     // (alignment & 3 != 0) only takes effect 6 ticks later (dmg_delayed_start), as a rewrite
     // of NR44 with the trigger bit.
@@ -7503,11 +7539,11 @@ class APU {
             this.ch4.delayedStart = 6 * APU_TICK;
             return;
         }
-        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.alignment(), this.model, this.doubleSpeed);
+        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.envFirstSkipped(), this.alignment(), this.model, this.doubleSpeed);
     }
 
     startNoise(val) {
-        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.alignment(), this.model, this.doubleSpeed);
+        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.envFirstSkipped(), this.alignment(), this.model, this.doubleSpeed);
     }
 
     stepFrameSequencer() {
@@ -7748,8 +7784,13 @@ class APU {
     }
 
     // PCM12 (FF76) / PCM34 (FF77): current digital output (0-15) of the channels.
+    // CGB-C and older: a pulse channel whose duty step lands exactly on the cycle of the read, from
+    // a zero sample, still reads 0 (SameBoy pcm_mask, SameSuite channel_1_freq_change_timing-cgb0BC).
     readPcm(addr) {
-        if (addr === 0xFF76) return this.ch1.getOutput() | (this.ch2.getOutput() << 4);
+        if (addr === 0xFF76) {
+            const old = this.cgbMode && this.model <= MODEL_CGB_C;
+            return (old && this.ch1.pcmGlitch ? 0 : this.ch1.getOutput()) | ((old && this.ch2.pcmGlitch ? 0 : this.ch2.getOutput()) << 4);
+        }
         return this.ch3.getOutput() | (this.ch4.getOutput() << 4);
     }
 
@@ -7798,10 +7839,11 @@ class APU {
             case 0xFF14: {
                 this.nr14 = val;
                 const ch1 = this.ch1;
-                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8));
+                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
                 const wasActive = ch1.enabled;
                 if (this.writeLenTrigger(ch1, val, 64)) {
-                    ch1.trigger(this.fsStep, this.pulseStartTicks(ch1, wasActive));
+                    this.pulseNearStep(ch1, wasActive);
+                    ch1.trigger(this.envFirstSkipped(), this.pulseStartTicks(ch1, wasActive));
                     this.sweepTrigger(wasActive);
                 }
                 break;
@@ -7813,9 +7855,12 @@ class APU {
             case 0xFF19: {
                 this.nr24 = val;
                 const ch2 = this.ch2;
-                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8));
+                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
                 const wasActive = ch2.enabled;
-                if (this.writeLenTrigger(ch2, val, 64)) ch2.trigger(this.fsStep, this.pulseStartTicks(ch2, wasActive));
+                if (this.writeLenTrigger(ch2, val, 64)) {
+                    this.pulseNearStep(ch2, wasActive);
+                    ch2.trigger(this.envFirstSkipped(), this.pulseStartTicks(ch2, wasActive));
+                }
                 break;
             }
 
@@ -7977,6 +8022,8 @@ class PulseChannel {
         this.len = 0;
         this.lenEnabled = false;
 
+        this.switched = false; // the speed changed since the last trigger (APU.pulseNearStep)
+        this.pcmGlitch = false; // the last duty step landed on the last cycle stepped, from a zero output (not saved)
         this.timer = 0;
         this.dutyPos = 0;
         this.since = 1000;  // cycles since the last frequency timer reload (capped)
@@ -8018,20 +8065,25 @@ class PulseChannel {
 
     // Frequency write. The reload at a timer expiry samples the frequency a few
     // cycles late: a write within 3 cycles after the expiry still applies to it.
-    setFreq(f) {
-        if (this.enabled && this.since < 4) this.timer += (this.freq - f) * 4;
+    // CGB-C and older (old): a frequency change from >= 0x700 to < 0x700 only counts on the very
+    // cycle of the expiry (SameBoy GB_apu_write NR14: sample_countdown & 1 for those models
+    // outside CGB-D/E; SameSuite channel_1_freq_change_timing-cgb0BC).
+    setFreq(f, old = false) {
+        const win = old && (this.freq & 0x700) === 0x700 && (f & 0x700) !== 0x700 ? 2 : 4;
+        if (this.enabled && this.since < win) this.timer += (this.freq - f) * 4;
         this.freq = f;
     }
 
-    // fsStep: the frame sequencer step that will run next. startTicks: 2 MHz ticks to the
+    // envSkip: APU.envFirstSkipped(). startTicks: 2 MHz ticks to the
     // first duty step (APU.pulseStartTicks: it depends on the 1 MHz phase and on whether the
     // channel was running, which is what keeps every duty step on the 1 MHz grid).
-    trigger(fsStep, startTicks) {
+    trigger(envSkip, startTicks) {
         const wasEnabled = this.enabled;
+        this.switched = false;
         this.enabled = true;
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
-        if (fsStep === 7) this.envTimer++; // next step clocks the envelope
+        if (envSkip) this.envTimer++; // the next envelope event does not count
         this.envRunning = true;
         this.envExtra = false;
         this.since = 1000;
@@ -8041,6 +8093,7 @@ class PulseChannel {
     }
 
     step(cycles) {
+        this.pcmGlitch = false;
         if (!this.enabled) return 0; // duty position and countdown stay frozen (CGB; SameBoy GB_apu_run)
 
         // Quick exit if output is silence (optimization)
@@ -8081,9 +8134,17 @@ class PulseChannel {
                 this.dutyPos = (this.dutyPos + 1) & 7;
                 this.dutyLatch = this.duty;
                 this.suppressed = false;
+                if (remaining === 0 && currentOut === 0) this.pcmGlitch = true; // see APU.readPcm
             }
         }
         return total;
+    }
+
+    // The next duty step happens now (APU.pulseNearStep).
+    forceStep() {
+        this.dutyPos = (this.dutyPos + 1) & 7;
+        this.dutyLatch = this.duty;
+        this.suppressed = false;
     }
 
     tickLength() {
@@ -8131,6 +8192,7 @@ class PulseChannel {
             dutyPos: this.dutyPos,
             suppressed: this.suppressed,
             dutyLatch: this.dutyLatch,
+            switched: this.switched,
             vol: this.vol,
             envVol: this.envVol,
             envDir: this.envDir,
@@ -8153,6 +8215,7 @@ class PulseChannel {
         this.dutyPos = data.dutyPos;
         this.suppressed = !!data.suppressed;
         this.dutyLatch = data.dutyLatch ?? data.duty;
+        this.switched = !!data.switched;
         this.vol = data.vol;
         this.envVol = data.envVol;
         this.envDir = data.envDir;
@@ -8419,10 +8482,10 @@ class NoiseChannel {
     }
 
     // NR44 trigger. a: alignment (2 MHz ticks since power-on, mod 4).
-    trigger(fsStep, a, model, ds) {
+    trigger(envSkip, a, model, ds) {
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
-        if (fsStep === 7) this.envTimer++; // next step clocks the envelope
+        if (envSkip) this.envTimer++; // the next envelope event does not count
         this.envRunning = true;
         this.envExtra = false;
         this.prepareStart(a, model, ds);
@@ -8949,6 +9012,10 @@ class IO {
 
     reset() {
         this.ackTimer = this.ackSerial = false;
+        // FF46 (OAM DMA source) reads back the last value written; neither boot ROM writes it, so it
+        // holds its power-on value: FF on DMG, 00 on CGB (mooneye/wilbertpol boot_hwio-G and -C
+        // tables, gbmicrotest poweron_dma_000).
+        this.mmu.io[0x46] = this.cgbHardware ? 0x00 : 0xFF;
         if (this.mmu.bootRomActive) {
             // Power-on: system counter, timer and IF clear, P1 reads CF, serial idle
             this.joypadState = 0xCF;
@@ -8969,7 +9036,7 @@ class IO {
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
-        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) : DMG_BOOT_DIV;
+        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) + this.agbBootExtra() : DMG_BOOT_DIV;
         this.serialClock = (this.divCounter & 0x100) !== 0; // flipped at each bit-7 fall since power-on, nothing else touched it
         if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;
@@ -8987,6 +9054,13 @@ class IO {
         this.prepareSpeedSwitch = false;
         this.doubleSpeed = false;
         if (this.sgb) this.sgb.reset();
+    }
+
+    // The AGB boot ROM ends with one extra instruction (INC B, Pan Docs "Power Up Sequence"), one
+    // M-cycle that the divider counts before 0100: mooneye misc/boot_div-A reads DIV one NOP earlier
+    // than boot_div-cgbABCDE for the same values; Gambatte initstate: cycleCounter 0x102A0 + agb * 4.
+    agbBootExtra() {
+        return this.cpu && this.cpu.gbaMode ? MCYCLE : 0;
     }
 
     // Kept for compatibility: unconditionally requests the joypad interrupt.

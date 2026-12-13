@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs';
 import { resolveObjectURL } from 'node:buffer';
 import { deflateSync } from 'node:zlib';
 
+const PERF_NOW_MS = 10000; // the frozen performance.now() value (ms)
+
 const CRC_TABLE = (() => {
     const t = new Uint32Array(256);
     for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
@@ -240,7 +242,7 @@ function setGlobal(name, value) {
 export function installFakeDom({ indexHtml }) {
     const saved = new Map();
     const names = ['document', 'window', 'ImageData', 'requestAnimationFrame', 'cancelAnimationFrame',
-        'localStorage', 'navigator', 'location', 'indexedDB', 'AudioWorkletNode', 'fetch'];
+        'localStorage', 'navigator', 'location', 'indexedDB', 'AudioWorkletNode', 'fetch', 'performance'];
     for (const n of names) saved.set(n, Object.getOwnPropertyDescriptor(globalThis, n));
 
     const idTags = parseIndexIds(indexHtml);
@@ -317,6 +319,10 @@ export function installFakeDom({ indexHtml }) {
     setGlobal('location', location);
     setGlobal('AudioWorkletNode', FakeAudioWorkletNode);
     setGlobal('indexedDB', createFakeIndexedDB());
+    // performance.now() is frozen, like the frame clock: main.js uses it for the FPS counter, rumble
+    // renewal (250 ms gate), rewind timing and the link's ageing of held requests. Only the test
+    // harness sees it; a real clock would make those depend on how loaded the machine is.
+    setGlobal('performance', { now: () => PERF_NOW_MS });
 
     const env = {
         location, document, window: win, elements, missingIds, idTags, ctx, localStorage, storage, gamepads, downloads,

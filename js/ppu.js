@@ -389,8 +389,10 @@ export class PPU {
         this.ly = 0;
         this.lyc = 0;
         this.bgp = 0xFC; // post-boot value
-        this.obp0 = 0xE4;
-        this.obp1 = 0xE4;
+        // The boot ROMs never write OBP0/OBP1: they keep their power-on value, FF on DMG/SGB and
+        // 00 on CGB/AGB (wilbertpol boot_hwio-G/-C, gbmicrotest poweron_obp0/obp1_000).
+        this.obp0 = this.obp1 = this.mmu.cgbHardware ? 0x00 : 0xFF;
+        this.updateDmgPalette(1); this.updateDmgPalette(2);
         this.wy = 0;
         this.wx = 0;
         this.windowLine = 0;

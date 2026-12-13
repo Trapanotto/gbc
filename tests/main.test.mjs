@@ -1,6 +1,6 @@
 // Integration test for the browser front end (js/main.js) run under Node with a small
 // hand-written fake DOM (tests/fake-dom.mjs) and synthetic ROMs; no commercial ROM needed.
-import { test, before, after } from 'node:test';
+import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -14,19 +14,23 @@ const OPTIONAL_IDS = new Set(['btn-step', 'btn-fps']);
 
 let env;
 let gb;
-const realConsole = { log: console.log, warn: console.warn, info: console.info, error: console.error };
 
+// Wall clock seen by the emulated cartridge (mmu.now). A real clock would tick the MBC3 RTC
+// registers while a test runs, so any test that takes more than a second under CPU load would
+// see RTC registers change between two snapshots. Frozen, the RTC only moves when a test sets it.
+const WALL_NOW = Date.UTC(2026, 11, 13, 12, 0, 0);
+
+// No file-level after hook: in a name-filtered run it can start while the selected test is still
+// running, so anything it tears down (or any fixed delay in it) races the test. Each test file
+// runs in its own process, which exits and releases everything anyway.
 before(async () => {
     console.log = console.warn = console.info = console.error = () => {};
     env = installFakeDom({ indexHtml: INDEX_HTML });
     await import('../js/main.js'); // runs initEmulator() -> window.gb
     gb = env.window.gb;
-});
-
-after(async () => {
-    await new Promise((r) => setTimeout(r, 1100)); // let the buttons' 1 s caption-reset timers fire
-    Object.assign(console, realConsole);
-    env.uninstall();
+    gb.mmu.now = () => WALL_NOW;
+    gb.mmu.rtcLast = WALL_NOW;
+    gb.mmu.rtcSub = 0;
 });
 
 // ---- helpers ---------------------------------------------------------------
@@ -629,7 +633,6 @@ test('audio fallback: a failing worklet falls back to ScriptProcessor and still 
 
 const { Settings, Bindings, SETTINGS_KEY } = await import('../js/settings.js');
 const { Utils } = await import('../js/utils.js');
-const flushTimers = () => new Promise((r) => setTimeout(r, 0));
 // A gamepad whose given standard-mapping buttons are pressed
 const padWith = (...pressed) => ({
     connected: true, mapping: 'standard', axes: [0, 0],
@@ -1713,7 +1716,7 @@ test('battery .sav with a clock: export has the 48 byte trailer, import accepts 
     const dv = new DataView(incoming.buffer);
     [5, 6, 7, 8, 0].forEach((v, i) => dv.setUint32(8192 + i * 4, v, true));
     [1, 2, 3, 4, 0].forEach((v, i) => dv.setUint32(8192 + 20 + i * 4, v, true));
-    dv.setUint32(8192 + 40, Math.floor(Date.now() / 1000), true);
+    dv.setUint32(8192 + 40, Math.floor(WALL_NOW / 1000), true);
     dv.setUint32(8192 + 44, 0, true);
     const input = env.el('sav-file');
     input.files = [fakeFile('clock.sav', incoming)];
@@ -2073,7 +2076,7 @@ function machine() {
     const s = snapshot();
     s.apu = JSON.parse(JSON.stringify(gb.apu.save()));
     s.debt = gb.cycleDebt;
-    s.frameCount = gb.frameCount;
+    // gb.frameCount is not compared: it is the FPS counter, which main.js resets from performance.now()
     return s;
 }
 function slicedMode(slice = 1024) {

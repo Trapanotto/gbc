@@ -285,6 +285,10 @@ export class IO {
 
     reset() {
         this.ackTimer = this.ackSerial = false;
+        // FF46 (OAM DMA source) reads back the last value written; neither boot ROM writes it, so it
+        // holds its power-on value: FF on DMG, 00 on CGB (mooneye/wilbertpol boot_hwio-G and -C
+        // tables, gbmicrotest poweron_dma_000).
+        this.mmu.io[0x46] = this.cgbHardware ? 0x00 : 0xFF;
         if (this.mmu.bootRomActive) {
             // Power-on: system counter, timer and IF clear, P1 reads CF, serial idle
             this.joypadState = 0xCF;
@@ -305,7 +309,7 @@ export class IO {
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
-        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) : DMG_BOOT_DIV;
+        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) + this.agbBootExtra() : DMG_BOOT_DIV;
         this.serialClock = (this.divCounter & 0x100) !== 0; // flipped at each bit-7 fall since power-on, nothing else touched it
         if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;
@@ -323,6 +327,13 @@ export class IO {
         this.prepareSpeedSwitch = false;
         this.doubleSpeed = false;
         if (this.sgb) this.sgb.reset();
+    }
+
+    // The AGB boot ROM ends with one extra instruction (INC B, Pan Docs "Power Up Sequence"), one
+    // M-cycle that the divider counts before 0100: mooneye misc/boot_div-A reads DIV one NOP earlier
+    // than boot_div-cgbABCDE for the same values; Gambatte initstate: cycleCounter 0x102A0 + agb * 4.
+    agbBootExtra() {
+        return this.cpu && this.cpu.gbaMode ? MCYCLE : 0;
     }
 
     // Kept for compatibility: unconditionally requests the joypad interrupt.

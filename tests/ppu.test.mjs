@@ -634,6 +634,7 @@ test('render: sprite flips', () => {
     setSprite(mmu, 1, 40, 30, 5, 0x20); // X flip
     setSprite(mmu, 2, 60, 30, 5, 0x40); // Y flip
     setSprite(mmu, 3, 80, 30, 5, 0x60); // both
+    ppu.writeByte(0xFF48, 0xE4); // OBP0: identity (post-boot OBP0 reads FF on DMG)
     ppu.writeByte(0xFF40, 0x93);
     frame(ppu);
     const on = shade(1), off = shade(0);
@@ -651,6 +652,7 @@ test('render: 8x16 sprites use consecutive tiles', () => {
     setTile(mmu, 6, solid(0x00, 0x00));
     setTile(mmu, 7, solid(0xFF, 0x00));
     setSprite(mmu, 0, 20, 30, 7, 0); // tile index low bit ignored
+    ppu.writeByte(0xFF48, 0xE4); // OBP0: identity
     ppu.writeByte(0xFF40, 0x93 | 0x04);
     frame(ppu);
     assert.deepEqual(px(ppu, 22, 31), shade(0));
