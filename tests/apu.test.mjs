@@ -136,7 +136,7 @@ describe('noise channel period', () => {
         const base = [4, 8, 16, 24, 32, 40, 48, 56];
         for (let code = 0; code < 8; code++) {
             apu.writeByte(0xFF22, code);
-            assert.equal(apu.ch4.getStage1(), base[code], `code ${code}`);
+            assert.equal(apu.ch4.period(), base[code], `code ${code}`);
         }
     });
 
@@ -156,16 +156,81 @@ describe('noise channel period', () => {
         assert.ok(clocks >= 7 && clocks <= 9, `clocks ${clocks}`);
     });
 
-    test('a trigger resets the LFSR and the counter', () => {
+    test('a trigger resets the LFSR but not the counter (SameBoy prepare_noise_start)', () => {
         const apu = powerOn();
         apu.writeByte(0xFF21, 0xF0);
-        apu.writeByte(0xFF22, 0x00);
+        apu.writeByte(0xFF22, 0x02);
         apu.writeByte(0xFF23, 0x80);
-        apu.ch4.step(200);
+        apu.step(200);
         assert.notEqual(apu.ch4.lfsr, 0x7FFF);
+        const counter = apu.ch4.counter;
+        assert.ok(counter > 0);
         apu.writeByte(0xFF23, 0x80);
         assert.equal(apu.ch4.lfsr, 0x7FFF);
-        assert.equal(apu.ch4.counter, 0);
+        assert.equal(apu.ch4.counter, counter);
+    });
+
+    test('the counter keeps counting in the background after the channel stops (DMG: until its DAC is turned off)', () => {
+        for (const cgb of [true, false]) {
+            const apu = powerOnModel(cgb);
+            apu.writeByte(0xFF21, 0xF0);
+            apu.writeByte(0xFF22, 0x01);       // 8 cycles per increment
+            apu.writeByte(0xFF20, 0x3F);       // length 1
+            apu.writeByte(0xFF23, 0xC0);       // trigger with length enabled
+            apu.step(8192 * 2);
+            assert.equal(apu.ch4.enabled, false, 'length expired');
+            const c0 = apu.ch4.counter, lfsr = apu.ch4.lfsr;
+            apu.step(80);
+            assert.equal(apu.ch4.counter, (c0 + 10) & 0x3FFF, 'background counting');
+            assert.equal(apu.ch4.lfsr, lfsr, 'the LFSR does not step');
+            apu.writeByte(0xFF21, 0x00);       // DAC off
+            const c1 = apu.ch4.counter;
+            apu.step(80);
+            // SameBoy NR42: only a DAC-off of a playing channel stops the CGB's background counter
+            assert.equal(apu.ch4.counter, cgb ? (c1 + 10) & 0x3FFF : c1, `cgb=${cgb}`);
+        }
+        const apu = powerOnModel(true);        // CGB, channel playing: DAC off stops it
+        apu.writeByte(0xFF21, 0xF0); apu.writeByte(0xFF22, 0x01); apu.writeByte(0xFF23, 0x80);
+        apu.step(100);
+        apu.writeByte(0xFF21, 0x00);
+        const c2 = apu.ch4.counter;
+        apu.step(80);
+        assert.equal(apu.ch4.counter, c2);
+    });
+
+    test('first counter increment after a trigger from off: 4 * code + 6 ticks adjusted by alignment', () => {
+        // SameBoy prepare_noise_start, CGB-E single speed, fresh channel: a = 0 -> -4 ticks,
+        // a = 2 -> -2 ticks (code > 0); code 0 -> 6 ticks.
+        for (const code of [0, 1, 2, 5, 7]) {
+            for (const clk of [0, 4]) {
+                const apu = powerOn();
+                apu.writeByte(0xFF21, 0xF0);
+                apu.writeByte(0xFF22, code);
+                apu.clk = clk;
+                apu.writeByte(0xFF23, 0x80);
+                const a = (clk >> 1) & 3;
+                const ticks = code === 0 ? 6 : code * 4 + 6 - (a === 2 ? 2 : code > 1 ? 4 : 0);
+                assert.equal(apu.ch4.timer, ticks * 2, `code ${code} clk ${clk}`);
+            }
+        }
+    });
+
+    test('DMG: a trigger off the 1 MHz grid starts 6 ticks later (dmg_delayed_start)', () => {
+        const apu = powerOnModel(false);
+        apu.writeByte(0xFF21, 0xF0);
+        apu.writeByte(0xFF22, 0x02);
+        apu.step(4);                           // alignment 2
+        apu.writeByte(0xFF23, 0x80);
+        assert.equal(apu.ch4.enabled, false);
+        assert.equal(apu.ch4.delayedStart, 12);
+        apu.step(8);
+        assert.equal(apu.ch4.enabled, false);
+        apu.step(4);
+        assert.equal(apu.ch4.enabled, true);   // started at alignment 0
+        assert.equal(apu.ch4.timer, (2 * 4 + 6 - 4) * 2);
+        const cgb = powerOnModel(true);
+        cgb.writeByte(0xFF21, 0xF0); cgb.step(4); cgb.writeByte(0xFF23, 0x80);
+        assert.equal(cgb.ch4.enabled, true);   // CGB: immediate
     });
 });
 
@@ -187,41 +252,43 @@ describe('noise NR43 write on a running channel', () => {
         assert.equal(ch4.lfsr, lfsr);
     });
 
-    test('a write on the tick cycle restarts the divider with the new period plus alignment offset', () => {
+    test('a write on the tick the counter reloaded restarts the countdown with the new period plus alignment offset', () => {
         const apu = powerOn();
         const ch4 = apu.ch4;
-        ch4.running = true; ch4.enabled = true;
-        ch4.timer = ch4.getStage1(); // just ticked
-        apu.clk = 0; // (clk >> 1) & 3 = 0 -> offset 2 units = 4 cycles
+        ch4.enabled = true;
+        ch4.timer = ch4.period(); ch4.reloaded = true; // just ticked
+        apu.clk = 0; // alignment 0 -> {2,1,0,3}[0] = 2 ticks = 4 cycles
         apu.writeByte(0xFF22, 0x02);
         assert.equal(ch4.timer, 16 + 4);
-        ch4.timer = 3; // mid-countdown: the running countdown is kept
+        ch4.timer = 3; ch4.reloaded = false; // mid-countdown: the running countdown is kept
         apu.writeByte(0xFF22, 0x03);
         assert.equal(ch4.timer, 3);
-        ch4.timer = ch4.getStage1();
+        ch4.timer = ch4.period(); ch4.reloaded = true;
         apu.clk = 4; // alignment 2 -> offset 0
         apu.writeByte(0xFF22, 0x02);
         assert.equal(ch4.timer, 16);
+        ch4.reloaded = true;
+        apu.cgbRevision = 'C';               // CGB-C and older: {2,1,4,3}
+        apu.writeByte(0xFF22, 0x02);
+        assert.equal(ch4.timer, 16 + 8);
     });
 
-    test('the restarted divider ticks on the same 8-cycle grid (clk = 4 mod 8) as stage 1 after a trigger', () => {
+    test('the counter increments on the grid clk = 4 mod 8 after an NR43 reload write and after a trigger', () => {
         for (const code of [1, 2, 3, 5, 7]) {
             for (let clk = 0; clk < 16; clk += 2) {   // a CPU access lands on an even APU cycle
                 const apu = powerOn();
                 const ch4 = apu.ch4;
                 apu.writeByte(0xFF21, 0xF0);
                 apu.writeByte(0xFF22, 0x01);
-                apu.writeByte(0xFF23, 0x80);
-                ch4.running = true;
-                ch4.timer = ch4.getStage1();          // the counter ticked in this very cycle
+                ch4.timer = ch4.period(); ch4.reloaded = true; // the counter ticked in this very cycle
                 apu.clk = clk;
                 apu.writeByte(0xFF22, code);
-                const firstTick = clk + ch4.timer;
-                assert.equal(firstTick & 7, 4, `code ${code} clk ${clk}`);
+                assert.equal((clk + ch4.timer) & 7, 4, `NR43 code ${code} clk ${clk}`);
                 assert.ok(ch4.timer >= code * 8 && ch4.timer < code * 8 + 8);
-                // a trigger at the same clk starts stage 1 on the same grid
+                // a trigger from off at the same clk (fresh channel) starts on the same grid
+                ch4.timer = 0;
                 apu.writeByte(0xFF23, 0x80);
-                assert.equal((clk + ch4.armTimer) & 7, 4);
+                assert.equal((clk + ch4.timer) & 7, 4, `trigger code ${code} clk ${clk}`);
             }
         }
     });
@@ -681,89 +748,184 @@ describe('extra length clocking (NRx4)', () => {
     });
 });
 
-describe('sweep', () => {
-    // DMG-style immediate overflow checks; the CGB delays are tested separately below.
-    function setup(nr10, freq, cgb = false) {
-        const apu = powerOn();
-        apu.ch1.delayedSweepCheck = cgb;
+describe('sweep (SameBoy pipeline)', () => {
+    // Trigger channel 1 from off at clk 0 (lfDiv = 1, single speed).
+    function setup(nr10, freq, cgb = true, rev = 'E') {
+        const apu = new APU();
+        apu.cgbMode = cgb;
+        apu.cgbRevision = rev;
+        apu.writeByte(0xFF26, 0x80);
         apu.writeByte(0xFF12, 0x08);
         apu.writeByte(0xFF10, nr10);
         apu.writeByte(0xFF13, freq & 0xFF);
         apu.writeByte(0xFF14, 0x80 | (freq >> 8));
         return apu;
     }
+    // A sweep tick now (frame sequencer step 2) with the sweep countdown about to reach 7.
+    function sweepTick(apu) {
+        apu.fsStep = 2;
+        apu.sweepCountdown = 6;
+        apu.stepFrameSequencer();
+    }
 
-    test('trigger with shift > 0 runs the overflow check', () => {
-        assert.equal(setup(0x01, 0x7FF).ch1.enabled, false);
-        assert.equal(setup(0x11, 0x7FF).ch1.enabled, false);
+    test('the trigger overflow check lands 3 + shift 1 MHz edges after a trigger from off', () => {
+        for (const [cgb, rev] of [[true, 'E'], [true, 'D'], [true, 'C'], [false, 'E']]) {
+            for (let s = 1; s <= 7; s++) {
+                const apu = setup(s, 0x7FF, cgb, rev);
+                // 1 MHz edges at clk = 2 mod 4: the (3 + s)-th is at 2 + 4 * (2 + s)
+                const at = 10 + 4 * s;
+                apu.step(at - 2);
+                assert.equal(apu.ch1.enabled, true, `cgb=${cgb}${rev} shift ${s}: not yet`);
+                apu.step(2);
+                assert.equal(apu.ch1.enabled, false, `cgb=${cgb}${rev} shift ${s}: stopped at ${at}`);
+            }
+        }
         assert.equal(setup(0x10, 0x7FF).ch1.enabled, true); // shift 0: no calculation
+        const a = setup(0x10, 0x7FF); a.step(64);
+        assert.equal(a.ch1.enabled, true);
     });
 
-    test('CGB: the trigger overflow check lands 36 cycles after the trigger', () => {
-        const apu = setup(0x01, 0x7FF, true);
-        assert.equal(apu.ch1.enabled, true);
-        apu.step(32);
-        assert.equal(apu.ch1.enabled, true);
-        apu.step(8);
-        assert.equal(apu.ch1.enabled, false);
+    test('restarting a running channel checks one 1 MHz edge sooner (2 + shift)', () => {
+        for (let s = 1; s <= 7; s++) {
+            const apu = setup(s, 0x100);
+            apu.step(64);
+            assert.equal(apu.ch1.enabled, true);
+            apu.writeByte(0xFF13, 0xFF);
+            apu.writeByte(0xFF14, 0x87);         // restart at clk 64 with 0x7FF
+            const at = 6 + 4 * s;
+            apu.step(at - 2);
+            assert.equal(apu.ch1.enabled, true, `shift ${s}`);
+            apu.step(2);
+            assert.equal(apu.ch1.enabled, false, `shift ${s}`);
+        }
     });
 
-    test('CGB: the overflow check after a sweep update is delayed 32 cycles', () => {
-        const apu = setup(0x11, 0x500, true);
-        apu.step(64); // past the trigger lock
-        apu.ch1.tickSweep();
-        assert.equal(apu.ch1.freq, 0x780);
-        assert.equal(apu.ch1.enabled, true);
-        apu.step(16);
-        assert.equal(apu.ch1.enabled, true); // the follow-up check is delayed 32 cycles
-        apu.step(24);
-        assert.equal(apu.ch1.enabled, false);
-    });
-
-    test('sweep is enabled on trigger if period or shift is non-zero', () => {
-        assert.equal(setup(0x10, 0x100).ch1.sweepEnabled, true);
-        assert.equal(setup(0x01, 0x100).ch1.sweepEnabled, true);
-        assert.equal(setup(0x08, 0x100).ch1.sweepEnabled, false);
-    });
-
-    test('timer treats period 0 as 8 and only calculates with period > 0', () => {
-        const apu = setup(0x01, 0x400);
-        const ch1 = apu.ch1;
-        assert.equal(ch1.sweepTimer, 8);
-        for (let i = 0; i < 8; i++) ch1.tickSweep();
-        assert.equal(ch1.freq, 0x400);    // period 0: reload but no update
-        assert.equal(ch1.sweepTimer, 8);
-        apu.writeByte(0xFF10, 0x11);
-        for (let i = 0; i < 8; i++) ch1.tickSweep();
-        assert.equal(ch1.freq, 0x600);
-    });
-
-    test('update writes shadow and channel frequency, then checks overflow again', () => {
+    test('a sweep tick applies the precomputed addend; its overflow check comes 2 + shift edges later', () => {
         const apu = setup(0x11, 0x500);
-        apu.ch1.tickSweep();
+        apu.step(64);                            // trigger check done: shadow 0x500, addend 0x280
+        assert.equal(apu.sweepShadow, 0x500);
+        sweepTick(apu);                          // at clk 64
         assert.equal(apu.ch1.freq, 0x780);
-        assert.equal(apu.ch1.shadowFreq, 0x780);
-        assert.equal(apu.ch1.enabled, false); // 0x780 + 0x3C0 overflows
+        assert.equal(apu.sweepAddend, 0x3C0);
+        apu.step(8);
+        assert.equal(apu.ch1.enabled, true);     // 0x780 + 0x3C0 overflows, but not yet checked
+        apu.step(2);                             // 3rd edge after the tick: clk 74
+        assert.equal(apu.ch1.enabled, false);
+        assert.equal(apu.sweepShadow, 0x780);
+    });
+
+    test('a sweep tick clocked by a DIV write checks one edge sooner (SameBoy during_div_write)', () => {
+        const apu = setup(0x11, 0x500);
+        apu.step(64);
+        apu.fsTimer = 5000;                      // DIV-APU bit set: the reset is a falling edge
+        apu.fsStep = 2; apu.sweepCountdown = 6;
+        apu.divReset();
+        assert.equal(apu.ch1.freq, 0x780);
+        assert.equal(apu.sweepReload, 1);
+        apu.step(4);
+        assert.equal(apu.ch1.enabled, true);
+        apu.step(2);                             // 2nd edge: clk 70
+        assert.equal(apu.ch1.enabled, false);
+    });
+
+    test('period 0: the countdown wraps without calculating; an NR10 write at countdown 7 calculates at once', () => {
+        const apu = setup(0x01, 0x400);
+        apu.step(64);
+        assert.equal(apu.sweepCountdown, 7);
+        for (let i = 0; i < 8; i++) { apu.fsStep = 2; apu.stepFrameSequencer(); }
+        assert.equal(apu.ch1.freq, 0x400);
+        assert.equal(apu.sweepCountdown, 7);
+        apu.writeByte(0xFF10, 0x11);
+        assert.equal(apu.ch1.freq, 0x600);       // addend 0x200 + shadow 0x400
+        assert.equal(apu.sweepCountdown, 1 ^ 7);
     });
 
     test('frequency writes do not touch the shadow register', () => {
         const apu = setup(0x12, 0x404);
+        apu.step(64);
         apu.writeByte(0xFF13, 0x00);
         assert.equal(apu.ch1.freq, 0x400);
-        assert.equal(apu.ch1.shadowFreq, 0x404);
-        apu.ch1.tickSweep();
+        assert.equal(apu.sweepShadow, 0x404);
+        sweepTick(apu);
         assert.equal(apu.ch1.freq, 0x505);
     });
 
-    test('leaving negate mode after a negate calculation disables the channel', () => {
-        const apu = setup(0x19, 0x400);   // negate calc on trigger (shift > 0)
+    test('negate: the tick subtracts the delta; leaving negate mode after the calculation disables the channel', () => {
+        const apu = setup(0x19, 0x400);
+        apu.step(64);                            // negate calculation done: addend = ~0x200
         assert.equal(apu.ch1.enabled, true);
+        sweepTick(apu);
+        assert.equal(apu.ch1.freq, 0x200);
+        apu.step(64);
         apu.writeByte(0xFF10, 0x11);
         assert.equal(apu.ch1.enabled, false);
 
-        const b = setup(0x18, 0x400);     // shift 0: no calculation yet
+        const early = setup(0x19, 0x400);        // calculation still pending: nothing completed yet
+        early.writeByte(0xFF10, 0x11);
+        assert.equal(early.ch1.enabled, true);
+        const b = setup(0x18, 0x400);            // shift 0: no calculation
         b.writeByte(0xFF10, 0x10);
         assert.equal(b.ch1.enabled, true);
+    });
+
+    test('DMG and CGB-C treat the old negate bit as set on NR10 writes', () => {
+        // 0x555 + (0x555 >> 1) = 0x7FF: no overflow, but one more counts as one on DMG / CGB-C
+        for (const [cgb, rev, alive] of [[true, 'E', true], [true, 'D', true], [true, 'C', false], [false, 'E', false]]) {
+            const apu = setup(0x11, 0x555, cgb, rev);
+            apu.step(64);
+            assert.equal(apu.ch1.enabled, true);
+            apu.writeByte(0xFF10, 0x11);
+            assert.equal(apu.ch1.enabled, alive, `cgb=${cgb} ${rev}`);
+        }
+    });
+
+    test('restart hold: 2 - lfDiv ticks, +2 on CGB other than CGB-D; a tick inside it keeps the addend', () => {
+        assert.equal(setup(0x11, 0x400, true, 'E').ch1RestartHold, 3);
+        assert.equal(setup(0x11, 0x400, true, 'C').ch1RestartHold, 3);
+        assert.equal(setup(0x11, 0x400, true, 'D').ch1RestartHold, 1);
+        assert.equal(setup(0x11, 0x400, false).ch1RestartHold, 1);
+        const apu = setup(0x11, 0x400);
+        sweepTick(apu);                          // right after the trigger: shadow still 0
+        assert.equal(apu.ch1.freq, 0x200);
+        assert.equal(apu.sweepAddend, 0x200);    // not reloaded from the new frequency
+        apu.step(4);
+        assert.equal(apu.ch1RestartHold, 1);
+        apu.step(4);
+        assert.equal(apu.ch1RestartHold, 0);
+    });
+
+    test('CGB-E: an NR10 write right after the reload timer was set reloads the calculation from the new shift', () => {
+        const apu = setup(0x13, 0x100);          // from off: reload timer 3
+        apu.step(4);                             // one edge: 2
+        assert.equal(apu.sweepReload, 2);
+        apu.writeByte(0xFF10, 0x15);
+        assert.equal(apu.sweepCalc, 5);
+        apu.writeByte(0xFF10, 0x10);             // still at 2: shift 0 cancels the calculation
+        assert.equal(apu.sweepCalc, 0);
+        assert.equal(apu.sweepReload, 0);
+        apu.step(64);
+        assert.equal(apu.ch1.enabled, true);
+    });
+
+    test('pipeline state survives a savestate round trip; old savestates still load', () => {
+        const a = setup(0x23, 0x300);
+        a.step(6);
+        const data = JSON.parse(JSON.stringify(a.save()));
+        const b = new APU();
+        b.load(data);
+        for (const k of ['sweepCountdown', 'sweepCalc', 'sweepReload', 'sweepAddend', 'sweepShadow', 'ch1RestartHold', 'ch1Completed', 'clk']) {
+            assert.equal(b[k], a[k], k);
+        }
+        a.step(200); b.step(200);
+        assert.equal(b.sweepShadow, a.sweepShadow);
+        // old format: shadowFreq / sweepTimer in ch1, no pipeline
+        delete data.sweep;
+        Object.assign(data.ch1, { shadowFreq: 0x300, sweepTimer: 2, sweepNegUsed: false });
+        const c = new APU();
+        c.load(data);
+        assert.equal(c.sweepShadow, 0x300);
+        assert.equal(c.sweepAddend, 0x300 >> 3);
+        assert.equal(c.sweepCountdown, 5);       // reaches 7 after 2 ticks
     });
 });
 
@@ -953,28 +1115,34 @@ describe('model selection and savestates of the new state', () => {
 
     test('envelope/sweep/wave buffer state round-trips; old savestates still load', () => {
         const a = powerOn();
-        a.ch1.delayedSweepCheck = false;
         a.writeByte(0xFF12, 0x08); a.writeByte(0xFF10, 0x19); a.writeByte(0xFF14, 0x84);
+        a.step(64);                              // negate calculation completed
         a.ch3.sampleBuf = 0x5A; a.ch3.readAge = 0;
         const data = JSON.parse(JSON.stringify(a.save()));
         const b = new APU();
         b.load(data);
-        assert.equal(b.ch1.sweepNegUsed, true);
+        assert.notEqual(b.ch1Completed, 0);
+        assert.equal(b.ch1Completed, a.ch1Completed);
         assert.equal(b.ch1.envRunning, true);
         assert.equal(b.ch3.sampleBuf, 0x5A);
         assert.equal(b.ch3.readAge, 0);
 
-        for (const k of ['sweepNegUsed', 'envRunning']) delete data.ch1[k];
+        // pre-pipeline savestate: sweep state in ch1, no envRunning / sampleBuf / readAge
+        delete data.sweep;
+        Object.assign(data.ch1, { shadowFreq: 0x400, sweepTimer: 1, sweepNegUsed: false });
+        delete data.ch1.envRunning;
         for (const k of ['sampleBuf', 'readAge']) delete data.ch3[k];
         data.ch3.waveRam[0] = 0x12; data.ch3.pos = 1;
         const c = new APU();
         c.load(data);
-        assert.equal(c.ch1.sweepNegUsed, false);
+        assert.equal(c.ch1Completed, 0);
+        assert.equal(c.sweepShadow, 0x400);
         assert.equal(c.ch1.envRunning, true);
         assert.equal(c.ch3.sampleBuf, 0x12);
         assert.equal(c.ch3.readAge, -1);
     });
 });
+
 
 test('large step() calls produce the same samples as many small ones (no zero-filled gaps)', () => {
     const run = (chunk) => {
@@ -1040,54 +1208,106 @@ describe('PCM12 / PCM34 and CGB timing state', () => {
         const b = new APU();
         b.load(data);
         assert.equal(b.clk, a.clk);
-        assert.equal(b.ch4.counter, a.ch4.counter);
-        assert.equal(b.ch4.running, a.ch4.running);
-        assert.equal(b.ch1.sweepCheckTimer, a.ch1.sweepCheckTimer);
+        for (const k of ['counter', 'timer', 'counterActive', 'bgActive', 'delayedStart']) assert.equal(b.ch4[k], a.ch4[k], k);
+        assert.equal(b.fsPending, a.fsPending);
         assert.equal(b.ch1.suppressed, a.ch1.suppressed);
         a.step(5000); b.step(5000);
         assert.equal(b.ch4.lfsr, a.ch4.lfsr);
-        // old savestates without the new fields still load
-        for (const k of ['running', 'armTimer', 'counter', 'prevBit']) delete data.ch4[k];
-        delete data.clk;
-        assert.doesNotThrow(() => new APU().load(data));
+        assert.equal(b.ch4.counter, a.ch4.counter);
+        // old savestates (running / armTimer noise state, no clk / fsPending) still load and play
+        for (const k of ['counterActive', 'bgActive', 'startedDacOff', 'didStep', 'reloaded', 'delayedStart', 'counter']) delete data.ch4[k];
+        Object.assign(data.ch4, { running: true, armTimer: 0, prevBit: 0 });
+        delete data.clk; delete data.fsPending;
+        const c = new APU();
+        assert.doesNotThrow(() => c.load(data));
+        const l0 = c.ch4.lfsr;
+        c.step(2000);
+        assert.notEqual(c.ch4.lfsr, l0);
     });
 });
 
-describe('CGB: restart right after a negate-mode sweep update', () => {
-    // NR10 = period 1, shift 7, negate or add; the channel runs at 0x7FF and the sweep tick lowers it.
-    function restartTimer(nr10, ageBeforeRestart) {
-        const apu = powerOnModel(true);
-        apu.writeByte(0xFF12, 0x80);
-        apu.writeByte(0xFF10, nr10);
-        apu.writeByte(0xFF13, 0xF0);
-        apu.writeByte(0xFF14, 0x86);
-        const ch = apu.ch1;
-        ch.trigAge = 1000;
-        ch.sweepTimer = 1;
-        ch.tickSweep();                       // sweep update: frequency changes
-        if (ageBeforeRestart > 0) ch.sweepUpdAge = ageBeforeRestart;
-        const phase = ch.timer & 3;
-        ch.freq = 0x7F0;                      // same period either way, isolate the delay
-        ch.trigger(0);
-        return ch.timer - phase - (2048 - 0x7F0) * 4;
+describe('pulse start delay (SameBoy NRx4 trigger, lf_div)', () => {
+    // timer = ((freq ^ 0x7FF) * 2 + delay + 1) ticks of 2 system cycles
+    function start(clk, wasActive, cgb = true, rev = 'E', ds = false) {
+        const apu = powerOnModel(cgb);
+        apu.cgbRevision = rev;
+        if (ds) apu.mmu = { cgbMode: cgb, ioHandler: { doubleSpeed: true } };
+        apu.writeByte(0xFF17, 0xF0);
+        apu.writeByte(0xFF18, 0x00);
+        if (wasActive) apu.writeByte(0xFF19, 0x87);
+        apu.clk = clk;
+        apu.writeByte(0xFF19, 0x87);
+        return apu.ch2.timer / 2 - ((0x700 ^ 0x7FF) * 2 + 1);
     }
 
-    test('negate-mode update just before the restart lengthens the first step by 2 cycles', () => {
-        const base = restartTimer(0x1F, 500);  // update long ago
-        const fresh = restartTimer(0x1F, 0);   // update right before the restart
-        assert.equal(fresh - base, 2);
+    test('lfDiv is set at every single-speed CPU access, alternates in double speed', () => {
+        const apu = powerOn();
+        for (const clk of [0, 4, 8, 12]) { apu.clk = clk; assert.equal(apu.lfDiv(), 1); }
+        apu.clk = 2; assert.equal(apu.lfDiv(), 0);
     });
 
-    test('an additive update does not change the restart delay', () => {
-        assert.equal(restartTimer(0x17, 0), restartTimer(0x17, 500));
+    test('from off: 6 - lfDiv ticks; restart: 4 - lfDiv ticks', () => {
+        assert.equal(start(0, false), 5);
+        assert.equal(start(2, false), 6);
+        assert.equal(start(0, true), 3);
+        assert.equal(start(2, true), 4);
     });
 
-    test('update age and direction survive a savestate round trip', () => {
-        const apu = powerOnModel(true);
-        apu.ch1.sweepUpdAge = 3; apu.ch1.sweepUpdNeg = true;
-        const b = new APU();
-        b.load(JSON.parse(JSON.stringify(apu.save())));
-        assert.equal(b.ch1.sweepUpdAge, 3);
-        assert.equal(b.ch1.sweepUpdNeg, true);
+    test('CGB-C and older in double speed: 6 + lfDiv ticks from off', () => {
+        assert.equal(start(0, false, true, 'C', true), 7);
+        assert.equal(start(2, false, true, 'C', true), 6);
+        assert.equal(start(0, false, true, 'E', true), 5);
+        assert.equal(start(0, false, false, 'E', false), 5); // DMG
+    });
+});
+
+describe('audio output unchanged for plain notes', () => {
+    // Every 8th left sample (x 1e4, rounded) of a plain note, generated with the APU before the
+    // timing rework (HEAD bbbebe4): 4000 cycles after power-on, write the registers, 12000 x step(4).
+    const REF = {
+        square: [[[0xFF16, 0x80], [0xFF17, 0xF3], [0xFF18, 0x83], [0xFF19, 0x87]],
+            [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,875,1479,1455,1432,1409,1387,-120,-118,-116,-114,-112,1380,1358,1337,1315,1294,-223,-220,-216,-213,-209,511,1276,1256,1236,1217,1197,-307,-302,-297,-293,-288,1208,1189,1170,1151,1133,-383,-377,-371,-365,-359,209,1132,1114,1097,1079,1062,-441,-434,-427,-420,-414,1085,1068,1051,1034,1018,-497,-489,-481,-473,-466,-83,1029,1013,997,981,965,-537,-528,-520,-511,-503,998,982,966,951,936,-578,-569,-560,-551,-542,-338,956,941,926,911,897,-605,-595,-586,-577,-567,935,920,906,891,877,-637,-626,-617,-607,-597,-525,904,889,875,861,847,-654,-644,-633,-623,-613,891,876,862,849]],
+        noise: [[[0xFF21, 0xF1], [0xFF22, 0x24], [0xFF23, 0x80]],
+            [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1483,1459,1436,1413,1391,1369,1347,1325,1304,-209,1279,1259,1239,1219,1200,1181,1162,1143,313,-372,1122,1104,1086,1069,1052,1035,1019,1002,-253,-511,987,971,956,940,925,911,896,-617,-607,-598,904,889,875,861,848,834,821,510,811,-265,801,788,776,764,751,740,-767,-130,736,-763,745,733,722,710,699,500,693,-745,-811,692,697,686,675,664,654,-848,-835,-821,-808,-796,587,706,695,684,-452,679,668,657,647,636,-78,632,622,612,-885,625,615,605,595,-911,-701,599,590,-917,587,594,584,575,566,573,-927,571,562,-931,-916,473]],
+    };
+    for (const [name, [writes, ref]] of Object.entries(REF)) {
+        test(`${name} note`, () => {
+            const apu = new APU();
+            apu.writeByte(0xFF26, 0x80);
+            apu.writeByte(0xFF24, 0x77); apu.writeByte(0xFF25, 0xFF);
+            apu.step(4000);
+            for (const [a, v] of writes) apu.writeByte(a, v);
+            for (let i = 0; i < 12000; i++) apu.step(4);
+            const s = apu.ringBuffer.subarray(0, apu.count * 2);
+            const got = [];
+            for (let i = 0; i < s.length; i += 8) got.push(Math.round(s[i] * 1e4));
+            assert.equal(got.length, ref.length);
+            for (let i = 0; i < ref.length; i++) assert.ok(Math.abs(got[i] - ref[i]) <= 2, `${name} sample ${i}: ${got[i]} vs ${ref[i]}`);
+        });
+    }
+});
+
+describe('write phases', () => {
+    test('no APU register has a write phase (SameBoy conflict maps: only NR10 in CGB double speed, written at the same cycle)', () => {
+        const apu = powerOn();
+        for (let a = 0xFF10; a <= 0xFF3F; a++) assert.equal(apu.writePhase(a), 0);
+    });
+});
+
+describe('frame sequencer event inside the M-cycle', () => {
+    test('the DIV-APU event runs before the APU ticks of the M-cycle the bit falls in', () => {
+        const apu = powerOn();
+        apu.fsTimer = 8192 - 8;
+        const s = apu.fsStep;
+        apu.step(4);                              // ends at 8192 - 4: event due, not yet run
+        assert.equal(apu.fsStep, s);
+        assert.equal(apu.fsPending, true);
+        apu.step(4);                              // runs first thing in the next M-cycle
+        assert.equal(apu.fsStep, (s + 1) & 7);
+        assert.equal(apu.fsTimer, 0);
+        apu.fsTimer = 8192 - 8;
+        apu.step(4);
+        apu.divReset();                           // DIV reset cancels the pending edge (it clocks its own)
+        assert.equal(apu.fsPending, false);
     });
 });

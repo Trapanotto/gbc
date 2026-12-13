@@ -212,3 +212,31 @@ test('fromJSON skips invalid entries and tolerates non-arrays', () => {
 test('constructor starts with an empty list', () => {
   assert.deepEqual(new CheatSet().list, []);
 });
+
+test('applyRam passes the bank byte as the third argument', () => {
+  const set = new CheatSet();
+  set.add('01F23BC0'); // bank 0x01
+  set.add('023344D5'); // bank 0x02, addr 0xD544
+  set.add('0A5566A1'); // bank 0x0A, addr 0xA166
+  const writes = [];
+  set.applyRam((addr, value, bank) => writes.push([addr, value, bank]));
+  assert.deepEqual(writes, [[0xC03B, 0xF2, 0x01], [0xD544, 0x33, 0x02], [0xA166, 0x55, 0x0A]]);
+});
+
+test('applyRam with mmu.cheatWrite targets the bank without changing the game banking', async () => {
+  const { MMU } = await import('../js/mmu.js');
+  const mmu = new MMU();
+  mmu.verbose = false;
+  const rom = new Uint8Array(0x8000);
+  rom[0x143] = 0x80; rom[0x147] = 0x1B; rom[0x149] = 3; // CGB, MBC5+RAM+BATTERY, 32 KiB RAM
+  mmu.loadRom(rom);
+  mmu.writeByte(0xFF70, 5);
+  const set = new CheatSet();
+  set.add('02112 3A0'); // bank 2, value 0x11, addr 0xA023
+  set.add('03225 4D0'); // bank 3, value 0x22, addr 0xD054
+  set.applyRam((a, v, b) => mmu.cheatWrite(a, v, b));
+  assert.equal(mmu.eram[2 * 8192 + 0x23], 0x11);
+  assert.equal(mmu.wram[3 * 4096 + 0x54], 0x22);
+  assert.equal(mmu.ramBank, 0);
+  assert.equal(mmu.wramBank, 5);
+});

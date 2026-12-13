@@ -37,7 +37,8 @@
 // half dot of CGB double speed itself) and can be brought to a T-cycle other than the
 // M-cycle edge: a write to a PPU register reaches the PPU at that register's phase
 // (PPU.writePhase: -2..+1 T-cycles around T_WRITE, from SameBoy's cycle_write conflict
-// maps) and a write to IF one T-cycle after the edge (IF_WRITE_PHASE). Timer, serial, APU
+// maps; STAT and LCDC writes that SameBoy does in two steps first put an intermediate value at
+// PPU.prePhase) and a write to IF one T-cycle after the edge (IF_WRITE_PHASE). Timer, serial, APU
 // and OAM DMA stay on the edge; the PPU's offset from them (ppuLag) is closed by the next
 // advance - at the latest at the end of the instruction - so IF & IE are always sampled at
 // T_IRQ with every component at the same T-cycle, and a PPU request raised at or before
@@ -54,6 +55,8 @@
 //  - Without a bus (unit tests with a mock MMU) nothing is advanced: the
 //    caller steps the peripherals by the returned cycles, as before, and all
 //    accesses of an instruction are seen at its start.
+
+import { NO_PRE } from './ppu.js';
 
 const FZ = 0x80; // Zero
 const FN = 0x40; // Subtract
@@ -123,6 +126,11 @@ export class CPU {
         // State
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
+
+        // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
+        // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
+        // A hardware property like ppu.cgbRevision: kept across reset(), saved in states.
+        this.gbaMode = false;
     }
 
     // Let the CPU drive the rest of the machine (see the header comment).
@@ -146,17 +154,57 @@ export class CPU {
 
     // isCGB: CGB hardware. cgbFeatures: the cartridge unlocked CGB mode; otherwise the CGB boot
     // ROM leaves the console in DMG compatibility mode (different DE/HL).
+    // gbaMode (CGB hardware only): the AGB boot ROM ends with an extra INC B (Pan Docs "Power Up
+    // Sequence", CPU registers): B is one more than on the CGB and the flags are those of that
+    // INC: CGB mode A=11 F=00 B=01; DMG mode B=01 (B=00 + 1; the CGB's licensee title checksum
+    // case is not modelled, as for the CGB) with Z=0 H=0 N=0 C=0, so F=00.
+    //
+    // Cold start (mmu.bootRomActive, a user-supplied boot ROM: see MMU.startBoot): the machine is
+    // in true power-on state, PC=0 with every register 0, and the hardware model is the boot
+    // ROM's (mmu.bootRomKind), whatever the arguments say. A CGB boot ROM starts in CGB mode for
+    // a CGB cartridge and in DMG compatibility for a DMG-only one (what its KEY0 write selects;
+    // see IO.bootLocked for the latch when FF50 is written).
     reset(isCGB = false, cgbFeatures = isCGB) {
+        const mmu = this.mmu;
+        const headerCgb = () => {
+            const r = mmu.rom, c = r && r.length > 0x143 ? r[0x143] : 0;
+            return c === 0x80 || c === 0xC0;
+        };
+        if (mmu.bootRomActive && mmu.bootRomKind) {
+            const cgb = mmu.bootRomKind === 'cgb';
+            mmu.cgbHardware = cgb;
+            mmu.cgbMode = cgb && headerCgb();
+            mmu.bootHwForced = true;
+            this.a = this.f = this.b = this.c = this.d = this.e = this.h = this.l = 0;
+            this.sp = 0;
+            this.pc = 0;
+            this.ticks = 0;
+            this.pend = -LOOKAHEAD;
+            this.flushed = 0;
+            this.apuPend = 0;
+            this.ppuLag = 0;
+            this.ime = false;
+            this.special = 0;
+            console.log(`CPU Reset (cold start, ${mmu.bootRomKind} boot ROM)`);
+            return;
+        }
+        if (mmu.bootHwForced) { // the boot ROM was removed after a cold start: back to the cartridge's own model
+            mmu.bootHwForced = false;
+            mmu.cgbMode = headerCgb();
+            mmu.cgbHardware = mmu.cgbMode;
+            isCGB = mmu.cgbHardware; cgbFeatures = mmu.cgbMode;
+        }
+        const agb = isCGB && this.gbaMode;
         if (isCGB && !cgbFeatures) {
             this.a = 0x11;
-            this.f = 0x80;
-            this.b = 0x00; this.c = 0x00;
+            this.f = agb ? 0x00 : 0x80;
+            this.b = agb ? 0x01 : 0x00; this.c = 0x00;
             this.d = 0x00; this.e = 0x08;
             this.h = 0x00; this.l = 0x7C;
         } else if (isCGB) {
             this.a = 0x11;
-            this.f = 0x80;
-            this.b = 0x00; this.c = 0x00;
+            this.f = agb ? 0x00 : 0x80;
+            this.b = agb ? 0x01 : 0x00; this.c = 0x00;
             this.d = 0xFF; this.e = 0x56;
             this.h = 0x00; this.l = 0x0D;
         } else {
@@ -338,8 +386,17 @@ export class CPU {
             // PPU registers: the PPU sees the write at its own phase (PPU.writePhase). IF: the
             // CPU's write lands one T-cycle after the M-cycle edge (SameBoy GB_CONFLICT_WRITE_CPU
             // for IF on every model), so a PPU request raised in that T-cycle is overwritten.
-            const d = ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) && this.ppu !== null
-                ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE : 0);
+            const ppuReg = ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) && this.ppu !== null;
+            const d = ppuReg ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE : 0);
+            // Two-step writes (STAT, LCDC; PPU.prePhase): a first value reaches the PPU at its own
+            // T-cycle, then the written value at `d`.
+            if (ppuReg && addr <= 0xFF41 && !mmu.dmaActive) {
+                const p = this.ppu.prePhase(addr, val);
+                if (p !== NO_PRE) {
+                    if (this.bus !== null) this.syncPpu(p);
+                    this.ppu.preWrite(addr, val);
+                }
+            }
             if (d !== 0 && this.bus !== null) this.syncPpu(d);
             else this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
@@ -1130,7 +1187,8 @@ export class CPU {
             halted: this.halted,
             eiPending: this.eiPending,
             haltBug: this.haltBug,
-            locked: this.locked
+            locked: this.locked,
+            gbaMode: this.gbaMode
         };
     }
 
@@ -1152,5 +1210,6 @@ export class CPU {
         this.eiPending = !!data.eiPending;
         this.haltBug = !!data.haltBug;
         this.locked = !!data.locked;
+        this.gbaMode = !!data.gbaMode; // absent in older states: CGB
     }
 }

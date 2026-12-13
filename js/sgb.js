@@ -12,9 +12,14 @@
 // for CGB carts) and the host has not switched the SGB features off (`enabled`).
 //
 // Implemented: PAL01/23/03/12, PAL_SET, PAL_TRN, PAL_PRI (flag only), ATTR_BLK/LIN/DIV/CHR,
-// ATTR_TRN, ATTR_SET, MASK_EN, MLT_REQ (joypad IDs; players 2-4 have no buttons pressed),
-// CHR_TRN, PCT_TRN (border). Accepted and ignored: SOUND, SOU_TRN, DATA_SND, DATA_TRN, JUMP,
-// ATRC_EN, TEST_EN, ICON_EN, OBJ_TRN and unknown codes.
+// ATTR_TRN, ATTR_SET, MASK_EN, MLT_REQ (joypad IDs, per-player input via setPlayerInput),
+// CHR_TRN, PCT_TRN (border), ICON_EN bit 2 (suppresses further commands), SOUND (decoded and
+// reported through onSound/onMute; no SNES audio is played). Parsed and stored, no effect:
+// ATRC_EN, TEST_EN, OBJ_TRN, SOU_TRN, PAL_PRI. Accepted and ignored: DATA_SND, DATA_TRN, JUMP
+// (they need a SNES CPU) and unknown codes (>= $1A are stubs on real hardware).
+//
+// Default border (setDefaultBorder): an original generated 256x224 frame (js/sgb-border.js),
+// shown while no game border has been transferred. Game borders always win.
 //
 // Display: the first display-related command attaches this object as the PPU's SGB output
 // (ppu.setSgbOutput): the line renderers then write shade indices 0..3 (after BGP/OBPx) into
@@ -26,6 +31,7 @@
 // With a border (PCT_TRN received) and `showBorder`, `borderShown` is true and present()
 // draws a 256x224 picture (border, game picture at 48,40) to the canvas instead.
 import { Utils } from './utils.js';
+import { buildDefaultBorder } from './sgb-border.js';
 
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 function pack(r, g, b) {
@@ -56,6 +62,15 @@ export class SGB {
         this.showBorder = true;     // "Show SGB border"
         this.onDisplayChange = null; // (borderShown) => void, called when borderShown changes
         this.borderShown = false;
+        this.defaultBorder = 'off';  // 'off' | 'sgb-games' | 'always'
+        this.hostPlayers = 4;        // pads the host provides (players above it press nothing)
+        this.pads = [null, {}, {}, {}]; // buttons of players 2-4 (player 1 is the IO's own pad)
+        this._soundCbs = [];
+        this._muteCbs = [];
+        this._playerCbs = [];
+        this._lastPlayers = 1;
+        this._pt = new Uint32Array(4); // plain DMG colours while only the default border is shown
+        this._defaultLayer = null;
 
         // Packet receiver
         this.packet = new Uint8Array(16);
@@ -79,6 +94,11 @@ export class SGB {
         this.mlt = 0;           // MLT_REQ: players - 1 (0, 1 or 3)
         this.player = 0;        // current joypad (0..3)
         this.palPri = false;
+        this.muted = false;         // SOUND: mute on (volume A = 3)
+        this.iconBits = 0;          // ICON_EN disable bits (bit 2: no further commands)
+        this.attractDisable = false;// ATRC_EN
+        this.testEn = false;        // TEST_EN
+        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] }; // OBJ_TRN
         this.pendCmd = -1;      // *_TRN command waiting for its frame
         this.pendArg = 0;
         this.pendWait = 0;
@@ -115,6 +135,10 @@ export class SGB {
         this.mlt = 0;
         this.player = 0;
         this.palPri = false;
+        this.iconBits = 0;
+        this.attractDisable = false;
+        this.testEn = false;
+        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] };
         this.pendCmd = -1;
         this.pendArg = 0;
         this.pendWait = 0;
@@ -122,6 +146,8 @@ export class SGB {
         this._b64 = {};
         this.updatePal32();
         this.syncOutput();
+        this.setMuted(false);
+        this.emitPlayers();
     }
 
     isSgbRom() {
@@ -145,22 +171,85 @@ export class SGB {
 
     setShowBorder(on) {
         this.showBorder = !!on;
-        this.updateDisplay();
+        this.syncOutput();
     }
 
-    // Attaches / detaches the PPU output stage and updates borderShown.
+    // 'off': only game borders. 'sgb-games': also the generated frame for SGB-capable carts that
+    // have not sent a border. 'always': also for every DMG cart (never for CGB carts/hardware).
+    setDefaultBorder(mode) {
+        if (mode !== 'off' && mode !== 'sgb-games' && mode !== 'always') mode = 'off';
+        this.defaultBorder = mode;
+        this.syncOutput();
+    }
+
+    // Call after a ROM has been loaded if reset() has not run since (reset() does it too).
+    refresh() { this.syncOutput(); }
+
+    get colouring() { return this.enabled && this.colour; }
+    get gameBorder() { return this.enabled && this.colour && this.hasBorder; }
+
+    defaultBorderApplies() {
+        if (this.defaultBorder === 'off' || this.gameBorder) return false;
+        const mmu = this.ppu && this.ppu.mmu;
+        if (!mmu || mmu.cgbHardware || mmu.cgbMode) return false;
+        return this.defaultBorder === 'always' ? true : this.isSgbRom();
+    }
+
+    // Attaches / detaches the PPU output stage and updates borderShown. The output stage is also
+    // attached (plain DMG colours) when only the default border is shown, so present() is used.
     syncOutput() {
         const ppu = this.ppu;
-        if (ppu && typeof ppu.setSgbOutput === 'function') ppu.setSgbOutput(this.enabled && this.colour ? this : null);
+        const attach = this.showBorder ? (this.colouring || this.defaultBorderApplies()) : this.colouring;
+        if (ppu && typeof ppu.setSgbOutput === 'function') ppu.setSgbOutput(attach ? this : null);
         this.borderDirty = true;
         this.updateDisplay();
     }
 
     updateDisplay() {
-        const shown = this.enabled && this.colour && this.hasBorder && this.showBorder;
+        const shown = this.showBorder && (this.gameBorder || this.defaultBorderApplies());
         if (shown === this.borderShown) return;
         this.borderShown = shown;
         if (this.onDisplayChange) this.onDisplayChange(shown);
+    }
+
+    // ---- Host callbacks ---------------------------------------------------------
+
+    // cb(request) for every SOUND command; returns an unsubscribe function.
+    onSound(cb) { return this.addCb(this._soundCbs, cb); }
+    // cb(muted, { fade: true }) when the SGB mute state changes (SOUND volume A = 3 -> mute on).
+    onMute(cb) { return this.addCb(this._muteCbs, cb); }
+    // cb(players) when MLT_REQ changes the number of players (1, 2 or 4).
+    onPlayersChange(cb) { return this.addCb(this._playerCbs, cb); }
+    addCb(list, cb) {
+        if (typeof cb !== 'function') return () => {};
+        list.push(cb);
+        return () => { const i = list.indexOf(cb); if (i >= 0) list.splice(i, 1); };
+    }
+    setMuted(on, notify = true) {
+        on = !!on;
+        if (on === this.muted) return;
+        this.muted = on;
+        if (notify) for (const cb of this._muteCbs.slice()) cb(on, { fade: true });
+    }
+    emitPlayers() {
+        const n = this.players;
+        if (n === this._lastPlayers) return;
+        this._lastPlayers = n;
+        for (const cb of this._playerCbs.slice()) cb(n);
+    }
+
+    // ---- Multiplayer host API ---------------------------------------------------
+
+    // Number of active players requested by MLT_REQ: 1, 2 or 4.
+    get players() { return this.mlt === 0 ? 1 : this.mlt + 1; }
+    // Pads the host provides (1-4). Players above it read as "no buttons pressed".
+    setPlayers(n) { n = n | 0; this.hostPlayers = n < 1 ? 1 : n > 4 ? 4 : n; }
+    // Buttons of player 2-4 (index 1..3): { a, b, select, start, right, left, up, down }.
+    // Player 1 (index 0) is the normal joypad of the IO.
+    setPlayerInput(player, buttons) {
+        player |= 0;
+        if (player < 1 || player > 3) return;
+        this.pads[player] = buttons && typeof buttons === 'object' ? buttons : {};
     }
 
     // ---- Joypad ------------------------------------------------------------------
@@ -184,9 +273,11 @@ export class SGB {
         }
 
         if (!this.receiving || state === 3) return;
-        // A bit is a pulse: only count it when preceded by idle (or the reset pulse)
+        // A bit is a pulse: only count it when preceded by idle (or the reset pulse). Repeated
+        // writes of the same level (wide pulses) are one pulse. A direct change between the two
+        // data levels ($10 <-> $20) is a falling edge on the other line: a new bit as well.
         if (prev === state) return;
-        if (prev !== 3 && prev !== 0) return;
+        if (prev !== 3 && prev !== 0 && !(prev === 1 && state === 2) && !(prev === 2 && state === 1)) return;
 
         const bit = state === 1 ? 1 : 0; // $10 -> 1, $20 -> 0
         if (bit) this.packet[this.bitIndex >> 3] |= 1 << (this.bitIndex & 7);
@@ -205,7 +296,23 @@ export class SGB {
         if (!this.mlt || !this.enabled) return -1;
         const sel = joypadState & 0x30;
         if (sel === 0x30) return 0xC0 | 0x30 | (0x0F - this.player);
-        if (this.player !== 0) return 0xC0 | sel | 0x0F;
+        if (this.player !== 0) {
+            const b = this.player < this.hostPlayers ? this.pads[this.player] || {} : {};
+            let out = 0x0F;
+            if (!(sel & 0x20)) {
+                if (b.a) out &= ~1;
+                if (b.b) out &= ~2;
+                if (b.select) out &= ~4;
+                if (b.start) out &= ~8;
+            }
+            if (!(sel & 0x10)) {
+                if (b.right) out &= ~1;
+                if (b.left) out &= ~2;
+                if (b.up) out &= ~4;
+                if (b.down) out &= ~8;
+            }
+            return 0xC0 | sel | out;
+        }
         return -1;
     }
 
@@ -228,6 +335,7 @@ export class SGB {
 
     processCommand(cmd, d) {
         const w = (i) => d[i] | (d[i + 1] << 8);
+        if ((this.iconBits & 4) && cmd !== 0x0E) return; // ICON_EN: "register file transfer" off
         switch (cmd) {
             case 0x00: this.setPals(0, 1, d); break;   // PAL01
             case 0x01: this.setPals(2, 3, d); break;   // PAL23
@@ -253,9 +361,21 @@ export class SGB {
                 break;
             }
             case 0x0B: this.requestTransfer(cmd, 0); break;      // PAL_TRN
+            case 0x08: this.doSound(d); break;                    // SOUND
+            case 0x09: break;                                     // SOU_TRN: APU data, not played
+            case 0x0C: this.attractDisable = (d[1] & 1) !== 0; break; // ATRC_EN
+            case 0x0D: this.testEn = (d[1] & 1) !== 0; break;     // TEST_EN
+            case 0x0E: this.iconBits = d[1] & 7; break;           // ICON_EN
+            case 0x0F: case 0x10: case 0x12: break;               // DATA_SND, DATA_TRN, JUMP: SNES only
+            case 0x18:                                            // OBJ_TRN: stored, not drawn
+                this.obj = { enable: (d[1] & 1) !== 0, changeColour: (d[1] & 2) !== 0,
+                    palettes: [w(2) & 0x1FF, w(4) & 0x1FF, w(6) & 0x1FF, w(8) & 0x1FF] };
+                break;
             case 0x11: {                                          // MLT_REQ
+                const was = this.mlt;
                 this.mlt = [0, 1, 0, 3][d[1] & 3];
-                this.player &= this.mlt;
+                this.player = was === 0 ? 0 : this.player & this.mlt; // 1 -> 2/4 players: player 1
+                this.emitPlayers();
                 break;
             }
             case 0x13: this.requestTransfer(cmd, d[1]); break;   // CHR_TRN
@@ -274,6 +394,21 @@ export class SGB {
             default:
                 break; // sound / SNES data / unknown commands are accepted and ignored
         }
+    }
+
+    // SOUND: decode per Pan Docs. Volume A = 3 (bits 2-3 both set) is "mute on"; any other
+    // volume turns the mute off again. The SNES sound engine itself is not emulated.
+    doSound(d) {
+        const attr = d[3];
+        const pitchA = attr & 3, volumeA = (attr >> 2) & 3, pitchB = (attr >> 4) & 3, volumeB = (attr >> 6) & 3;
+        const req = {
+            effectA: d[1], effectB: d[2], attributes: attr,
+            pitch: { a: pitchA, b: pitchB }, volume: { a: volumeA, b: volumeB },
+            pitchA, pitchB, volumeA, volumeB,
+            musicScore: d[4], mute: volumeA === 3,
+        };
+        for (const cb of this._soundCbs.slice()) cb(req);
+        this.setMuted(req.mute);
     }
 
     // The first display command switches the PPU to SGB output. Until the game sets palettes,
@@ -390,7 +525,10 @@ export class SGB {
         this.startColour(); // the transfer is read from the SGB's copy of the picture
         this.pendCmd = cmd;
         this.pendArg = arg;
-        this.pendWait = TRANSFER_WAIT;
+        // The transfer reads the first picture drawn completely after the command. Sent during
+        // active display that is the frame after the current one (two VBlanks away); sent during
+        // VBlank (this frame was already handed over) it is the next VBlank.
+        this.pendWait = this.ppu && this.ppu.ly >= 144 ? 1 : TRANSFER_WAIT;
     }
 
     // The 4 KiB a transfer receives: the displayed tiles 0..255 (20 per row) as 2bpp data.
@@ -439,7 +577,7 @@ export class SGB {
     // Called by the PPU when a frame is complete (VBlank) while attached.
     frameDone() {
         if (this.pendCmd >= 0 && --this.pendWait <= 0) this.finishTransfer();
-        const mask = this.ppu.sgbMask;
+        const mask = this.colouring ? this.ppu.sgbMask : 0;
         if (mask !== 1) this.shown.set(this.shades); // 1 = freeze: keep the old picture
         this.composeGame(mask);
     }
@@ -447,6 +585,13 @@ export class SGB {
     composeGame(mask) {
         if (!this.out32) this.out32 = new Uint32Array(this.ppu.frameBuffer.data.buffer);
         const out = this.out32, pal32 = this.pal32;
+        if (!this.colouring) { // default border only: the plain DMG colours of the host
+            const cols = this.ppu.colors, pt = this._pt;
+            for (let c = 0; c < 4; c++) pt[c] = pack(cols[c][0], cols[c][1], cols[c][2]);
+            const sh = this.shades;
+            for (let i = 0; i < 160 * 144; i++) out[i] = pt[sh[i] & 3];
+            return;
+        }
         if (mask === 2) { out.fill(BLACK); return; }
         if (mask === 3) { out.fill(pal32[0]); return; }
         const src = this.shown, attr = this.attr;
@@ -490,6 +635,12 @@ export class SGB {
         this.borderDirty = false;
         const layer = this.borderLayer, pct = this.pct, chr = this.chr;
         if (!layer) return;
+        if (!this.gameBorder) { // generated default frame (window area transparent)
+            if (!this._defaultLayer) this._defaultLayer = buildDefaultBorder();
+            layer.set(this._defaultLayer);
+            this.border32.set(this._defaultLayer);
+            return;
+        }
         const bp = new Uint32Array(64);
         for (let i = 0; i < 64; i++) bp[i] = rgb555(pct[0x800 + i * 2] | (pct[0x801 + i * 2] << 8));
         for (let ty = 0; ty < 28; ty++) {
@@ -534,6 +685,11 @@ export class SGB {
             mlt: this.mlt,
             player: this.player,
             palPri: this.palPri,
+            muted: this.muted,
+            iconBits: this.iconBits,
+            attractDisable: this.attractDisable,
+            testEn: this.testEn,
+            obj: { enable: this.obj.enable, changeColour: this.obj.changeColour, palettes: this.obj.palettes.slice() },
             pendCmd: this.pendCmd,
             pendArg: this.pendArg,
             pendWait: this.pendWait,
@@ -571,6 +727,15 @@ export class SGB {
         this.mlt = [0, 1, 3].includes(data.mlt) ? data.mlt : 0;
         this.player = num(data.player, 0, 3, 0) & this.mlt;
         this.palPri = !!data.palPri;
+        this.iconBits = num(data.iconBits, 0, 7, 0);
+        this.attractDisable = !!data.attractDisable;
+        this.testEn = !!data.testEn;
+        if (data.obj && typeof data.obj === 'object') {
+            const p = Array.isArray(data.obj.palettes) ? data.obj.palettes : [];
+            this.obj = { enable: !!data.obj.enable, changeColour: !!data.obj.changeColour,
+                palettes: [0, 1, 2, 3].map((i) => num(p[i], 0, 511, 0)) };
+        }
+        this.setMuted(!!data.muted);
         this.pendCmd = [0x0B, 0x13, 0x14, 0x15].includes(data.pendCmd) ? data.pendCmd : -1;
         this.pendArg = num(data.pendArg, 0, 255, 0);
         this.pendWait = num(data.pendWait, 0, TRANSFER_WAIT, 0);
@@ -584,5 +749,6 @@ export class SGB {
         if (this.cmdGot >= Math.max(1, this.cmdPackets)) this.cmdGot = 0;
         this.updatePal32();
         this.syncOutput();
+        this.emitPlayers();
     }
 }

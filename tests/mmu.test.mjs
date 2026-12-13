@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MMU, cameraProcess, cameraTestPattern } from '../js/mmu.js';
+import { CPU } from '../js/cpu.js';
 
 // ---- helpers ----
 function makeRom({ type = 0, banks = 2, ramCode = 0, cgb = 0 } = {}) {
@@ -1384,7 +1385,7 @@ test('MMM01: RAM bank mask, ROM bank high/mid select and the MBC1 mode lock', ()
 });
 
 test('unsupported cartridge types still fall back to no mapper', () => {
-    const m = mk({ type: 0x20, banks: 4 }); // MBC6
+    const m = mk({ type: 0x21, banks: 4 }); // no such cartridge type
     assert.equal(m.mbcType, 0);
     assert.equal(m.mapper, null);
     m.writeByte(0x2000, 2);
@@ -1422,4 +1423,651 @@ test('cheats hook: ROM reads go through cheats.romPatch only while patches exist
     m.loadRom(makeRom({ type: 1, banks: 2 }));
     assert.equal(m.mbcType, 1);
     assert.equal(calls.length, 0);
+});
+
+// ============================================================================
+// Boot ROM, MBC6, TAMA5, infrared, rumble, MBC30, common .sav layout, GameShark banks
+// ============================================================================
+const quiet = (fn) => { const l = console.log; console.log = () => {}; try { return fn(); } finally { console.log = l; } };
+const json = (o) => JSON.parse(JSON.stringify(o));
+
+// ---- boot ROM ----
+function dmgBoot() {
+    const b = new Uint8Array(256).fill(0x00);   // NOP sled
+    b[0xFC] = 0x3E; b[0xFD] = 0x01;             // ld a,1
+    b[0xFE] = 0xE0; b[0xFF] = 0x50;             // ldh (FF50),a  -> unmap, falls into the cartridge at 0100
+    b[0x10] = 0xAB;                              // marker
+    return b;
+}
+function cgbBoot() {
+    const b = new Uint8Array(2304);
+    for (let i = 0; i < b.length; i++) b[i] = 0xC0 | (i & 0x3F);
+    return b;
+}
+
+test('boot ROM: DMG overlay 0000-00FF, unmapped by a non-zero write to FF50, one way', () => {
+    const m = mk({ type: 0, banks: 2 });
+    assert.equal(m.hasBootRom, false);
+    assert.deepEqual(m.loadBootRom(new Uint8Array(100)).ok, false);       // wrong size
+    assert.equal(m.loadBootRom(dmgBoot()).ok, true);
+    assert.equal(m.hasBootRom, true);
+    assert.equal(m.bootRomKind, 'dmg');
+    assert.equal(m.bootRomActive, false, 'installing does not touch a running game');
+    assert.equal(m.startBoot(), true);
+    assert.equal(m.bootRomActive, true);
+    assert.equal(m.readByte(0x10), 0xAB);
+    assert.equal(m.readByte(0x00), 0x00);
+    assert.equal(m.readByte(0x100), 0x00, 'cartridge byte 0100 (marker of bank 0) shows above the boot ROM');
+    assert.equal(m.readByte(0x3FFF), 0xE0);
+    m.writeByte(0xFF50, 0x00);                                            // zero does not unmap
+    assert.equal(m.bootRomActive, true);
+    m.writeByte(0xFF50, 0x01);
+    assert.equal(m.bootRomActive, false);
+    assert.equal(m.readByte(0x10), 0x00, 'the cartridge shows through again');
+    assert.equal(m.readByte(0xFF50), 0xFF);
+    m.writeByte(0xFF50, 0x00);
+    assert.equal(m.bootRomActive, false, 'cannot be mapped again by software');
+    assert.equal(m.startBoot(), true);
+    assert.equal(m.bootRomActive, true, 'a cold start maps it again');
+    assert.equal(m.loadBootRom(null).ok, true);
+    assert.equal(m.bootRomActive, false);
+    assert.equal(m.startBoot(), false);
+});
+
+test('boot ROM: CGB image covers 0000-00FF and 0200-08FF, the header page 0100-01FF is the cartridge', () => {
+    const m = mk({ type: 0, banks: 2, cgb: 0x80 });
+    const boot = cgbBoot();
+    assert.equal(m.loadBootRom(boot).kind, 'cgb');
+    m.startBoot();
+    for (const a of [0x00, 0xFF, 0x200, 0x4AB, 0x8FF]) assert.equal(m.readByte(a), boot[a], a.toString(16));
+    assert.equal(m.readByte(0x143), 0x80, 'header byte');
+    assert.equal(m.readByte(0x900), 0x00, 'above the boot ROM: cartridge');
+    m.writeByte(0xFF50, 0x11);
+    assert.equal(m.readByte(0x4AB), 0x00);
+});
+
+test('boot ROM: loadRom maps it with power-on state (IF = 0), without it the post-boot IF = E1 stays', () => {
+    const m = new MMU(); m.verbose = false;
+    m.loadRom(makeRom({ type: 0 }));
+    assert.equal(m.bootRomActive, false);
+    assert.equal(m.readByte(0xFF0F), 0xE1);
+    m.loadBootRom(dmgBoot());
+    m.loadRom(makeRom({ type: 0 }));
+    assert.equal(m.bootRomActive, true);
+    assert.equal(m.readByte(0xFF0F), 0xE0);
+    // startBoot keeps cartridge RAM and clears the rest
+    const c = mk({ type: 0x1B, banks: 4, ramCode: 3 });
+    c.loadBootRom(dmgBoot());
+    c.writeByte(0x0000, 0x0A); c.writeByte(0xA000, 0x42); c.writeByte(0xC000, 0x99); c.writeByte(0xFF80, 0x11);
+    c.writeByte(0x2000, 3);
+    c.startBoot();
+    assert.equal(c.eram[0], 0x42);
+    assert.equal(c.readByte(0xC000), 0x00);
+    assert.equal(c.readByte(0xFF80), 0x00);
+    assert.equal(c.ramEnabled, false);
+    assert.equal(bankAt4000(c), 1);
+});
+
+test('boot ROM: state survives savestates, a CPU runs it from 0000 into the cartridge at 0100', () => {
+    const m = new MMU(); m.verbose = false;
+    m.loadBootRom(dmgBoot());
+    m.loadRom(makeRom({ type: 0 }));
+    const s = json(m.save());
+    assert.equal(s.bootRomActive, true);
+    const m2 = new MMU(); m2.verbose = false;
+    m2.loadBootRom(dmgBoot());
+    m2.loadRom(makeRom({ type: 0 }));
+    m2.writeByte(0xFF50, 1);
+    m2.load(s);
+    assert.equal(m2.bootRomActive, true);
+    const m3 = new MMU(); m3.verbose = false; m3.loadRom(makeRom({ type: 0 })); // no boot ROM installed
+    m3.load(s);
+    assert.equal(m3.bootRomActive, false);
+    delete s.bootRomActive;
+    m2.load(s);
+    assert.equal(m2.bootRomActive, false, 'old states have no overlay');
+
+    const cpu = new CPU(m);
+    quiet(() => cpu.reset());
+    Object.assign(cpu, { a: 0, f: 0, b: 0, c: 0, d: 0, e: 0, h: 0, l: 0, sp: 0, pc: 0 });
+    let guard = 0;
+    while (cpu.pc !== 0x100 && guard++ < 1000) cpu.step();
+    assert.equal(cpu.pc, 0x100);
+    assert.equal(m.bootRomActive, false);
+    assert.equal(m.readByte(0x10), 0x00);
+});
+
+// ---- MBC6 ----
+function mbc6() {
+    const banks16 = 64; // 1 MiB = 128 banks of 8 KiB
+    const rom = makeRom({ type: 0x20, banks: banks16, ramCode: 0 });
+    for (let b = 0; b < banks16 * 2; b++) rom[b * 0x2000 + 0x20] = b;
+    const m = new MMU(); m.verbose = false;
+    m.loadRom(rom);
+    return m;
+}
+const aWin = (m) => m.readByte(0x4020), bWin = (m) => m.readByte(0x6020);
+// flash command cycle: AA @ 5555, 55 @ 2AAA, then v @ 5555 (chip addresses seen through window A)
+function fcmd(m, v, lastBank = 2, lastAddr = 0x5555) {
+    m.writeByte(0x2000, 2); m.writeByte(0x5555, 0xAA);
+    m.writeByte(0x2000, 1); m.writeByte(0x4AAA, 0x55);
+    m.writeByte(0x2000, lastBank); m.writeByte(lastAddr, v);
+}
+const flashOn = (m, we = false) => { m.writeByte(0x0C00, 1); m.writeByte(0x2800, 8); m.writeByte(0x1000, we ? 1 : 0); };
+
+test('MBC6: two independent 8 KiB ROM windows, two 4 KiB RAM windows', () => {
+    const m = mbc6();
+    assert.equal(m.mbcType, 6);
+    assert.ok(m.hasBattery);
+    assert.equal(m.eram.length, 32768, 'header size 0 -> 32 KiB');
+    assert.equal(aWin(m), 2); assert.equal(bWin(m), 3);
+    m.writeByte(0x2000, 10); assert.equal(aWin(m), 10); assert.equal(bWin(m), 3);
+    m.writeByte(0x3000, 11); assert.equal(aWin(m), 10); assert.equal(bWin(m), 11);
+    m.writeByte(0x3000, 77); assert.equal(bWin(m), 77);
+    m.writeByte(0x2000, 100); m.writeByte(0x3000, 101);
+    assert.equal(aWin(m), 100); assert.equal(bWin(m), 101);
+    assert.equal(m.readByte(0x4000 + 0x1FFF), m.rom[100 * 0x2000 + 0x1FFF]);
+    assert.equal(m.readByte(0x0020), 0, 'bank 0 fixed');
+    m.writeByte(0x2000, 0xFF); assert.equal(aWin(m), 0x7F, '7 bit bank numbers');
+    // RAM: disabled -> FF; windows are separate views
+    m.writeByte(0xA000, 0x11); assert.equal(m.readByte(0xA000), 0xFF);
+    m.writeByte(0x0000, 0x0A);
+    m.writeByte(0x0400, 1); m.writeByte(0x0800, 2);
+    m.writeByte(0xA010, 0x5A); m.writeByte(0xB010, 0xA5);
+    assert.equal(m.eram[1 * 4096 + 0x10], 0x5A);
+    assert.equal(m.eram[2 * 4096 + 0x10], 0xA5);
+    m.writeByte(0x0800, 1); assert.equal(m.readByte(0xB010), 0x5A, 'both windows may show the same bank');
+    m.writeByte(0x0400, 7); m.writeByte(0xA000, 1); assert.equal(m.eram[7 * 4096], 1);
+    m.writeByte(0x0000, 0x00); assert.equal(m.readByte(0xA010), 0xFF);
+    assert.equal(m.ramDirty, true);
+});
+
+test('MBC6 flash: ID mode, program (AND, 128 byte page), erase sector / chip, status, exit', () => {
+    const m = mbc6();
+    // flash not enabled: window shows open bus and writes are ignored
+    m.writeByte(0x2800, 8);
+    assert.equal(m.readByte(0x4000), 0xFF);
+    flashOn(m);
+    m.writeByte(0x2000, 0); assert.equal(m.readByte(0x4000), 0xFF, 'erased flash reads FF');
+    fcmd(m, 0x90);
+    m.writeByte(0x2000, 0);
+    assert.equal(m.readByte(0x4000), 0xC2); assert.equal(m.readByte(0x4001), 0x81);
+    m.writeByte(0x4000, 0xF0);
+    assert.equal(m.readByte(0x4000), 0xFF);
+
+    // program 128 bytes into sector 1 (flash bank 16 = chip 0x20000)
+    const prog = (bank, off, f) => {
+        fcmd(m, 0xA0);
+        m.writeByte(0x2000, bank);
+        for (let i = 0; i < 128; i++) m.writeByte(0x4000 + off + i, f(i));
+        m.writeByte(0x4000 + off + 127, 0x00); // commit
+    };
+    prog(16, 0, (i) => i + 1);
+    m.writeByte(0x2000, 16);
+    assert.equal(m.readByte(0x4000), 0x80, 'status: done');
+    m.writeByte(0x4000, 0xF0);
+    assert.equal(m.readByte(0x4000), 1); assert.equal(m.readByte(0x407F), 128);
+    assert.equal(m.readByte(0x4080), 0xFF, 'next page untouched');
+    prog(16, 0, () => 0xF0);                       // programming only clears bits
+    m.writeByte(0x2000, 16); m.writeByte(0x4000, 0xF0);
+    assert.equal(m.readByte(0x4000), 1 & 0xF0); assert.equal(m.readByte(0x407F), 128 & 0xF0);
+    assert.equal(m.ramDirty, true);
+
+    // erase sector 1 (the last byte, 30, is written inside the sector)
+    fcmd(m, 0x80);
+    m.writeByte(0x2000, 2); m.writeByte(0x5555, 0xAA);
+    m.writeByte(0x2000, 1); m.writeByte(0x4AAA, 0x55);
+    m.writeByte(0x2000, 20); m.writeByte(0x4000, 0x30);
+    assert.equal(m.readByte(0x4000), 0x80);
+    m.writeByte(0x4000, 0xF0);
+    m.writeByte(0x2000, 16); assert.equal(m.readByte(0x4000), 0xFF);
+
+    // sector 0 needs flash write enable; sectors 1+ do not
+    prog(0, 0, () => 0x12);
+    m.writeByte(0x2000, 0); m.writeByte(0x4000, 0xF0); assert.equal(m.readByte(0x4000), 0xFF, 'sector 0 is write protected by default');
+    m.writeByte(0x1000, 1);
+    prog(0, 0, () => 0x12);
+    m.writeByte(0x2000, 0); m.writeByte(0x4000, 0xF0); assert.equal(m.readByte(0x4000), 0x12);
+    // chip erase clears everything writable
+    prog(30, 0, () => 0x55);
+    fcmd(m, 0x80); fcmd(m, 0x10);
+    m.writeByte(0x4000, 0xF0);
+    m.writeByte(0x2000, 0); assert.equal(m.readByte(0x4000), 0xFF);
+    m.writeByte(0x2000, 30); assert.equal(m.readByte(0x4000), 0xFF);
+    // flash disabled again: nothing is visible or writable
+    m.writeByte(0x0C00, 0);
+    assert.equal(m.readByte(0x4000), 0xFF);
+});
+
+test('MBC6 flash: sector 0 protect/unprotect, hidden region, both windows can address the chip', () => {
+    const m = mbc6();
+    flashOn(m, true);
+    // protect sector 0 (60 / AA 55 / 20): status bit 1 set; the WE bit alone no longer unlocks it
+    fcmd(m, 0x60); fcmd(m, 0x20);
+    m.writeByte(0x2000, 0);
+    assert.equal(m.readByte(0x4000), 0x82);
+    m.writeByte(0x4000, 0xF0);
+    fcmd(m, 0xA0); m.writeByte(0x2000, 0);
+    for (let i = 0; i < 128; i++) m.writeByte(0x4000 + i, 0x00);
+    m.writeByte(0x407F, 0x00);
+    m.writeByte(0x4000, 0xF0);
+    assert.equal(m.readByte(0x4000), 0xFF, 'protected');
+    fcmd(m, 0x60); fcmd(m, 0x40);                          // unprotect
+    m.writeByte(0x4000, 0xF0);
+    fcmd(m, 0xA0); m.writeByte(0x2000, 0);
+    for (let i = 0; i < 128; i++) m.writeByte(0x4000 + i, 0x3C);
+    m.writeByte(0x407F, 0x00); m.writeByte(0x4000, 0xF0);
+    assert.equal(m.readByte(0x4000), 0x3C);
+    // hidden region: erase (60 04), program (60 E0), read (77 77)
+    fcmd(m, 0x60); fcmd(m, 0x04); m.writeByte(0x4000, 0xF0);
+    fcmd(m, 0x60); fcmd(m, 0xE0); m.writeByte(0x2000, 0);
+    for (let i = 0; i < 128; i++) m.writeByte(0x4000 + i, i ^ 0x5A);
+    m.writeByte(0x4000, 0xF0);
+    fcmd(m, 0x77); fcmd(m, 0x77);
+    m.writeByte(0x2000, 0);
+    assert.equal(m.readByte(0x4000), 0x5A); assert.equal(m.readByte(0x4003), 3 ^ 0x5A);
+    m.writeByte(0x4000, 0xF0);
+    assert.equal(m.readByte(0x4000), 0x3C, 'array reads again');
+    // window B works too (7555 / 6AAA)
+    m.writeByte(0x2800, 0); m.writeByte(0x3800, 8);
+    m.writeByte(0x3000, 2); m.writeByte(0x7555, 0xAA);
+    m.writeByte(0x3000, 1); m.writeByte(0x6AAA, 0x55);
+    m.writeByte(0x3000, 2); m.writeByte(0x7555, 0x90);
+    m.writeByte(0x3000, 0);
+    assert.equal(m.readByte(0x6000), 0xC2); assert.equal(m.readByte(0x6001), 0x81);
+    m.writeByte(0x2000, 2);
+    assert.equal(m.readByte(0x4020), 2, 'window A shows ROM meanwhile');
+});
+
+test('MBC6: flash and RAM persist in battery saves and savestates', () => {
+    const m = mbc6();
+    flashOn(m, false);
+    fcmd(m, 0xA0); m.writeByte(0x2000, 40);
+    for (let i = 0; i < 128; i++) m.writeByte(0x4000 + i, i);
+    m.writeByte(0x407F, 0); m.writeByte(0x4000, 0xF0);
+    m.writeByte(0x0000, 0x0A); m.writeByte(0xA123, 0x77);
+    const sav = m.exportSave();
+    assert.equal(sav.length, 32768 + 0x100000);
+    assert.equal(sav[32768 + 40 * 0x2000 + 5], 5);
+    assert.equal(sav[0x123], 0x77);
+    const own = m.exportBatteryRam();
+    assert.equal(own.length, 32768 + 0x100000 + 257);
+    const m2 = mbc6();
+    assert.deepEqual(m2.importSave(own), { ok: true, rtc: false });
+    flashOn(m2); m2.writeByte(0x2000, 40);
+    assert.equal(m2.readByte(0x4005), 5);
+    const m3 = mbc6();
+    assert.equal(m3.importSave(sav).ok, true);
+    assert.equal(m3.importSave(sav.subarray(0, 100)).ok, false);
+    flashOn(m3); m3.writeByte(0x2000, 40);
+    assert.equal(m3.readByte(0x4005), 5);
+
+    const st = json(m.save());
+    const m4 = mbc6(); m4.load(st);
+    m4.writeByte(0x2000, 40);
+    assert.equal(m4.readByte(0x4005), 5);
+    assert.equal(m4.readByte(0xA123), 0x77);
+    // mid-command state is part of the savestate
+    const m5 = mbc6(); flashOn(m5);
+    m5.writeByte(0x2000, 2); m5.writeByte(0x5555, 0xAA);
+    const m6 = mbc6(); m6.load(json(m5.save()));
+    m6.writeByte(0x2000, 1); m6.writeByte(0x4AAA, 0x55); m6.writeByte(0x2000, 2); m6.writeByte(0x5555, 0x90);
+    m6.writeByte(0x2000, 0);
+    assert.equal(m6.readByte(0x4000), 0xC2);
+});
+
+// ---- TAMA5 ----
+function tama(clock) {
+    const rom = makeRom({ type: 0xFD, banks: 64, ramCode: 0 });
+    const m = new MMU(); m.verbose = false;
+    if (clock) m.now = () => clock.t;
+    m.loadRom(rom);
+    return m;
+}
+const tw = (m, reg, v) => { m.writeByte(0xA001, reg); m.writeByte(0xA000, v); };
+const tr = (m) => { m.writeByte(0xA001, 0x0C); const lo = m.readByte(0xA000) & 0xF; m.writeByte(0xA001, 0x0D); return lo | ((m.readByte(0xA000) & 0xF) << 4); };
+const tRtcWrite = (m, page, loc, data) => { tw(m, 6, 8); tw(m, 4, loc); tw(m, 5, data); tw(m, 7, page); };
+const tRtcRead = (m, page, loc) => { tw(m, 6, 8); tw(m, 4, loc); tw(m, 7, page + 1); m.writeByte(0xA001, 0x0C); return m.readByte(0xA000) & 0xF; };
+const tCmdRead = (m, address) => { tw(m, 6, 4 | ((address >> 4) & 1)); tw(m, 7, address & 0xF); return tr(m); };
+
+test('TAMA5: ROM bank nybbles, ready flag, 32 byte RAM through the register protocol', () => {
+    const m = tama();
+    assert.equal(m.mbcType, 0xC5);
+    assert.ok(m.hasBattery);
+    assert.equal(m.eram.length, 32);
+    tw(m, 0, 5); tw(m, 1, 2);
+    assert.equal(bankAt4000(m), 0x25);
+    tw(m, 0, 1); tw(m, 1, 0);
+    assert.equal(bankAt4000(m), 1);
+    m.writeByte(0xA001, 0x0A);
+    assert.equal(m.readByte(0xA000), 0xF1);
+    assert.equal(m.readByte(0xA001), 0xFF);
+    // RAM write: address 0x13 (address bit 4 comes from register 6 bit 0), data 0xAB
+    tw(m, 4, 0xB); tw(m, 5, 0xA); tw(m, 6, 1); tw(m, 7, 3);
+    assert.equal(m.eram[0x13], 0xAB);
+    assert.equal(m.ramDirty, true);
+    // RAM read: register 6 = 2|1 selects read mode; low nybble through C, high through D
+    tw(m, 6, 3); tw(m, 7, 3);
+    assert.equal(tr(m), 0xAB);
+    tw(m, 6, 2); tw(m, 7, 3);
+    assert.equal(tr(m), 0x00);
+    m.writeByte(0xA001, 0x03);
+    assert.equal(m.readByte(0xA000), 0xF1, 'unknown register reads F1');
+    m.writeByte(0xB001, 0x0A); assert.equal(m.readByte(0xB000), 0xF1);
+});
+
+test('TAMA5: clock counts, time/date commands, 24 hour mode, leap day, timer off', () => {
+    const clock = { t: 1_700_000_000_000 };
+    const m = tama(clock);
+    tRtcWrite(m, 2, 0xA, 1);                       // alarm page: 24 hour mode
+    tw(m, 6, 4); tw(m, 7, 1);                      // timer on (seconds reset)
+    tw(m, 4, 5); tw(m, 5, 2); tw(m, 6, 4); tw(m, 7, 4);   // minutes = 25
+    tw(m, 4, 3); tw(m, 5, 1); tw(m, 6, 4); tw(m, 7, 5);   // hours = 13
+    assert.equal(tCmdRead(m, 6), 0x25);
+    assert.equal(tCmdRead(m, 7), 0x13);
+    clock.t += (2 * 3600 + 90) * 1000;             // 02:01:30 later
+    assert.equal(tCmdRead(m, 6), 0x26);
+    assert.equal(tCmdRead(m, 7), 0x15);
+    assert.equal(tRtcRead(m, 0, 0), 0);            // seconds
+    assert.equal(tRtcRead(m, 0, 1), 3);            // 30 s
+    // date: 28 Feb of a leap year -> 29 Feb -> 1 Mar; weekday follows
+    tRtcWrite(m, 0, 7, 8); tRtcWrite(m, 0, 8, 2); tRtcWrite(m, 0, 9, 2); tRtcWrite(m, 0, 10, 0);
+    tRtcWrite(m, 0, 11, 0); tRtcWrite(m, 0, 12, 0); tRtcWrite(m, 0, 6, 3);
+    tRtcWrite(m, 0, 4, 0); tRtcWrite(m, 0, 5, 0); tRtcWrite(m, 0, 2, 0); tRtcWrite(m, 0, 3, 0);
+    tCmdRead(m, 6); // latch
+    clock.t += 86400 * 1000;
+    tCmdRead(m, 6);
+    assert.equal(tRtcRead(m, 0, 7) + 10 * tRtcRead(m, 0, 8), 29);
+    assert.equal(tRtcRead(m, 0, 9), 2);
+    assert.equal(tRtcRead(m, 0, 6), 4);
+    clock.t += 86400 * 1000;
+    tCmdRead(m, 6);
+    assert.equal(tRtcRead(m, 0, 7) + 10 * tRtcRead(m, 0, 8), 1);
+    assert.equal(tRtcRead(m, 0, 9), 3);
+    // timer off: time stands still
+    tw(m, 6, 4); tw(m, 7, 0);
+    const before = tCmdRead(m, 7);
+    clock.t += 5 * 3600 * 1000;
+    assert.equal(tCmdRead(m, 7), before);
+    // page register reads (page ids in location D)
+    assert.equal(tRtcRead(m, 2, 0xD) & 3, 1);
+    assert.equal(tRtcRead(m, 6, 0xD) & 3, 3);
+});
+
+test('TAMA5: battery save (mGBA layout: RAM + 4 pages + u64 time), elapsed time on import, savestate', () => {
+    const clock = { t: 1_700_000_000_000 };
+    const m = tama(clock);
+    tw(m, 6, 4); tw(m, 7, 1);
+    tw(m, 4, 0); tw(m, 5, 1); tw(m, 6, 4); tw(m, 7, 4);   // 10 minutes
+    tw(m, 4, 7); tw(m, 5, 7); tw(m, 6, 1); tw(m, 7, 7);   // RAM[0x17] = 0x77
+    const sav = m.exportSave();
+    assert.equal(sav.length, 32 + 40);
+    assert.equal(sav[0x17], 0x77);
+    assert.equal(sav[32 + 1], 0x10, 'timer page: minutes 10 -> nybbles 0 (low) and 1 (high) in byte 1');
+    const dv = new DataView(sav.buffer);
+    assert.equal(dv.getUint32(32 + 32, true), Math.floor(clock.t / 1000));
+    const clock2 = { t: clock.t + 3 * 60 * 1000 };
+    const m2 = tama(clock2);
+    assert.equal(m2.importSave(sav).ok, true);
+    assert.equal(m2.eram[0x17], 0x77);
+    assert.equal(tCmdRead(m2, 6), 0x13, '3 minutes elapsed while the cartridge was out');
+    assert.equal(m2.importSave(sav.subarray(0, 50)).ok, false);
+    const m3 = tama(clock2);
+    m3.load(json(m2.save()));
+    assert.equal(tCmdRead(m3, 6), 0x13);
+    clock2.t += 60000;
+    assert.equal(tCmdRead(m3, 6), 0x14);
+});
+
+// ---- infrared ----
+test('FF56: LED bit, read enable, light seen through bit 1; DMG reads FF', () => {
+    const m = mk({ type: 0, cgb: 0x80 });
+    assert.equal(m.readByte(0xFF56), 0x3E);
+    m.writeByte(0xFF56, 0xC0);
+    assert.equal(m.readByte(0xFF56), 0xFE, 'enabled, no light');
+    m.irIn(true);
+    assert.equal(m.readByte(0xFF56), 0xFC, 'light seen: bit 1 = 0');
+    m.writeByte(0xFF56, 0x40); assert.equal(m.readByte(0xFF56), 0x7E, 'read enable needs both bits');
+    m.writeByte(0xFF56, 0x00); assert.equal(m.readByte(0xFF56), 0x3E);
+    m.irIn(false);
+    m.writeByte(0xFF56, 0xC1);
+    assert.equal(m.readByte(0xFF56), 0xFD, 'the own LED is seen by the own sensor');
+    m.writeByte(0xFF56, 0x01);
+    assert.equal(m.readByte(0xFF56), 0x3F, 'reading disabled: bit 1 stays 1');
+    const d = mk({ type: 0 });
+    d.writeByte(0xFF56, 0xC1);
+    assert.equal(d.readByte(0xFF56), 0xFF);
+});
+
+test('infrared hooks: two linked emulators talk through irOut / irIn', () => {
+    const a = mk({ type: 0, cgb: 0x80 }), b = mk({ type: 0, cgb: 0x80 });
+    const log = [];
+    a.irOut((on) => { log.push(on); b.irIn(on); });
+    b.irOut((on) => a.irIn(on));
+    a.writeByte(0xFF56, 0xC0); b.writeByte(0xFF56, 0xC0);
+    assert.equal(b.readByte(0xFF56) & 2, 2);
+    a.writeByte(0xFF56, 0xC1);
+    assert.equal(b.readByte(0xFF56) & 2, 0, 'b sees a');
+    a.writeByte(0xFF56, 0xC1);               // no change: no event
+    a.writeByte(0xFF56, 0xC0);
+    assert.equal(b.readByte(0xFF56) & 2, 2);
+    b.writeByte(0xFF56, 0xC1);
+    assert.equal(a.readByte(0xFF56) & 2, 0, 'a sees b');
+    assert.deepEqual(log, [true, false]);
+    a.irOut(null); a.writeByte(0xFF56, 0xC1);  // unhooked: no throw
+});
+
+test('HuC1 / HuC-3 IR: sensor reads the light from irIn, LED drives irOut, LED is reset by power-on', () => {
+    for (const type of [0xFF, 0xFE]) {
+        const m = mk({ type, banks: 64, ramCode: 3 });
+        const log = [];
+        m.irOut((on) => log.push(on));
+        m.writeByte(0x0000, 0x0E);
+        assert.equal(m.readByte(0xA000), 0xC0);
+        m.irIn(true);
+        assert.equal(m.readByte(0xA000), 0xC1, 'type ' + type.toString(16));
+        m.irIn(false);
+        m.writeByte(0xA000, 1); m.writeByte(0xA000, 1); m.writeByte(0xA000, 0);
+        assert.deepEqual(log, [true, false]);
+        m.writeByte(0xA000, 1);
+        m.startBoot();                       // no boot ROM: nothing happens
+        assert.deepEqual(log, [true, false, true]);
+        m.loadBootRom(dmgBoot()); m.startBoot();
+        assert.deepEqual(log, [true, false, true, false], 'power-on turns the LED off');
+    }
+});
+
+// ---- MBC5 rumble / MBC30 ----
+test('MBC5 rumble: bit 3 of the RAM bank register drives onRumble and is not part of the bank', () => {
+    const m = mk({ type: 0x1C, banks: 4, ramCode: 3 });
+    const log = [];
+    m.onRumble((on) => log.push(on));
+    m.writeByte(0x0000, 0x0A);
+    m.writeByte(0x4000, 0x0A);               // bank 2 + motor
+    assert.deepEqual(log, [true]);
+    m.writeByte(0xA010, 0x66);
+    assert.equal(m.eram[2 * 8192 + 0x10], 0x66);
+    m.writeByte(0x4000, 0x0B);               // bank 3, still on: no event
+    assert.deepEqual(log, [true]);
+    m.writeByte(0x4000, 0x02);
+    assert.deepEqual(log, [true, false]);
+    assert.equal(m.readByte(0xA010), 0x66);
+    m.writeByte(0x4000, 0x08);
+    assert.equal(log.length, 3);
+    // survives savestates; loading a game stops it
+    const s = json(m.save());
+    const m2 = mk({ type: 0x1C, banks: 4, ramCode: 3 });
+    const log2 = [];
+    m2.onRumble((on) => log2.push(on));
+    m2.load(s);
+    assert.deepEqual(log2, [true]);
+    m2.loadRom(m2.rom);
+    assert.deepEqual(log2, [true, false]);
+    // a plain MBC5 uses all four bits
+    const p = mk({ type: 0x1B, banks: 4, ramCode: 4 });
+    const lp = []; p.onRumble((on) => lp.push(on));
+    p.writeByte(0x0000, 0x0A); p.writeByte(0x4000, 0x0A); p.writeByte(0xA000, 0x42);
+    assert.equal(p.eram[10 * 8192], 0x42);
+    assert.deepEqual(lp, []);
+});
+
+test('MBC30: 8 RAM banks and 256 ROM banks; plain MBC3 keeps 4 RAM banks and 128 ROM banks', () => {
+    const m = mk({ type: 0x13, banks: 256, ramCode: 5 });
+    assert.equal(m.eram.length, 65536);
+    m.writeByte(0x2000, 0xC8); assert.equal(bankAt4000(m), 200);
+    m.writeByte(0x2000, 0x00); assert.equal(bankAt4000(m), 1);
+    m.writeByte(0x0000, 0x0A);
+    for (let b = 0; b < 8; b++) { m.writeByte(0x4000, b); m.writeByte(0xA000, 0x10 + b); }
+    for (let b = 0; b < 8; b++) assert.equal(m.eram[b * 8192], 0x10 + b);
+    m.writeByte(0x4000, 7); assert.equal(m.readByte(0xA000), 0x17);
+    const p = mk({ type: 0x13, banks: 128, ramCode: 3 });
+    p.writeByte(0x2000, 0xFF); assert.equal(bankAt4000(p), 0x7F);
+    p.writeByte(0x0000, 0x0A); p.writeByte(0x4000, 2); p.writeByte(0xA000, 0x22);
+    p.writeByte(0x4000, 5);                  // not a valid RAM bank selection on MBC3: ignored
+    assert.equal(p.readByte(0xA000), 0x22);
+});
+
+// ---- common .sav layout with RTC trailer ----
+function savRtcCart(t) {
+    const m = mk({ type: 0x10, banks: 4, ramCode: 2 });
+    m.now = () => t.v; m.rtcLast = t.v; m.rtcSub = 0;
+    return m;
+}
+const u32s = (u8, off, n) => { const dv = new DataView(u8.buffer, u8.byteOffset); return Array.from({ length: n }, (_, i) => dv.getUint32(off + 4 * i, true)); };
+
+test('exportSave: RAM + 48 byte trailer (10 x u32, u64 unix time); importSave accepts 44 and 48 bytes', () => {
+    const t = { v: 1_700_000_000_000 };
+    const m = savRtcCart(t);
+    m.writeByte(0x0000, 0x0A); m.writeByte(0xA000, 0x77);
+    m.writeByte(0x4000, 0x08); m.writeByte(0xA000, 20);   // seconds
+    m.writeByte(0x4000, 0x09); m.writeByte(0xA000, 10);   // minutes
+    m.writeByte(0x4000, 0x0A); m.writeByte(0xA000, 5);    // hours
+    m.writeByte(0x4000, 0x0B); m.writeByte(0xA000, 0x33); // days low
+    m.writeByte(0x6000, 0); m.writeByte(0x6000, 1);       // latch
+    m.writeByte(0x4000, 0x08); m.writeByte(0xA000, 40);   // live seconds change after the latch
+    const sav = m.exportSave();
+    assert.equal(sav.length, 8192 + 48);
+    assert.equal(sav[0], 0x77);
+    assert.deepEqual(u32s(sav, 8192, 10), [40, 10, 5, 0x33, 0, 20, 10, 5, 0x33, 0]);
+    const dv = new DataView(sav.buffer);
+    assert.equal(dv.getUint32(8192 + 40, true), 1_700_000_000);
+    assert.equal(dv.getUint32(8192 + 44, true), 0);
+
+    // import 48 bytes into a cart whose clock is 100 s later
+    const t2 = { v: t.v + 100_000 };
+    const m2 = savRtcCart(t2);
+    assert.deepEqual(m2.importSave(sav), { ok: true, rtc: true });
+    m2.writeByte(0x0000, 0x0A);
+    m2.writeByte(0x4000, 0); assert.equal(m2.readByte(0xA000), 0x77);
+    m2.writeByte(0x4000, 0x08); assert.equal(m2.readByte(0xA000), 20, 'latched registers come from the file');
+    m2.writeByte(0x6000, 0); m2.writeByte(0x6000, 1);
+    assert.equal(m2.readByte(0xA000), 20, 'live 40 s + 100 s = 2:20 -> 20 s');
+    m2.writeByte(0x4000, 0x09); assert.equal(m2.readByte(0xA000), 12);
+
+    // a 44 byte file (u32 timestamp), as written by VBA-M
+    const f44 = new Uint8Array(8192 + 44);
+    f44.set(sav.subarray(0, 8192 + 40));
+    new DataView(f44.buffer).setUint32(8192 + 40, 1_700_000_000, true);
+    const m3 = savRtcCart({ v: t.v + 3_600_000 });
+    assert.deepEqual(m3.importSave(f44), { ok: true, rtc: true });
+    m3.writeByte(0x0000, 0x0A);
+    m3.writeByte(0x6000, 0); m3.writeByte(0x6000, 1);
+    m3.writeByte(0x4000, 0x0A); assert.equal(m3.readByte(0xA000), 6, 'an hour elapsed');
+    m3.writeByte(0x4000, 0x08); assert.equal(m3.readByte(0xA000), 40);
+
+    // halted clocks do not advance; a timestamp in the future is ignored
+    const h = savRtcCart(t); h.writeByte(0x0000, 0x0A);
+    h.writeByte(0x4000, 0x0C); h.writeByte(0xA000, 0x40); // halt
+    const sh = h.exportSave();
+    const h2 = savRtcCart({ v: t.v + 1_000_000 }); h2.importSave(sh); h2.writeByte(0x0000, 0x0A);
+    h2.writeByte(0x6000, 0); h2.writeByte(0x6000, 1);
+    h2.writeByte(0x4000, 0x08); assert.equal(h2.readByte(0xA000), 0);
+    const fut = savRtcCart({ v: t.v - 10_000_000 }); assert.equal(fut.importSave(sav).ok, true);
+
+    // own persistence format stays readable by importSave / importBatteryRam
+    const own = m.exportBatteryRam();
+    assert.equal(own.length, 8192 + 13);
+    const m4 = savRtcCart(t); assert.equal(m4.importSave(own).ok, true);
+    m4.writeByte(0x0000, 0x0A); m4.writeByte(0x4000, 0); assert.equal(m4.readByte(0xA000), 0x77);
+    // 48 byte export round trips through itself
+    const again = m2.exportSave();
+    assert.equal(again.length, sav.length);
+});
+
+test('importSave: RAM size checks, no-battery carts, RAM-only saves for clock carts', () => {
+    const m = mk({ type: 0x1B, banks: 4, ramCode: 3 });
+    assert.deepEqual(m.importSave(new Uint8Array(100)).ok, false);
+    assert.match(m.importSave(new Uint8Array(100)).reason, /Wrong save size: 100 bytes, expected 32768/);
+    const ok = new Uint8Array(32768); ok[3] = 9;
+    assert.deepEqual(m.importSave(ok), { ok: true, rtc: false });
+    assert.equal(m.eram[3], 9);
+    assert.equal(m.ramDirty, true);
+    assert.equal(m.importSave(new Uint8Array(32768 + 48)).ok, false, 'a clock trailer on a cart without a clock');
+    assert.equal(mk({ type: 0x01, banks: 2 }).importSave(new Uint8Array(0)).ok, false);
+    assert.match(mk({ type: 0x01, banks: 2 }).importSave(new Uint8Array(0)).reason, /no battery/);
+    assert.equal(mk({ type: 0x01, banks: 2 }).exportSave(), null);
+    const c = savRtcCart({ v: 5_000_000 });
+    assert.deepEqual(c.importSave(new Uint8Array(8192)), { ok: true, rtc: false });
+    assert.equal(c.importSave(new Uint8Array(8192 + 20)).ok, false);
+    // MBC2 and HuC-3 keep their own sizes
+    const m2 = mk({ type: 0x06, banks: 4 });
+    assert.equal(m2.eram.length, 512);
+    assert.equal(m2.importSave(new Uint8Array(512)).ok, true);
+    const h = mk({ type: 0xFE, banks: 64, ramCode: 3 });
+    assert.equal(h.exportSave().length, 32768 + 140);
+    assert.equal(h.importSave(h.exportSave()).ok, true);
+});
+
+// ---- GameShark bank byte ----
+test('cheatWrite: bank byte selects the external RAM bank / CGB WRAM bank without touching game banking', () => {
+    const m = mk({ type: 0x1B, banks: 4, ramCode: 3 });
+    m.writeByte(0x4000, 1);                                 // the game is in RAM bank 1, RAM disabled
+    m.ramDirty = false;
+    m.cheatWrite(0xA010, 0x66, 2);
+    assert.equal(m.eram[2 * 8192 + 0x10], 0x66);
+    assert.equal(m.ramBank, 1);
+    assert.equal(m.ramEnabled, false);
+    assert.equal(m.ramDirty, true);
+    m.cheatWrite(0xA011, 0x67, 0x13);                       // wraps modulo the 4 banks -> bank 3
+    assert.equal(m.eram[3 * 8192 + 0x11], 0x67);
+    m.cheatWrite(0xA012, 0x68);                             // no bank byte: normal bus write (RAM disabled -> lost)
+    assert.equal(m.eram[1 * 8192 + 0x12], 0);
+    m.writeByte(0x0000, 0x0A);
+    m.cheatWrite(0xA012, 0x68);
+    assert.equal(m.eram[1 * 8192 + 0x12], 0x68);
+    m.cheatWrite(0xC000, 0x11, 5);
+    assert.equal(m.readByte(0xC000), 0x11, 'other addresses ignore the bank byte');
+    // small RAM / MBC2 / no RAM
+    const small = mk({ type: 0x03, banks: 2, ramCode: 1 });
+    small.cheatWrite(0xA005, 0x12, 3);
+    assert.equal(small.eram[5], 0x12);
+    const m2 = mk({ type: 0x06, banks: 4 });
+    m2.cheatWrite(0xA001, 0xAB, 1);
+    assert.equal(m2.eram[1], 0x0B);
+    const none = mk({ type: 0, banks: 2 });
+    none.cheatWrite(0xA000, 1, 0);                          // no RAM: no throw
+    // mapper cartridges
+    const huc = mk({ type: 0xFF, banks: 64, ramCode: 3 });
+    huc.writeByte(0x4000, 1);
+    huc.cheatWrite(0xA020, 0x5A, 3);
+    assert.equal(huc.eram[3 * 8192 + 0x20], 0x5A);
+    assert.equal(huc.mapper.ramBank, 1);
+    // CGB WRAM banks
+    const c = mk({ type: 0, cgb: 0x80 });
+    c.writeByte(0xFF70, 4);
+    c.cheatWrite(0xD005, 0x77, 3);
+    assert.equal(c.wram[3 * 4096 + 5], 0x77);
+    assert.equal(c.svbk, 4); assert.equal(c.wramBank, 4);
+    c.cheatWrite(0xD006, 0x78, 0);                          // 0 means bank 1
+    assert.equal(c.wram[1 * 4096 + 6], 0x78);
+    c.cheatWrite(0xD007, 0x79, 0x0F);                       // low 3 bits
+    assert.equal(c.wram[7 * 4096 + 7], 0x79);
+    c.cheatWrite(0xD008, 0x7A);                             // no bank: the game's bank 4
+    assert.equal(c.wram[4 * 4096 + 8], 0x7A);
+    c.cheatWrite(0xC009, 0x7B, 6);
+    assert.equal(c.wram[9], 0x7B);
+    // DMG hardware has only WRAM bank 1
+    const d = mk({ type: 0 });
+    d.cheatWrite(0xD00A, 0x7C, 5);
+    assert.equal(d.wram[4096 + 0x0A], 0x7C);
 });

@@ -347,3 +347,318 @@ test('SGB: state round-trips through save/load (JSON), old states get defaults',
     assert.doesNotThrow(() => b.sgb.load({ pal: 'x', attr: 5, mlt: 2, pendCmd: 99, cmdGot: 50, chr: '%%%' }));
     assert.equal(b.sgb.pendCmd, -1);
 });
+
+// ---- default border -------------------------------------------------------------------
+
+import { buildDefaultBorder } from '../js/sgb-border.js';
+
+function renderImage(ppu) {
+    const ctx = { img: null, putImageData(img) { this.img = img; } };
+    ppu.ctx = ctx;
+    ppu.renderFrame();
+    return ctx.img;
+}
+
+test('default border: deterministic, 256x224, window area untouched', () => {
+    const a = buildDefaultBorder(), b = buildDefaultBorder();
+    assert.equal(a.length, 256 * 224);
+    assert.deepEqual(a, b);
+    for (let y = 0; y < 224; y++) {
+        for (let x = 0; x < 256; x++) {
+            const inWin = x >= 48 && x < 208 && y >= 40 && y < 184;
+            assert.equal(a[y * 256 + x] === 0, inWin, `pixel ${x},${y}`);
+        }
+    }
+    const x = makeSgb(), y = makeSgb();
+    for (const m of [x, y]) {
+        m.sgb.setDefaultBorder('sgb-games');
+        fillScreen(m.mmu, 1, 0xFF, 0x00);
+        frame(m.ppu, 2);
+    }
+    assert.equal(x.sgb.borderShown, true);
+    assert.equal(x.ppu.sgbOut, x.sgb, 'plain output stage attached for the frame');
+    const ia = renderImage(x.ppu), ib = renderImage(y.ppu);
+    assert.equal(ia.width, 256);
+    assert.equal(ia.height, 224);
+    assert.deepEqual(Array.from(ia.data), Array.from(ib.data));
+    // the 160x144 window shows exactly the frame buffer, nothing of the frame leaks in
+    const fb = x.ppu.frameBuffer.data;
+    for (let gy = 0; gy < 144; gy++) {
+        for (let gx = 0; gx < 160; gx++) {
+            const o = ((gy + 40) * 256 + gx + 48) * 4, f = (gy * 160 + gx) * 4;
+            if (ia.data[o] !== fb[f] || ia.data[o + 1] !== fb[f + 1] || ia.data[o + 2] !== fb[f + 2] || ia.data[o + 3] !== 255) assert.fail(`window pixel ${gx},${gy}`);
+        }
+    }
+    // the picture is the plain DMG one (shade 1 of BGP $E4 = ppu.colors[1])
+    assert.deepEqual(px(x.ppu, 5, 5), x.ppu.colors[1]);
+    // the frame itself is not black / not flat
+    const set = new Set(Array.from(a).filter((v) => v));
+    assert.ok(set.size > 20);
+});
+
+test('default border: modes, CGB exclusion, game border wins', () => {
+    const changes = [];
+    const nonSgb = makeSgb();
+    nonSgb.mmu.rom[0x14B] = 0x01;
+    nonSgb.sgb.onDisplayChange = (v) => changes.push(v);
+    nonSgb.sgb.setDefaultBorder('sgb-games');
+    assert.equal(nonSgb.sgb.borderShown, false, 'non-SGB cart in sgb-games mode');
+    nonSgb.sgb.setDefaultBorder('always');
+    assert.equal(nonSgb.sgb.borderShown, true);
+    assert.equal(nonSgb.ppu.sgbOut, nonSgb.sgb);
+    nonSgb.sgb.setShowBorder(false);
+    assert.equal(nonSgb.sgb.borderShown, false);
+    assert.equal(nonSgb.ppu.sgbOut, null, 'no border: normal PPU path');
+    nonSgb.sgb.setShowBorder(true);
+    nonSgb.sgb.setDefaultBorder('bogus');
+    assert.equal(nonSgb.sgb.defaultBorder, 'off');
+    assert.equal(nonSgb.sgb.borderShown, false);
+    assert.deepEqual(changes, [true, false, true, false]);
+
+    const cgb = makeSgb();
+    cgb.mmu.rom[0x14B] = 0x01; cgb.mmu.cgbMode = true;
+    cgb.sgb.setDefaultBorder('always');
+    assert.equal(cgb.sgb.borderShown, false, 'never for CGB carts');
+    const cgbHw = makeSgb();
+    cgbHw.mmu.cgbHardware = true;
+    cgbHw.sgb.setDefaultBorder('always');
+    assert.equal(cgbHw.sgb.borderShown, false, 'never on CGB hardware');
+
+    // game-supplied border replaces the default
+    const m = makeSgb();
+    m.sgb.setDefaultBorder('always');
+    const chr = new Uint8Array(4096);
+    for (let r = 0; r < 8; r++) { chr[32 + r * 2] = 0xFF; chr[32 + 16 + r * 2] = 0xFF; }
+    transferScreen(m.mmu, chr);
+    sendCommand(m.sgb, 0x13, [0]);
+    frame(m.ppu, 3);
+    const pct = new Uint8Array(4096);
+    pct[0] = 1; pct[1] = 5 << 2;
+    pct[0x800 + 32 + 5 * 2] = YELLOW & 0xFF; pct[0x800 + 32 + 5 * 2 + 1] = YELLOW >> 8;
+    transferScreen(m.mmu, pct);
+    sendCommand(m.sgb, 0x14, []);
+    frame(m.ppu, 3);
+    assert.equal(m.sgb.borderShown, true);
+    const img = renderImage(m.ppu);
+    assert.deepEqual(Array.from(img.data.subarray(0, 3)), rgb(YELLOW), 'game tile at (0,0)');
+    const def = buildDefaultBorder();
+    const o = (3 * 256 + 100) * 4;
+    assert.notDeepEqual(Array.from(img.data.subarray(o, o + 3)), [def[3 * 256 + 100] & 255, (def[3 * 256 + 100] >> 8) & 255, (def[3 * 256 + 100] >> 16) & 255], 'transparent game border shows the backdrop, not the default frame');
+    // reset (game border gone) falls back to the default frame
+    m.sgb.reset();
+    assert.equal(m.sgb.borderShown, true);
+    assert.equal(m.sgb.hasBorder, false);
+});
+
+// ---- sound --------------------------------------------------------------------------------
+
+test('SOUND: decoded request, mute on/off, unsubscribe, savestate', () => {
+    const { sgb } = makeSgb();
+    const sounds = [], mutes = [];
+    const off = sgb.onSound((r) => sounds.push(r));
+    sgb.onMute((m, o) => mutes.push([m, o.fade]));
+    // effect A 0x21 pitch 2 volume 1, effect B 0x05 pitch 3 volume 2, score 7
+    sendCommand(sgb, 0x08, [0x21, 0x05, 2 | (1 << 2) | (3 << 4) | (2 << 6), 7]);
+    assert.equal(sounds.length, 1);
+    const r = sounds[0];
+    assert.equal(r.effectA, 0x21); assert.equal(r.effectB, 0x05); assert.equal(r.musicScore, 7);
+    assert.deepEqual(r.pitch, { a: 2, b: 3 });
+    assert.deepEqual(r.volume, { a: 1, b: 2 });
+    assert.equal(r.mute, false);
+    assert.equal(sgb.muted, false);
+    assert.deepEqual(mutes, []);
+    // volume A = 3: mute on (needs both bits)
+    sendCommand(sgb, 0x08, [0, 0, 0x0C]);
+    assert.equal(sgb.muted, true);
+    assert.deepEqual(mutes, [[true, true]]);
+    sendCommand(sgb, 0x08, [0, 0, 0x04 | 0x80]); // only bit 2 (and B volume bits): not a mute, turns it off
+    assert.equal(sgb.muted, false);
+    assert.deepEqual(mutes, [[true, true], [false, true]]);
+    sendCommand(sgb, 0x08, [0, 0, 0x08]); // bit 3 alone: not a mute
+    assert.equal(sgb.muted, false);
+    sendCommand(sgb, 0x08, [0, 0, 0x0C]);
+    const s = JSON.parse(JSON.stringify(sgb.save()));
+    assert.equal(s.muted, true);
+    off();
+    sendCommand(sgb, 0x08, [1, 0, 0]);
+    assert.equal(sounds.length, 5, 'unsubscribed');
+    assert.equal(sgb.muted, false);
+    sgb.load(s);
+    assert.equal(sgb.muted, true);
+    assert.equal(mutes.at(-1)[0], true);
+    sgb.reset();
+    assert.equal(sgb.muted, false);
+    // SOU_TRN: one packet, nothing to do, no output stage
+    assert.doesNotThrow(() => sendCommand(sgb, 0x09, []));
+    assert.equal(sgb.pendCmd, -1);
+});
+
+// ---- remaining commands ---------------------------------------------------------------
+
+test('commands: ATRC_EN, TEST_EN, OBJ_TRN, DATA_SND/TRN, JUMP are parsed without side effects', () => {
+    const { ppu, sgb } = makeSgb();
+    sendCommand(sgb, 0x0C, [1]);
+    sendCommand(sgb, 0x0D, [1]);
+    sendCommand(sgb, 0x18, [3, ...le(5), ...le(0x1FF), ...le(0x200 + 7), ...le(0)]);
+    assert.equal(sgb.attractDisable, true);
+    assert.equal(sgb.testEn, true);
+    assert.deepEqual(sgb.obj, { enable: true, changeColour: true, palettes: [5, 0x1FF, 7, 0] });
+    sendCommand(sgb, 0x0C, [0]);
+    assert.equal(sgb.attractDisable, false);
+    for (const c of [0x0F, 0x10, 0x12]) sendCommand(sgb, c, [0x00, 0x18, 0x00, 4, 1, 2, 3, 4]);
+    assert.equal(ppu.sgbOut, null);
+    assert.equal(sgb.pendCmd, -1);
+    const s = JSON.parse(JSON.stringify(sgb.save()));
+    const o = makeSgb();
+    o.sgb.load(s);
+    assert.deepEqual(o.sgb.obj, sgb.obj);
+});
+
+test('ICON_EN bit 2 suppresses further commands (except ICON_EN)', () => {
+    const { sgb } = makeSgb();
+    sendCommand(sgb, 0x0E, [4]);
+    sendCommand(sgb, 0x11, [1]);
+    sendCommand(sgb, 0x19, [1]);
+    pal01(sgb, WHITE, [RED, 0, 0], [0, 0, 0]);
+    assert.equal(sgb.mlt, 0);
+    assert.equal(sgb.palPri, false);
+    assert.equal(sgb.colour, false);
+    sendCommand(sgb, 0x0E, [0]);
+    sendCommand(sgb, 0x11, [1]);
+    assert.equal(sgb.mlt, 1);
+    const s = sgb.save();
+    sendCommand(sgb, 0x0E, [2]); // other bits do not suppress
+    sendCommand(sgb, 0x19, [1]);
+    assert.equal(sgb.palPri, true);
+    sgb.reset();
+    assert.equal(sgb.iconBits, 0);
+});
+
+test('MLT_REQ: player counts, per-player input, host with fewer pads', () => {
+    const { sgb } = makeSgb();
+    const io = new IO(null, { io: new Uint8Array(128) }, sgb);
+    const counts = [];
+    sgb.onPlayersChange((n) => counts.push(n));
+    const send = (cmd, data) => sendCommand({ handleJoypadWrite: (v) => io.writeJoypad(v) }, cmd, data);
+    assert.equal(sgb.players, 1);
+    send(0x11, [3]);
+    assert.equal(sgb.players, 4);
+    assert.equal(sgb.player, 0, '1 -> 4 players starts with player 1');
+    sgb.setPlayerInput(1, { a: true, right: true });
+    sgb.setPlayerInput(2, { start: true });
+    sgb.setPlayerInput(3, { down: true });
+    // IDs on the idle lines, advancing with P15 low -> high
+    const ids = [];
+    for (let p = 0; p < 4; p++) { io.writeJoypad(0x30); ids.push(io.readJoypad() & 0x0F); io.writeJoypad(0x10); }
+    assert.deepEqual(ids.slice().sort(), [0x0C, 0x0D, 0x0E, 0x0F]);
+    // dirs (P14 low) then buttons (P15 low); the next pad is selected when P15 rises
+    const readPlayer = (n) => {
+        for (let k = 0; k < 8 && sgb.player !== n; k++) { io.writeJoypad(0x10); io.writeJoypad(0x30); }
+        io.writeJoypad(0x20); const dir = io.readJoypad() & 0x0F;
+        io.writeJoypad(0x10); const btn = io.readJoypad() & 0x0F;
+        io.writeJoypad(0x30);
+        return [btn, dir];
+    };
+    assert.deepEqual(readPlayer(1), [0x0E, 0x0E], 'player 2: A and right');
+    assert.deepEqual(readPlayer(2), [0x07, 0x0F], 'player 3: start');
+    assert.deepEqual(readPlayer(3), [0x0F, 0x07], 'player 4: down');
+    sgb.setPlayers(2);
+    assert.deepEqual(readPlayer(3), [0x0F, 0x0F], 'no pad connected: nothing pressed');
+    assert.deepEqual(readPlayer(1), [0x0E, 0x0E]);
+    send(0x11, [1]); // 4 -> 2 players: player & 1
+    assert.equal(sgb.players, 2);
+    assert.ok(sgb.player <= 1);
+    send(0x11, [0]);
+    assert.equal(sgb.players, 1);
+    assert.deepEqual(counts, [4, 2, 1]);
+});
+
+// ---- packet timing ---------------------------------------------------------------------
+
+test('packets: wide pulses, direct data-level changes, reset pulses mid packet', () => {
+    const { sgb } = makeSgb();
+    const wide = (bytes) => {
+        sgb.handleJoypadWrite(0x00); sgb.handleJoypadWrite(0x00); sgb.handleJoypadWrite(0x00);
+        sgb.handleJoypadWrite(0x30); sgb.handleJoypadWrite(0x30);
+        for (let i = 0; i < 128; i++) {
+            const v = (bytes[i >> 3] >> (i & 7)) & 1 ? 0x10 : 0x20;
+            for (let k = 0; k < 1 + (i % 5); k++) sgb.handleJoypadWrite(v); // pulse width varies
+            for (let k = 0; k < 1 + (i % 3); k++) sgb.handleJoypadWrite(0x30);
+        }
+        sgb.handleJoypadWrite(0x20); sgb.handleJoypadWrite(0x30);
+    };
+    const pk = new Uint8Array(16); pk[0] = (0x11 << 3) | 1; pk[1] = 3;
+    wide(pk);
+    assert.equal(sgb.mlt, 3, 'wide / varying pulses');
+    // no idle between the data levels: every write is a bit
+    const direct = new Uint8Array(16); direct[0] = (0x11 << 3) | 1; direct[1] = 1;
+    sgb.handleJoypadWrite(0x00); sgb.handleJoypadWrite(0x30);
+    let prev = 3;
+    for (let i = 0; i < 128; i++) {
+        const bit = (direct[i >> 3] >> (i & 7)) & 1;
+        // alternate levels where bits differ; equal consecutive bits need an idle in between
+        const v = bit ? 0x10 : 0x20;
+        if (prev !== 3 && prev === v) sgb.handleJoypadWrite(0x30);
+        sgb.handleJoypadWrite(v);
+        prev = v;
+    }
+    sgb.handleJoypadWrite(0x30);
+    assert.equal(sgb.mlt, 1, 'data levels without idle');
+
+    // a reset pulse in the middle of a packet restarts that packet only
+    sgb.reset();
+    sendPacket(sgb, Uint8Array.from([(0x04 << 3) | 1, 1, 0x07, 0x01 | (1 << 2), 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert.equal(sgb.attr[0], 1, 'ATTR_BLK set 1 sets palette 1 inside and on the line');
+    sgb.reset();
+    const buf = new Uint8Array(32);
+    buf[0] = (0x05 << 3) | 2; buf[1] = 2; buf[2] = 0x80 | (1 << 5) | 4; buf[3] = (2 << 5) | 7;
+    sendPacket(sgb, buf.subarray(0, 16));
+    // half of packet 2, then reset pulse, then packet 2 again
+    sgb.handleJoypadWrite(0x00); sgb.handleJoypadWrite(0x30);
+    for (let i = 0; i < 60; i++) { sgb.handleJoypadWrite(0x10); sgb.handleJoypadWrite(0x30); }
+    assert.equal(sgb.cmdGot, 1);
+    sendPacket(sgb, buf.subarray(16, 32));
+    assert.equal(sgb.cmdGot, 0);
+    assert.equal(sgb.attr[4 * 20], 1);
+    assert.equal(sgb.attr[7], 2);
+    // reset pulses back to back and an immediate new packet
+    sgb.handleJoypadWrite(0x00); sgb.handleJoypadWrite(0x00); sgb.handleJoypadWrite(0x30); sgb.handleJoypadWrite(0x00);
+    assert.equal(sgb.bitIndex, 0);
+});
+
+test('*_TRN: read at the first complete frame after the command (VBlank vs active display)', () => {
+    const run = (startLy) => {
+        const { mmu, ppu, sgb } = makeSgb();
+        const data = new Uint8Array(4096).fill(0x11);
+        transferScreen(mmu, data);
+        frame(ppu, 2);
+        while (ppu.ly !== startLy) ppu.step(4);
+        sendCommand(sgb, 0x0B, []);
+        let frames = 0;
+        const done = sgb.frameDone.bind(sgb);
+        sgb.frameDone = () => { frames++; done(); };
+        const got = [];
+        for (let i = 0; i < 4 && sgb.pendCmd !== -1; i++) { frame(ppu); }
+        void got;
+        return { frames, loaded: sgb.sysPal[0] === 0x11 };
+    };
+    // during active display: this frame is partial, the next one is read (2 frameDone calls)
+    const a = run(60);
+    assert.ok(a.loaded);
+    // during VBlank: this frame was already handed over, the next VBlank reads
+    const { mmu, ppu, sgb } = makeSgb();
+    transferScreen(mmu, new Uint8Array(4096).fill(0x22));
+    frame(ppu, 2);
+    while (ppu.ly < 150) ppu.step(4);
+    sendCommand(sgb, 0x0B, []);
+    assert.equal(sgb.pendWait, 1);
+    while (ppu.ly >= 144 || ppu.ly < 10) ppu.step(4); // into the next frame
+    assert.equal(sgb.pendCmd, 0x0B);
+    while (sgb.pendCmd !== -1) ppu.step(4);
+    assert.equal(sgb.sysPal[0], 0x22);
+    assert.ok(ppu.ly >= 144 && ppu.ly < 150, 'read at the next VBlank');
+    sendCommand(sgb, 0x0B, []);
+    while (ppu.ly >= 144) ppu.step(4);
+    sendCommand(sgb, 0x0B, []);
+    assert.equal(sgb.pendWait, 2);
+});

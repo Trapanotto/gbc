@@ -1,5 +1,9 @@
 // Headless ROM runner for test ROMs (Blargg, Mooneye). Used by tests/roms.test.mjs.
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
 
 // The emulator modules touch `document`/`ImageData` at construction time; stub once.
 if (!globalThis.document) {
@@ -63,6 +67,11 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  * @param {boolean} [opts.stopOnLdBB] stop at the first LD B,B (opcode 0x40) breakpoint: status 'pass' when the
  *   registers hold the Fibonacci numbers, 'fail' otherwise (screenshot tests judge `frame` themselves).
  *   Disables the Blargg / Mooneye heuristics.
+ * @param {boolean} [opts.stopOnED] stop at the first undefined opcode 0xED (old wilbertpol Mooneye ROMs): 'pass'
+ *   when the registers hold the Fibonacci numbers.
+ * @param {boolean} [opts.hramResult] GBMicrotest protocol: stop when HRAM 0xFF82 becomes 0x01 (pass) or 0xFF (fail).
+ * @param {boolean} [opts.audioProbe] with runFrames: also return `audioActive`, whether the mixed (pre-filter)
+ *   APU output changed at all during the last frame (Gambatte _outaudio0/_outaudio1 tests).
  * @param {number} [opts.runFrames] run exactly this many frames, then stop with status 'done' (no heuristics).
  * @param {boolean} [opts.captureFrame] return `frame`: a copy of the RGBA framebuffer when the run stops. DMG shades
  *   are rendered as 0xFF/0xAA/0x55/0x00 grey.
@@ -71,13 +80,17 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  * @param {'wall'|'emulated'} [opts.clock] MBC3 RTC clock source: 'wall' (default, Date.now) or 'emulated'
  *   (derived from the emulated cycle count, deterministic).
  * @param {'C'|'D'} [opts.cgbRevision] CPU-CGB revision modelled by the PPU (ppu.cgbRevision): 'D' (default) or 'C'.
+ * @param {Uint8Array} [opts.bootRom] run through this boot ROM (256 bytes DMG, 2304 bytes CGB): the machine cold-starts
+ *   at PC=0 in power-on state (mmu.startBoot). Without it the post-boot register state is set directly.
+ * @param {boolean} [opts.gba] CGB hardware as a Game Boy Advance (cpu.gbaMode); implied for Mooneye '-A' ROMs, which
+ *   also run as model 'cgb' unless a model is given.
  * @param {'accurate'|'fast'} [opts.accuracy] PPU renderer (ppu.accuracy); default: env ROM_ACCURACY, else 'accurate'.
  * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash'|'break'|'done', detail:string, frames:number,
  *   serial:string, cgbMode?:boolean, frame?:Uint8Array}>}
  */
 export async function runRom(romPath, {
-    maxFrames = 3600, model = 'auto', stopOnLdBB = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
-    cgbRevision = 'D', accuracy = '',
+    maxFrames = 3600, model = 'auto', stopOnLdBB = false, stopOnED = false, hramResult = false, audioProbe = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
+    cgbRevision = 'D', accuracy = '', bootRom = null, gba = undefined,
 } = {}) {
     const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
     console.log = console.warn = console.info = () => {};
@@ -92,11 +105,17 @@ export async function runRom(romPath, {
         if (clock === 'emulated') mmu.now = () => cycles * 1000 / 4194304;
         mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
         cpu.attachBus({ ppu, apu, io }); // the CPU advances PPU/APU/timers/DMA itself
+        // Mooneye '-A' ROMs (boot_regs-A, boot_div-A, ...) target the AGB: CGB hardware with cpu.gbaMode
+        const agbRom = /-A\.gbc?$/.test(romPath);
+        if (agbRom && model === 'auto') model = 'cgb';
+        if ('gbaMode' in cpu) cpu.gbaMode = gba !== undefined ? !!gba : agbRom;
+        if (bootRom) { const r = mmu.loadBootRom(bootRom); if (!r.ok) throw new Error(r.reason); }
         mmu.loadRom(new Uint8Array(readFileSync(romPath)));
         if (model === 'dmg') mmu.cgbMode = mmu.cgbHardware = false;
         // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
         if (model === 'cgb') mmu.cgbHardware = true;
-        cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        const cold = bootRom ? mmu.startBoot() : false; // cold start through the boot ROM, else the post-boot state
+        cpu.reset(mmu.cgbHardware, mmu.cgbMode, cold); ppu.reset(cold); apu.reset(cold); io.reset(cold);
         ppu.cgbRevision = cgbRevision;
         // ROM_ACCURACY=fast runs the whole suite with the fast line renderer (both must pass)
         ppu.accuracy = accuracy || process.env.ROM_ACCURACY || 'accurate';
@@ -111,7 +130,23 @@ export async function runRom(romPath, {
         let nextBlarggPoll = 0, nextScreenPoll = 0;
         const script = [...inputs].sort((a, b) => a[0] - b[0]);
         let nextInput = 0;
-        const heuristics = !stopOnLdBB && !runFrames;
+        const heuristics = !stopOnLdBB && !stopOnED && !hramResult && !runFrames;
+        let audioMin = Infinity, audioMax = -Infinity;
+        if (audioProbe) {
+            const orig = apu.queueSample;
+            apu.queueSample = function () {
+                if (cycles >= limit - CYCLES_PER_FRAME) {
+                    const div = this.accumCount > 0 ? this.accumCount : 1;
+                    const s = [this.accum1 / div, this.accum2 / div, this.accum3 / div, this.accum4 / div];
+                    let l = 0, r = 0;
+                    for (let i = 0; i < 4; i++) { if (this.leftMask & (1 << i)) l += s[i]; if (this.rightMask & (1 << i)) r += s[i]; }
+                    const v = l * 1000 + r; // any change of either side moves this value
+                    if (v < audioMin) audioMin = v;
+                    if (v > audioMax) audioMax = v;
+                }
+                return orig.call(this);
+            };
+        }
         const extra = () => ({ cgbMode: !!mmu.cgbMode, ...(captureFrame ? { frame: ppu.frameBuffer.data.slice() } : {}) });
 
         const setVerdict = (status, detail) => { verdict = { status, detail }; verdictAt = cycles; };
@@ -122,7 +157,17 @@ export async function runRom(romPath, {
                 io.setButton(button, pressed, 'script');
             }
             if (!heuristics) {
-                if (stopOnLdBB && mmu.readByte(cpu.pc) === 0x40) {
+                if (hramResult) {
+                    const v = mmu.hram[2];
+                    if (v === 0x01 || v === 0xFF) {
+                        const frames = Math.round(cycles / CYCLES_PER_FRAME);
+                        return { status: v === 0x01 ? 'pass' : 'fail', detail: `FF82=${hex2(v)} FF80=${hex2(mmu.hram[0])} FF81=${hex2(mmu.hram[1])}`, frames, serial: '' };
+                    }
+                } else if (stopOnED && mmu.readByte(cpu.pc) === 0xED) {
+                    const regs = `B=${hex2(cpu.b)} C=${hex2(cpu.c)} D=${hex2(cpu.d)} E=${hex2(cpu.e)} H=${hex2(cpu.h)} L=${hex2(cpu.l)}`;
+                    const frames = Math.round(cycles / CYCLES_PER_FRAME);
+                    return { status: fib(cpu) ? 'pass' : 'fail', detail: `0xED at ${frames} frames: ${regs}`, frames, serial: serial.trim() };
+                } else if (stopOnLdBB && mmu.readByte(cpu.pc) === 0x40) {
                     const regs = `B=${hex2(cpu.b)} C=${hex2(cpu.c)} D=${hex2(cpu.d)} E=${hex2(cpu.e)} H=${hex2(cpu.h)} L=${hex2(cpu.l)}`;
                     const frames = Math.round(cycles / CYCLES_PER_FRAME);
                     return { status: fib(cpu) ? 'pass' : 'fail', detail: `LD B,B at ${frames} frames: ${regs}`, frames, serial: serial.trim(), ...extra() };
@@ -171,12 +216,77 @@ export async function runRom(romPath, {
             const detail = verdict.detail.startsWith('blargg ram') || verdict.detail.startsWith('screen:') || verdict.detail.startsWith('mooneye') ? verdict.detail : (text || verdict.detail || 'ok');
             return { status: verdict.status, detail, frames, serial: text };
         }
-        if (runFrames) return { status: 'done', detail: `ran ${runFrames} frames`, frames, serial: text, ...extra() };
-        if (!heuristics) return { status: 'timeout', detail: text || `no LD B,B after ${maxFrames} frames`, frames, serial: text, ...extra() };
+        if (runFrames) return { status: 'done', detail: `ran ${runFrames} frames`, frames, serial: text, ...(audioProbe ? { audioActive: audioMax - audioMin > 1e-6 } : {}), ...extra() };
+        if (hramResult) return { status: 'timeout', detail: `FF82=${hex2(mmu.hram[2])} after ${maxFrames} frames`, frames, serial: text };
+        if (!heuristics) return { status: 'timeout', detail: text || `no ${stopOnED ? '0xED' : 'LD B,B'} after ${maxFrames} frames`, frames, serial: text, ...extra() };
         return { status: 'timeout', detail: text || `no verdict after ${maxFrames} frames`, frames, serial: text };
     } catch (e) {
         return { status: 'crash', detail: (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : String(e)), frames: Math.round(cycles / CYCLES_PER_FRAME), serial: serial.trim() };
     } finally {
         console.log = savedLog; console.warn = savedWarn; console.info = savedInfo;
     }
+}
+
+// ---- test cases + worker pool ---------------------------------------------------------------------------
+// A case is a plain (structured-cloneable) object { key, file, opts, ... } plus at most one verdict rule:
+//   ref + refMap?   the final frame must equal this reference PNG (tests/screenshot.mjs colour convention)
+//   gref            the final frame must equal this Gambatte reference PNG (Gambatte colour formulae, top 5 bits)
+//   hex             Gambatte "_out<hex>": the top-left 8x8 tiles must show this hex string
+//   audio           Gambatte "_outaudio0/1": 0 = APU output constant during the last frame, 1 = not constant
+// and otherwise the runRom verdict (Fibonacci registers / Blargg protocol / GBMicrotest FF82) decides.
+export async function runCase(c) {
+    const { compareFrame, compareFrameGambatte, frameShowsHex } = await import('./screenshot.mjs');
+    let r = await runRom(c.file, c.opts);
+    const done = (status, detail) => { r = { ...r, status, detail }; };
+    if (c.ref && r.frame) {
+        const { diff, total } = compareFrame(r.frame, r.cgbMode, c.ref, c.refMap ? new Map(c.refMap) : null);
+        const where = r.status === 'timeout' ? `no LD B,B within ${c.opts.maxFrames} frames, ` : '';
+        if (diff === 0) done('pass', `${where}screenshot matches`);
+        else done(r.status === 'timeout' ? 'timeout' : 'fail', `${where}${diff} of ${total} pixels differ from ${path.basename(c.ref)}`);
+    } else if (c.gref && r.frame) {
+        const { diff, total } = compareFrameGambatte(r.frame, r.cgbMode, c.gref);
+        done(diff === 0 ? 'pass' : 'fail', diff === 0 ? 'screenshot matches' : `${diff} of ${total} pixels differ from ${path.basename(c.gref)}`);
+    } else if (c.hex !== undefined && r.frame) {
+        const ok = frameShowsHex(r.frame, c.hex);
+        done(ok ? 'pass' : 'fail', ok ? `shows ${c.hex}` : `screen does not show ${c.hex}`);
+    } else if (c.audio !== undefined && r.audioActive !== undefined) {
+        const ok = r.audioActive === (c.audio === 1);
+        done(ok ? 'pass' : 'fail', `expected ${c.audio ? 'sound' : 'silence'}, APU output ${r.audioActive ? 'changed' : 'constant'}`);
+    } else if ((c.ref || c.gref || c.hex !== undefined || c.audio !== undefined) && r.status !== 'crash') {
+        done('fail', 'no result frame');
+    }
+    delete r.frame;
+    return r;
+}
+
+/** Run all cases (in parallel on worker threads unless workers <= 1) and return the results in case order. */
+export async function runCases(cases, { workers = 0, onResult = null } = {}) {
+    const n = workers || Number(process.env.ROM_WORKERS) || Math.max(1, Math.min(os.availableParallelism() - 2, 16));
+    const out = new Array(cases.length);
+    if (n <= 1 || cases.length < 8) {
+        for (let i = 0; i < cases.length; i++) { out[i] = await runCase(cases[i]); onResult?.(i, out[i]); }
+        return out;
+    }
+    const BATCH = 6;
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(n, Math.ceil(cases.length / BATCH)) }, () => new Promise((resolve, reject) => {
+        const w = new Worker(fileURLToPath(import.meta.url), { workerData: { romWorker: true } });
+        const feed = () => {
+            if (next >= cases.length) { w.terminate().then(resolve, resolve); return; }
+            const from = next; next = Math.min(cases.length, next + BATCH);
+            w.postMessage({ from, cases: cases.slice(from, next) });
+        };
+        w.on('message', ({ from, results }) => { results.forEach((r, k) => { out[from + k] = r; onResult?.(from + k, r); }); feed(); });
+        w.on('error', reject);
+        feed();
+    })));
+    return out;
+}
+
+if (!isMainThread && workerData && workerData.romWorker) {
+    parentPort.on('message', async ({ from, cases }) => {
+        const results = [];
+        for (const c of cases) results.push(await runCase(c));
+        parentPort.postMessage({ from, results });
+    });
 }

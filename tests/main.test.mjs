@@ -1571,3 +1571,737 @@ test('battery .sav: export is the raw cartridge RAM, import checks the size, sto
     closeMenuIfOpen();
     assert.equal(gb.running, true, 'closing the menu resumes the reset game');
 });
+
+// ---- hardware options, SGB, rumble, IR, boot ROM, printer, sliced loop, ICE servers ----------------
+
+const { LINK_VERSION } = await import('../js/link.js');
+const { Settings: SettingsClass } = await import('../js/settings.js');
+
+// A cartridge with the given header type (checksum fixed up); 8 KiB RAM by default.
+function cartRom({ type, ramSize = 2, cgb = false } = {}) {
+    const rom = makeRom({ cgb, battery: true });
+    rom[0x147] = type;
+    rom[0x149] = ramSize;
+    let sum = 0;
+    for (let i = 0x134; i <= 0x14C; i++) sum = (sum - rom[i] - 1) & 0xFF;
+    rom[0x14D] = sum;
+    return rom;
+}
+
+const gainNow = () => gb.apu.masterGain.gain.value;
+const uiChange = (id, value) => { const el = env.el(id); if (typeof value === 'boolean') el.checked = value; else el.value = value; el.dispatch('change'); };
+const resetHardwareSettings = () => {
+    gb.settings.values = { ...gb.settings.values, ppuAccuracy: 'accurate', sgbDefaultBorder: 'off', rumble: true, gbaMode: false };
+    gb.settings.save();
+    gb.applySettings();
+};
+
+test('PPU accuracy: persisted, applied at once while paused and between frames while running', async () => {
+    resetHardwareSettings();
+    await loadViaInput(makeRom(), 'accuracy.gb');
+    env.frames(3);
+    assert.equal(gb.ppu.accuracy, 'accurate', 'default');
+    assert.equal(env.el('opt-ppu-accuracy').value, 'accurate');
+
+    env.el('btn-settings').dispatch('click');          // the menu pauses the game
+    assert.equal(gb.running, false);
+    uiChange('opt-ppu-accuracy', 'fast');
+    assert.equal(gb.ppu.accuracy, 'fast', 'paused: applied at once');
+    assert.equal(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).ppuAccuracy, 'fast');
+    assert.equal(new SettingsClass(env.localStorage).get('ppuAccuracy'), 'fast', 'survives a reload');
+    closeMenuIfOpen();
+    env.frames(3);
+    assert.equal(gb.ppu.accuracy, 'fast');
+
+    // running: the switch waits for the next frame boundary (the top of loop())
+    gb.settings.set('ppuAccuracy', 'accurate');
+    gb.applyVideoSettings();
+    assert.equal(gb.ppu.accuracy, 'fast', 'not switched in the middle of a frame');
+    assert.equal(gb.accuracyDirty, true);
+    env.frames(1);
+    assert.equal(gb.ppu.accuracy, 'accurate');
+    assert.equal(gb.accuracyDirty, false);
+    env.frames(3);
+    assert.equal(gb.mmu.vram[0], 0xFF, 'the game keeps running');
+
+    // hostile stored values fall back to the defaults
+    const s = new SettingsClass({ getItem: () => JSON.stringify({ ppuAccuracy: 'turbo', sgbDefaultBorder: 'x', rumble: 1, gbaMode: 'y' }), setItem() {} });
+    assert.deepEqual([s.get('ppuAccuracy'), s.get('sgbDefaultBorder'), s.get('rumble'), s.get('gbaMode')], ['accurate', 'off', true, false]);
+    resetHardwareSettings();
+});
+
+test('SGB: default border mode reaches the SGB, SGB mute is separate from the user mute, pads 2-4 are fed', async () => {
+    resetSettings();
+    resetHardwareSettings();
+    await loadViaInput(makeRom(), 'sgb-hooks.gb');
+    env.frames(2);
+
+    const modes = [];
+    const orig = gb.sgb.setDefaultBorder.bind(gb.sgb);
+    gb.sgb.setDefaultBorder = (m) => { modes.push(m); orig(m); };
+    env.el('btn-settings').dispatch('click');
+    uiChange('opt-sgb-default-border', 'always');
+    assert.equal(modes[modes.length - 1], 'always');
+    assert.equal(gb.sgb.defaultBorder, 'always');
+    assert.equal(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).sgbDefaultBorder, 'always');
+    uiChange('opt-sgb-default-border', 'sgb-games');
+    assert.equal(gb.sgb.defaultBorder, 'sgb-games');
+    uiChange('opt-sgb-default-border', 'bogus');
+    assert.equal(gb.sgb.defaultBorder, 'sgb-games', 'an unknown value is ignored');
+    delete gb.sgb.setDefaultBorder;
+    closeMenuIfOpen();
+    resetHardwareSettings();
+    assert.equal(gb.sgb.defaultBorder, 'off');
+    assert.equal(env.el('opt-sgb-default-border').value, 'off');
+
+    // SGB mute (SOUND command) silences the output and gives it back; the user's mute is its own
+    assert.equal(gainNow(), 0.5);
+    gb.sgb.setMuted(true);
+    assert.equal(gainNow(), 0, 'muted by the SGB');
+    gb.sgb.setMuted(false);
+    assert.equal(gainNow(), 0.5);
+    env.keydown('m'); env.keyup('m');                 // the user mutes
+    gb.sgb.setMuted(true);
+    gb.sgb.setMuted(false);
+    assert.equal(gainNow(), 0, 'the SGB unmuting does not undo the user mute');
+    env.keydown('m'); env.keyup('m');
+    assert.equal(gainNow(), 0.5);
+    gb.sgb.setMuted(true);
+    env.keydown('m'); env.keyup('m');                 // user mute + SGB mute, then the user unmutes
+    env.keydown('m'); env.keyup('m');
+    assert.equal(gainNow(), 0, 'still muted by the SGB');
+    gb.sgb.setMuted(false);
+    assert.equal(gainNow(), 0.5);
+
+    // gamepads 2-4 -> sgb.setPlayerInput, the number of pads -> sgb.setPlayers
+    assert.equal(gb.sgb.hostPlayers, 1);
+    env.gamepads[0] = padWith();
+    env.gamepads[1] = padWith(0, 15, 9);              // A, right, start
+    env.winEvent('gamepadconnected');
+    assert.equal(gb.sgb.hostPlayers, 2);
+    gb.sgb.mlt = 1;                                   // MLT_REQ: two players
+    env.frames(2);
+    assert.equal(gb.sgb.pads[1].a, true);
+    assert.equal(gb.sgb.pads[1].right, true);
+    assert.equal(gb.sgb.pads[1].start, true);
+    assert.equal(gb.sgb.pads[1].b, false);
+    assert.equal(gb.sgb.pads[1].left, false);
+    env.gamepads[1] = { ...padWith(), axes: [-1, 0.9] }; // the stick counts as the d-pad
+    env.frames(1);
+    assert.equal(gb.sgb.pads[1].left, true);
+    assert.equal(gb.sgb.pads[1].down, true);
+    assert.equal(gb.sgb.pads[1].a, false);
+    env.gamepads[2] = padWith(1);
+    env.gamepads[3] = padWith(8);
+    gb.sgb.mlt = 3;                                   // four players
+    env.winEvent('gamepadconnected');
+    env.frames(1);
+    assert.equal(gb.sgb.hostPlayers, 4);
+    assert.equal(gb.sgb.pads[2].b, true);
+    assert.equal(gb.sgb.pads[3].select, true);
+    env.gamepads.length = 1; env.gamepads[0] = null;
+    gb.sgb.mlt = 0;
+    env.winEvent('gamepaddisconnected');
+    assert.equal(gb.sgb.hostPlayers, 1);
+    env.frames(2);
+});
+
+test('battery .sav with a clock: export has the 48 byte trailer, import accepts 44 / 48 byte trailers', async () => {
+    await loadViaInput(cartRom({ type: 0x10 }), 'clock.gb');   // MBC3 + TIMER + RAM + BATTERY
+    assert.equal(gb.mmu.hasRtc, true);
+    gb.mmu.writeByte(0x0000, 0x0A);
+    for (let i = 0; i < 8; i++) gb.mmu.writeByte(0xA000 + i, 0x40 + i);
+    env.downloads.length = 0;
+    env.el('btn-sav-export').dispatch('click');
+    assert.equal(env.downloads.length, 1);
+    const sav = await env.downloadBytes(lastDownload());
+    assert.equal(sav.length, 8192 + 48, 'RAM + the common 48 byte clock trailer');
+    assert.deepEqual([...sav.subarray(0, 8)], [0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]);
+    assert.match(env.el('sav-message').textContent, /with clock/);
+    assert.doesNotMatch(env.el('sav-message').textContent, /no clock/);
+
+    // import: RAM + a 48 byte trailer: live S=5 M=6 H=7 DL=8 DH=0, latched 1 2 3 4 0, saved just now
+    const incoming = new Uint8Array(8192 + 48);
+    for (let i = 0; i < 8192; i++) incoming[i] = (i * 5) & 0xFF;
+    const dv = new DataView(incoming.buffer);
+    [5, 6, 7, 8, 0].forEach((v, i) => dv.setUint32(8192 + i * 4, v, true));
+    [1, 2, 3, 4, 0].forEach((v, i) => dv.setUint32(8192 + 20 + i * 4, v, true));
+    dv.setUint32(8192 + 40, Math.floor(Date.now() / 1000), true);
+    dv.setUint32(8192 + 44, 0, true);
+    const input = env.el('sav-file');
+    input.files = [fakeFile('clock.sav', incoming)];
+    input.dispatch('change');
+    await env.settle();
+    assert.match(env.el('sav-message').textContent, /Save loaded: clock\.sav \(with clock\)/);
+    assert.deepEqual([...gb.mmu.eram], [...incoming.subarray(0, 8192)]);
+    assert.deepEqual([...gb.mmu.rtcLatched].slice(0, 5), [1, 2, 3, 4, 0]);
+    assert.equal(gb.mmu.rtc[1], 6);
+    assert.equal(gb.mmu.rtc[2], 7);
+    assert.equal(gb.mmu.rtc[3], 8);
+    assert.equal(gb.cpu.pc, 0x100, 'the game was reset');
+    assert.ok(env.localStorage.getItem('gb_sram_clock.gb'), 'persisted like battery RAM');
+
+    // 44 byte trailer (32 bit time) is accepted, odd sizes are not and change nothing
+    const std44 = incoming.slice(0, 8192 + 44);
+    input.files = [fakeFile('clock44.sav', std44)];
+    input.dispatch('change');
+    await env.settle();
+    assert.match(env.el('sav-message').textContent, /Save loaded: clock44\.sav/);
+    for (const n of [8192 + 47, 8192 + 1, 8192 - 1]) {
+        input.files = [fakeFile('bad.sav', new Uint8Array(n))];
+        input.dispatch('change');
+        await env.settle();
+        assert.match(env.el('sav-message').textContent, /Wrong save size/, 'size ' + n);
+    }
+    assert.deepEqual([...gb.mmu.eram], [...incoming.subarray(0, 8192)], 'rejected files change nothing');
+});
+
+test('cheats: the GameShark bank byte is passed to mmu.cheatWrite', async () => {
+    await loadViaInput(makeRom(), 'bank.gb');
+    env.frames(2);
+    const calls = [];
+    const orig = gb.mmu.cheatWrite.bind(gb.mmu);
+    gb.mmu.cheatWrite = (a, v, b) => { calls.push([a, v, b]); orig(a, v, b); };
+    addCheatViaUI('019900C1');                        // bank 01, value 99, address C100
+    env.frames(2);
+    assert.ok(calls.length >= 1);
+    assert.deepEqual(calls[0], [0xC100, 0x99, 1]);
+    assert.equal(wramByte(0xC100), 0x99);
+    env.el('cheat-1-del').dispatch('click');
+    delete gb.mmu.cheatWrite;
+});
+
+test('rumble: motor changes vibrate the gamepad and the phone, the setting switches it off', async () => {
+    resetHardwareSettings();
+    const effects = [], resets = [], vibes = [];
+    env.gamepads[0] = { ...padWith(), vibrationActuator: {
+        playEffect: (type, p) => { effects.push([type, p]); return Promise.resolve('complete'); },
+        reset: () => { resets.push(1); return Promise.resolve('complete'); },
+    } };
+    const nav = globalThis.navigator;
+    nav.vibrate = (ms) => { vibes.push(ms); return true; };
+    try {
+        await loadViaInput(cartRom({ type: 0x1C, ramSize: 0 }), 'rumble.gb');   // MBC5 + RUMBLE
+        assert.equal(gb.mmu.hasRumble, true);
+        env.frames(2);
+        gb.mmu.writeByte(0x4000, 0x08);               // motor on
+        assert.equal(effects.length, 1);
+        assert.equal(effects[0][0], 'dual-rumble');
+        assert.ok(effects[0][1].duration > 0 && effects[0][1].strongMagnitude > 0);
+        assert.deepEqual(vibes, [effects[0][1].duration]);
+        assert.equal(gb.rumbleActive, true);
+        // the effect has a length: the frame loop renews it while the motor stays on
+        gb.rumbleLast = -1e9;
+        env.frames(1);
+        assert.equal(effects.length, 2);
+        env.frames(1);
+        assert.equal(effects.length, 2, 'not renewed every frame');
+        gb.mmu.writeByte(0x4000, 0x00);               // motor off
+        assert.equal(resets.length, 1);
+        assert.equal(vibes[vibes.length - 1], 0);
+        assert.equal(gb.rumbleActive, false);
+        // pausing silences a running motor, resuming starts it again
+        gb.mmu.writeByte(0x4000, 0x08);
+        assert.equal(effects.length, 3);
+        env.el('btn-pause').dispatch('click');
+        assert.equal(resets.length, 2);
+        env.el('btn-pause').dispatch('click');
+        assert.equal(effects.length, 4);
+        // the setting (default on)
+        assert.equal(gb.settings.get('rumble'), true);
+        env.el('btn-settings').dispatch('click');
+        uiChange('opt-rumble', false);
+        assert.equal(gb.settings.get('rumble'), false);
+        assert.equal(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).rumble, false);
+        assert.equal(gb.rumbleActive, false);
+        closeMenuIfOpen();
+        const n = effects.length;
+        gb.mmu.writeByte(0x4000, 0x00);
+        gb.mmu.writeByte(0x4000, 0x08);
+        assert.equal(effects.length, n, 'rumble off: nothing vibrates');
+        gb.mmu.writeByte(0x4000, 0x00);
+        env.el('btn-settings').dispatch('click');
+        uiChange('opt-rumble', true);
+        closeMenuIfOpen();
+        gb.mmu.writeByte(0x4000, 0x08);
+        assert.equal(effects.length, n + 1);
+        gb.mmu.writeByte(0x4000, 0x00);
+    } finally {
+        delete nav.vibrate;
+        env.gamepads.length = 1; env.gamepads[0] = null;
+        resetHardwareSettings();
+    }
+});
+
+test('infrared: the LED goes over the link cable aux channel, the partner LED is the sensor', async () => {
+    const sent = [];
+    const transport = { state: 'open', onmessage: null, onstatechange: null, send: (m) => sent.push(m), close() { this.state = 'closed'; } };
+    const peer = (msg) => transport.onmessage({ p: 'gbl', v: LINK_VERSION, from: 'peer-1', ...msg });
+    await loadViaInput(makeRom({ cgb: true }), 'ir.gbc');
+    assert.equal(gb.mmu.cgbMode, true);
+    gb.mmu.writeByte(0xFF56, 0xC1);                   // LED on, nobody listening
+    gb.mmu.writeByte(0xFF56, 0xC0);
+    gb.linkUse(transport);
+    assert.equal(sent.filter((m) => m.t === 'aux').length, 0, 'no partner yet: nothing sent');
+    peer({ t: 'h', a: 1, to: gb.link.id });
+    assert.equal(gb.link.state, 'connected');
+    const aux = () => sent.filter((m) => m.t === 'aux' && m.k === 'ir').map((m) => m.d);
+    assert.deepEqual(aux(), [0], 'the state of the LED is announced when the link comes up');
+    gb.mmu.writeByte(0xFF56, 0xC1);
+    gb.mmu.writeByte(0xFF56, 0xC0);
+    assert.deepEqual(aux(), [0, 1, 0]);
+    // incoming light
+    assert.equal(gb.mmu.irLight, false);
+    peer({ t: 'aux', k: 'ir', d: 1 });
+    assert.equal(gb.mmu.irLight, true);
+    assert.equal(gb.mmu.readByte(0xFF56) & 2, 0, 'FF56 bit 1 is low while light is seen');
+    peer({ t: 'aux', k: 'ir', d: 0 });
+    assert.equal(gb.mmu.irLight, false);
+    peer({ t: 'aux', k: 'ir', d: 1 });
+    gb.linkDisconnect();                              // no partner: no light, and nothing is sent
+    assert.equal(gb.mmu.irLight, false);
+    const before = sent.length;
+    gb.mmu.writeByte(0xFF56, 0xC1);
+    assert.equal(sent.length, before);
+    gb.mmu.writeByte(0xFF56, 0xC0);
+});
+
+test('boot ROM: loaded from a file, kept in IndexedDB, restored, cleared; reset starts the boot', async () => {
+    const bytes = new Uint8Array(256);
+    bytes.set([0x3E, 0x01, 0xE0, 0x50, 0xC3, 0x00, 0x01], 0);    // ld a,1; ldh (50),a; jp 0100
+    const input = env.el('bootrom-file');
+    const origReset = gb.cpu.reset.bind(gb.cpu);
+    try {
+        assert.equal(gb.mmu.hasBootRom, false);
+        assert.match(env.el('bootrom-status').textContent, /none/);
+        assert.equal(env.el('bootrom-clear').disabled, true);
+
+        // a file of the wrong size is refused and nothing is stored
+        input.files = [fakeFile('short.bin', new Uint8Array(100))];
+        input.dispatch('change');
+        await env.settle();
+        assert.equal(gb.mmu.hasBootRom, false);
+        assert.match(env.el('bootrom-status').textContent, /256 bytes/);
+        assert.equal(await gb.stateStore.get('bootrom:user'), null);
+
+        input.files = [fakeFile('dmg_boot.bin', bytes)];
+        input.dispatch('change');
+        await env.settle();
+        assert.equal(gb.mmu.hasBootRom, true);
+        assert.equal(gb.mmu.bootRomKind, 'dmg');
+        assert.match(env.el('bootrom-status').textContent, /DMG, 256 bytes \(dmg_boot\.bin\)/);
+        assert.equal(env.el('bootrom-clear').disabled, false);
+        assert.equal(input.value, '');
+        const rec = await gb.stateStore.get('bootrom:user');
+        assert.equal(rec.bytes.length, 256);
+        assert.equal(rec.bytes[0], 0x3E);
+
+        // a "reload": the store is read again on start-up
+        gb.mmu.loadBootRom(null);
+        assert.equal(gb.mmu.hasBootRom, false);
+        await gb.restoreUserBootRom();
+        assert.equal(gb.mmu.hasBootRom, true);
+        assert.match(env.el('bootrom-status').textContent, /dmg_boot\.bin/);
+
+        // loading a game / reset: startBoot() first, the cold-start flag goes to cpu.reset
+        const resets = [];
+        gb.cpu.reset = (...a) => { resets.push(a); return origReset(...a); };
+        let startBoots = 0;
+        const origStart = gb.mmu.startBoot.bind(gb.mmu);
+        gb.mmu.startBoot = () => { startBoots++; return origStart(); };
+        await loadViaInput(makeRom(), 'boot-game.gb');
+        assert.equal(startBoots, 1);
+        assert.equal(gb.mmu.bootRomActive, true);
+        assert.deepEqual(resets[0], [false, false, true], 'cpu.reset(cgbHardware, cgbMode, coldStart)');
+        env.el('btn-reset').dispatch('click');
+        assert.equal(startBoots, 2);
+        assert.equal(resets[1][2], true);
+        delete gb.cpu.reset;
+        delete gb.mmu.startBoot;
+
+        // clear: gone from the MMU and from the store
+        env.el('bootrom-clear').dispatch('click');
+        await env.settle();
+        assert.equal(gb.mmu.hasBootRom, false);
+        assert.equal(await gb.stateStore.get('bootrom:user'), null);
+        assert.match(env.el('bootrom-status').textContent, /none/);
+        assert.equal(env.el('bootrom-clear').disabled, true);
+        await loadViaInput(makeRom(), 'no-boot.gb');
+        assert.equal(gb.mmu.bootRomActive, false);
+        assert.equal(gb.cpu.pc, 0x100);
+        const resets2 = [];
+        gb.cpu.reset = (...a) => { resets2.push(a); return origReset(...a); };
+        gb.reset();
+        assert.equal(resets2[0][2], false);
+        delete gb.cpu.reset;
+
+        // a 2304 byte image is a CGB boot ROM
+        input.files = [fakeFile('cgb_boot.bin', new Uint8Array(2304))];
+        input.dispatch('change');
+        await env.settle();
+        assert.equal(gb.mmu.bootRomKind, 'cgb');
+        assert.match(env.el('bootrom-status').textContent, /CGB, 2304 bytes/);
+    } finally {
+        delete gb.cpu.reset;
+        delete gb.mmu.startBoot;
+        env.el('bootrom-clear').dispatch('click');
+        await env.settle();
+        await loadViaInput(makeRom(), 'after-boot.gb');
+    }
+    assert.equal(gb.mmu.hasBootRom, false);
+});
+
+test('GBA mode: the toggle is stored and the next reset hands over the AGB registers', async () => {
+    resetHardwareSettings();
+    await loadViaInput(makeRom({ cgb: true }), 'gba.gbc');
+    assert.equal(gb.cpu.gbaMode, false);
+    assert.equal(gb.cpu.b, 0x00);
+    env.el('btn-settings').dispatch('click');
+    uiChange('opt-gba-mode', true);
+    closeMenuIfOpen();
+    assert.equal(gb.cpu.gbaMode, true);
+    assert.equal(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).gbaMode, true);
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.cpu.b, 0x01, 'AGB: B is one more than on the CGB');
+    assert.equal(gb.cpu.f, 0x00);
+    await gb.saveState();
+    await gb.loadState();
+    assert.equal(gb.cpu.gbaMode, true, 'a loaded state does not change the hardware choice');
+    resetHardwareSettings();
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.cpu.b, 0x00);
+});
+
+// ---- printer ------------------------------------------------------------------------------------
+
+function printerPacket(cmd, data = []) {
+    const body = [cmd, 0, data.length & 0xFF, data.length >> 8, ...data];
+    const sum = body.reduce((a, b) => a + b, 0) & 0xFFFF;
+    return [0x88, 0x33, ...body, sum & 0xFF, sum >> 8, 0x00, 0x00];
+}
+// What the game does for one print: INIT, 640 bytes of tiles (two tile rows, colour 3), end of data, PRINT
+function gamePrints(printer, margins) {
+    const send = (bytes) => bytes.forEach((b) => printer.exchange(b));
+    send(printerPacket(0x01));
+    send(printerPacket(0x04, new Array(640).fill(0xFF)));
+    send(printerPacket(0x04, []));
+    send(printerPacket(0x02, [1, margins, 0xE4, 0x40]));
+    printer.advance(1e8);                              // the paper has been fed
+}
+
+test('printer: connect, pages are drawn by strip, SAVE PNG downloads the paper, CLEAR empties it', async () => {
+    await loadViaInput(makeRom(), 'print.gb');
+    env.frames(2);
+    assert.equal(env.el('printer-status').textContent, 'NOT CONNECTED');
+    assert.equal(env.el('printer-disconnect').disabled, true);
+    env.el('btn-printer').dispatch('click');
+    assert.equal(env.el('sec-printer').scrolledTo !== undefined, true, 'the button opens the PRINTER section');
+    env.el('printer-save').dispatch('click');
+    assert.match(env.el('printer-message').textContent, /Nothing printed/);
+    closeMenuIfOpen();
+
+    env.el('printer-connect').dispatch('click');
+    assert.ok(gb.printer);
+    assert.equal(gb.io.link, gb.printer, 'the printer sits in the serial port');
+    assert.equal(env.el('printer-status').textContent, 'CONNECTED');
+    assert.equal(env.el('printer-connect').disabled, true);
+    assert.equal(env.el('printer-disconnect').disabled, false);
+
+    const canvas = env.el('printer-canvas');
+    const ctx = canvas.getContext('2d');
+    gamePrints(gb.printer, 0x00);                     // no feed afterwards: the strip may continue
+    assert.equal(canvas.height, 16);
+    assert.equal(canvas.style.display, 'block');
+    assert.equal(env.el('printer-empty').style.display, 'none');
+    assert.equal(ctx.images.length, 1);
+    assert.deepEqual([...ctx.images[0].img.data.subarray(0, 4)], [0, 0, 0, 255], 'colour 3 is black ink');
+    assert.match(env.el('printer-message').textContent, /Strip 1: 16 lines/);
+    gamePrints(gb.printer, 0x01);                     // continues strip 1 and feeds one line: redrawn by id
+    assert.equal(canvas.height, 16 + 16 + 1);
+    assert.equal(ctx.images.length, 1, 'the same strip is redrawn, not drawn twice');
+    assert.equal(gb.printerStrips.length, 1);
+    gamePrints(gb.printer, 0x01);                     // a new strip below it
+    assert.equal(gb.printerStrips.length, 2);
+    assert.equal(canvas.height, 33 + 8 + 17);
+    assert.equal(ctx.images.length, 2);
+
+    env.downloads.length = 0;
+    env.el('printer-save').dispatch('click');
+    await env.settle();
+    assert.equal(env.downloads.length, 1);
+    assert.equal(lastDownload().download, 'SYNTH-print.png');
+    const png = decodePng(await env.downloadBytes(lastDownload()));
+    assert.deepEqual([png.width, png.height], [160, 58]);
+    const px = (x, y) => [...png.data.subarray((y * 160 + x) * 4, (y * 160 + x) * 4 + 4)];
+    assert.deepEqual(px(0, 0), [0, 0, 0, 255], 'strip 1');
+    assert.deepEqual(px(159, 32), [255, 255, 255, 255], 'the feed line of strip 1 is white');
+    assert.deepEqual(px(5, 36), [255, 255, 255, 255], 'the gap between the strips');
+    assert.deepEqual(px(80, 41), [0, 0, 0, 255], 'strip 2');
+    assert.match(env.el('printer-message').textContent, /Saved SYNTH-print\.png/);
+
+    env.el('printer-clear').dispatch('click');
+    assert.equal(gb.printerStrips.length, 0);
+    assert.equal(env.el('printer-empty').style.display, 'block');
+    assert.equal(canvas.style.display, 'none');
+    assert.equal(ctx.images.length, 0);
+
+    env.el('printer-disconnect').dispatch('click');
+    assert.equal(gb.printer, null);
+    assert.equal(gb.io.link, gb.link, 'the link port is back in the socket');
+    assert.equal(env.el('printer-status').textContent, 'NOT CONNECTED');
+});
+
+test('printer and link cable exclude each other', async () => {
+    await loadViaInput(makeRom(), 'excl.gb');
+    const transport = { state: 'open', onmessage: null, onstatechange: null, send() {}, close() { this.state = 'closed'; } };
+    gb.linkUse(transport);
+    assert.equal(gb.linkActive(), true);
+    env.el('printer-connect').dispatch('click');
+    assert.equal(gb.linkActive(), false, 'the cable was disconnected first');
+    assert.equal(transport.state, 'closed');
+    assert.ok(gb.printer);
+    assert.match(env.el('printer-message').textContent, /Link cable disconnected/);
+    assert.match(env.el('status-text').textContent, /Link cable disconnected: the printer uses the same port/);
+    assert.equal(gb.io.link, gb.printer);
+
+    const t2 = { state: 'open', onmessage: null, onstatechange: null, send() {}, close() { this.state = 'closed'; } };
+    gb.linkUse(t2);
+    assert.equal(gb.printer, null, 'plugging the cable in removes the printer');
+    assert.match(env.el('status-text').textContent, /Printer disconnected: the link cable uses the same port/);
+    assert.equal(gb.io.link, gb.link);
+    assert.equal(env.el('printer-status').textContent, 'NOT CONNECTED');
+    gb.linkDisconnect();
+});
+
+// ---- sliced frame loop ----------------------------------------------------------------------------
+
+// Runs n animation frames; in sliced mode every continuation is run by hand (instead of by MessageChannel).
+function runFramesSliced(n, queue) {
+    for (let i = 0; i < n; i++) {
+        env.frames(1);
+        while (queue.length) queue.shift()();
+    }
+}
+function machine() {
+    const s = snapshot();
+    s.apu = JSON.parse(JSON.stringify(gb.apu.save()));
+    s.debt = gb.cycleDebt;
+    s.frameCount = gb.frameCount;
+    return s;
+}
+function slicedMode(slice = 1024) {
+    const queue = [];
+    const stats = { scheduled: 0 };
+    gb.link.sliceCycles = () => slice;
+    gb.scheduleSlice = (fn) => { stats.scheduled++; queue.push(fn); };
+    return { queue, stats, off() { delete gb.link.sliceCycles; delete gb.scheduleSlice; } };
+}
+
+test('sliced frame loop: same emulated result as the plain loop; idle link costs no slices', async () => {
+    let scheduled = 0;
+    gb.scheduleSlice = () => { scheduled++; };      // must never be called while the link is idle
+    await loadViaInput(makeRom(), 'plain.gb');
+    for (let i = 0; i < 12; i++) env.frames(1, 16.7 + (i % 3));
+    assert.equal(scheduled, 0, 'link idle: the budget runs in one piece');
+    const plain = machine();
+    delete gb.scheduleSlice;
+
+    await loadViaInput(makeRom(), 'plain.gb');
+    const mode = slicedMode(1024);
+    try {
+        for (let i = 0; i < 12; i++) { env.frames(1, 16.7 + (i % 3)); while (mode.queue.length) mode.queue.shift()(); }
+    } finally { mode.off(); }
+    assert.ok(mode.stats.scheduled > 12 * 40, 'the frames were cut into slices: ' + mode.stats.scheduled);
+    assert.deepEqual(machine(), plain);
+    assert.equal(env.pendingFrames(), 1, 'one animation frame is waiting after the last slice');
+    assert.equal(gb.running, true);
+});
+
+test('sliced frame loop: pause, reset, savestates, rewind, turbo and the debugger keep working', async () => {
+    await loadViaInput(makeRom(), 'sliced.gb');
+    const mode = slicedMode(512);
+    try {
+        runFramesSliced(6, mode.queue);
+        assert.ok(gb.cpu.ticks > 4 * 70224);
+        assert.ok(wramByte(0xC001) > 0);
+
+        // pausing in the middle of a frame drops the continuation
+        env.frames(1);
+        assert.equal(mode.queue.length, 1, 'a continuation is waiting');
+        env.el('btn-pause').dispatch('click');
+        const ticks = gb.cpu.ticks;
+        while (mode.queue.length) mode.queue.shift()();
+        assert.equal(gb.cpu.ticks, ticks, 'nothing runs after pause');
+        assert.equal(env.pendingFrames(), 0);
+        env.el('btn-pause').dispatch('click');
+        runFramesSliced(3, mode.queue);
+        assert.ok(gb.cpu.ticks > ticks);
+
+        // savestate: save, run on, load -> the saved machine
+        assert.equal(await gb.saveState(), true);
+        const saved = machine();
+        runFramesSliced(5, mode.queue);
+        assert.notDeepEqual(snapshot().cpu, saved.cpu);
+        assert.equal(await gb.loadState(), true);
+        assert.deepEqual(snapshot().cpu, saved.cpu);
+        runFramesSliced(4, mode.queue);
+
+        // reset in the middle of a frame
+        env.frames(1);
+        env.el('btn-reset').dispatch('click');
+        while (mode.queue.length) mode.queue.shift()();
+        assert.equal(gb.cpu.pc, 0x100);
+        assert.equal(gb.cpu.ticks, 0, 'the stale continuation did not run the reset machine');
+        runFramesSliced(4, mode.queue);
+        assert.ok(gb.cpu.ticks > 2 * 70224);
+
+        // turbo: three times the cycles per frame, also when sliced
+        runFramesSliced(1, mode.queue);
+        let t0 = gb.cpu.ticks;
+        runFramesSliced(4, mode.queue);
+        const normal = gb.cpu.ticks - t0;
+        env.keydown('Numpad0'); env.keyup('Numpad0');
+        assert.equal(gb.turboMode, true);
+        runFramesSliced(1, mode.queue);
+        t0 = gb.cpu.ticks;
+        runFramesSliced(4, mode.queue);
+        const turbo = gb.cpu.ticks - t0;
+        assert.ok(turbo > normal * 2.5 && turbo < normal * 3.5, 'turbo ' + turbo + ' vs ' + normal);
+        env.keydown('Numpad0'); env.keyup('Numpad0');
+        assert.equal(gb.turboMode, false);
+
+        // rewind: history is captured while sliced, holding the key goes back, release goes on
+        runFramesSliced(24, mode.queue);
+        assert.ok(gb.rewindBuf.length >= 4);
+        const len = gb.rewindBuf.length;
+        env.keydown('Backspace');
+        assert.equal(gb.rewinding, true);
+        runFramesSliced(6, mode.queue);
+        assert.ok(gb.rewindBuf.length < len, 'stepped back');
+        env.keyup('Backspace');
+        assert.equal(gb.rewinding, false);
+        runFramesSliced(4, mode.queue);
+        assert.ok(gb.running);
+
+        // debugger: breakpoints are honoured by a slice in the middle of a frame
+        gb.dbg.addBreakpoint(0x0174);
+        env.el('btn-debug').dispatch('click');
+        gb.dbgToggleRun();
+        runFramesSliced(4, mode.queue);
+        assert.equal(gb.running, false, 'stopped on the breakpoint');
+        assert.equal(gb.cpu.pc, 0x0174);
+        assert.match(env.el('status-text').textContent, /Breakpoint/);
+        gb.dbg.clearAll();
+        env.el('btn-debug').dispatch('click');
+        env.el('btn-pause').dispatch('click');
+        assert.equal(gb.running, true);
+        runFramesSliced(3, mode.queue);
+    } finally {
+        mode.off();
+    }
+});
+
+test('sliced frame loop: a real MessageChannel carries the continuation; slices end when the link cools down', async () => {
+    await loadViaInput(makeRom(), 'hot.gb');
+    let hot = true;
+    gb.link.sliceCycles = () => (hot ? 2048 : Infinity);
+    try {
+        env.frames(3);                                // first call latches the timestamp, then slices
+        await env.settle();                           // the MessageChannel continuations run
+        assert.ok(gb.cpu.ticks > 0);
+        const t = gb.cpu.ticks;
+        assert.equal(env.pendingFrames(), 1, 'the frame was finished through the channel');
+        hot = false;
+        env.frames(2);
+        await env.settle();
+        assert.ok(gb.cpu.ticks > t + 70224);
+    } finally {
+        delete gb.link.sliceCycles;
+    }
+});
+
+// ---- ICE servers ---------------------------------------------------------------------------------
+
+test('LINK: custom ICE servers are validated inline, stored locally and handed to WebRTC', async () => {
+    const add = (url, user = '', cred = '') => {
+        env.el('link-ice-url').value = url;
+        env.el('link-ice-user').value = user;
+        env.el('link-ice-cred').value = cred;
+        env.el('link-ice-add').dispatch('click');
+    };
+    const err = () => env.el('link-ice-error').textContent;
+    assert.deepEqual(gb.link.getIceServers(), [], 'nothing configured: nothing is contacted');
+    assert.deepEqual(gb.link.rtcOptions({ stunUrl: '' }).iceServers, []);
+    assert.equal(env.el('link-ice-empty').style.display, 'block');
+    assert.equal(env.localStorage.getItem('gb_link_ice'), null);
+
+    add('');
+    assert.match(err(), /Enter a server URL/);
+    add('http://example.org');
+    assert.match(err(), /not a stun:\/stuns:\/turn:\/turns: URL/);
+    assert.equal(gb.link.getIceServers().length, 0);
+    assert.equal(env.el('link-ice-url').value, 'http://example.org', 'the input is kept for correction');
+    add('turn:turn.example.org:3478');
+    assert.match(err(), /TURN needs a username and a credential/);
+    add('turn:turn.example.org:3478', 'bob');
+    assert.match(err(), /TURN needs a username and a credential/);
+    assert.equal(gb.link.getIceServers().length, 0);
+    assert.equal(env.localStorage.getItem('gb_link_ice'), null, 'nothing invalid is stored');
+
+    add('turn:turn.example.org:3478', 'bob', 's3cret');
+    assert.equal(err(), '');
+    assert.deepEqual(gb.link.getIceServers(), [{ urls: 'turn:turn.example.org:3478', username: 'bob', credential: 's3cret' }]);
+    assert.equal(env.el('link-ice-1-row').style.display, 'flex');
+    assert.equal(env.el('link-ice-2-row').style.display, 'none');
+    assert.equal(env.el('link-ice-empty').style.display, 'none');
+    assert.match(env.el('link-ice-1-text').textContent, /turn:turn\.example\.org:3478 \(user bob\)/);
+    assert.doesNotMatch(env.el('link-ice-1-text').textContent, /s3cret/, 'the credential is not shown');
+    assert.deepEqual([env.el('link-ice-url').value, env.el('link-ice-user').value, env.el('link-ice-cred').value], ['', '', '']);
+    assert.deepEqual(JSON.parse(env.localStorage.getItem('gb_link_ice')), gb.link.getIceServers());
+    assert.deepEqual(gb.link.rtcOptions({ stunUrl: '' }).iceServers, gb.link.getIceServers(), 'handed to createRtcHost / Guest');
+
+    env.el('link-ice-url').value = 'stun:stun.example.org:3478';
+    env.el('link-ice-url').dispatch('keydown', { key: 'Enter' });
+    assert.equal(gb.link.getIceServers().length, 2, 'Enter adds');
+    add('stun:b.example.org'); add('stun:c.example.org');
+    assert.equal(gb.link.getIceServers().length, 4);
+    add('stun:d.example.org');
+    assert.match(err(), /Too many servers/);
+
+    // stored entries are read back at start-up; a damaged store is ignored
+    gb.link.setIceServers([]);
+    gb.iceLoad();
+    assert.equal(gb.link.getIceServers().length, 4);
+    env.localStorage.setItem('gb_link_ice', '[{"urls":"ftp://x"}]');
+    gb.iceLoad();
+    assert.deepEqual(gb.link.getIceServers(), []);
+    env.localStorage.setItem('gb_link_ice', '{not json');
+    gb.iceLoad();
+    assert.deepEqual(gb.link.getIceServers(), []);
+
+    // remove
+    gb.link.setIceServers([{ urls: 'stun:a.example.org' }, { urls: 'stun:b.example.org' }]);
+    gb.iceSave(); gb.iceRender();
+    env.el('link-ice-1-del').dispatch('click');
+    assert.deepEqual(gb.link.getIceServers(), [{ urls: 'stun:b.example.org' }]);
+    assert.equal(env.el('link-ice-1-text').textContent, 'stun:b.example.org');
+    env.el('link-ice-1-del').dispatch('click');
+    assert.deepEqual(gb.link.getIceServers(), []);
+    assert.equal(env.localStorage.getItem('gb_link_ice'), null, 'the store is emptied with the list');
+    assert.equal(env.el('link-ice-empty').style.display, 'block');
+});
+
+// ---- mobile layout (CSS only: nothing here runs a browser) ---------------------------------------------
+
+test('mobile CSS: the touch button bar wraps in rows of three; the new panels have phone rules', () => {
+    const css = readFileSync(ROOT + 'style.css', 'utf8');
+    const html = readFileSync(INDEX_HTML, 'utf8');
+    const tail = css.slice(css.lastIndexOf('@media (max-width: 600px)'));
+    assert.match(tail, /\.mobile-savestate-controls\s*\{[^}]*flex-wrap:\s*wrap/);
+    assert.match(tail, /\.sys-btn-mobile-state\s*\{[^}]*flex:\s*1 1 calc\(\(100% - 16px\) \/ 3\)[^}]*width:\s*auto[^}]*max-width:\s*none/);
+    assert.match(tail, /\.opt-row\s*\{[^}]*flex-wrap:\s*wrap/);
+    assert.match(css, /\.printer-paper\s*\{[^}]*max-width:\s*320px/);
+    assert.match(css, /\.ice-form\s*\{[^}]*flex-direction:\s*column/);
+    assert.equal((html.match(/class="sys-btn-mobile-state"/g) || []).length, 6, 'six buttons: two rows of three');
+    for (const id of ['sec-printer', 'sec-hardware', 'printer-canvas', 'link-ice-url', 'opt-ppu-accuracy', 'bootrom-file']) assert.ok(env.idTags.has(id), id);
+});

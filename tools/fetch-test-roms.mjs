@@ -1,7 +1,9 @@
 // Downloads the public Game Boy test ROM suites into tests/roms/ (idempotent).
 //   - Blargg's test ROMs: GitHub retrio/gb-test-roms  -> tests/roms/blargg
 //   - Mooneye Test Suite (prebuilt): gekkio.fi          -> tests/roms/mooneye
-//   - dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite, rtc3test (prebuilt, with reference
+//   - dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite, rtc3test, AGE, Bully, cgb-acid-hell, Gambatte,
+//     GBMicrotest, little-things-gb, MBC3 tester, Mooneye (c-sp copy: madness / manual-only references and
+//     the wilbertpol fork), Scribbltests, Strikethrough, TurtleTests (prebuilt, with reference
 //     screenshots): GitHub release zip of c-sp/game-boy-test-roms -> tests/roms/<suite>
 // The files are only ever used as data for the emulator.
 import { execFileSync } from 'node:child_process';
@@ -51,7 +53,9 @@ function fetchMooneye() {
 // the baseline stays reproducible. Only the suites below are extracted (Blargg/Mooneye come from above).
 const CSP_VERSION = 'v7.0';
 const CSP_URL = `https://github.com/c-sp/game-boy-test-roms/releases/download/${CSP_VERSION}/game-boy-test-roms-${CSP_VERSION}.zip`;
-const CSP_SUITES = ['dmg-acid2', 'cgb-acid2', 'mealybug-tearoom-tests', 'same-suite', 'rtc3test'];
+const CSP_SUITES = ['dmg-acid2', 'cgb-acid2', 'mealybug-tearoom-tests', 'same-suite', 'rtc3test',
+    'age-test-roms', 'bully', 'cgb-acid-hell', 'gambatte', 'gbmicrotest', 'little-things-gb', 'mbc3-tester',
+    'mooneye-test-suite', 'mooneye-test-suite-wilbertpol', 'scribbltests', 'strikethrough', 'turtle-tests'];
 
 // Minimal zip reader (stored / deflate entries) so extraction does not depend on tar/unzip flavours.
 function extractZip(zip, wanted, outDir) {

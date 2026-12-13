@@ -67,6 +67,25 @@ class FakeElement {
         this.value = '';
         this.files = [];
         if (tag.toLowerCase() === 'dialog') this.open = false;
+        if (tag.toLowerCase() === 'canvas') {
+            // like a real canvas, resizing clears it; every image drawn is kept so tests can look at
+            // the pixels, and toBlob encodes them as a PNG (white where nothing was drawn)
+            let w = 300, h = 150;
+            Object.defineProperty(this, 'width', { get: () => w, set: (v) => { w = v; this.clearDrawn(); }, configurable: true, enumerable: true });
+            Object.defineProperty(this, 'height', { get: () => h, set: (v) => { h = v; this.clearDrawn(); }, configurable: true, enumerable: true });
+            this.toBlob = (cb, type) => {
+                const buf = new Uint8ClampedArray(w * h * 4).fill(255);
+                const ctx = this._ctx;
+                for (const { img, x, y } of ctx ? ctx.images : []) {
+                    for (let row = 0; row < img.height; row++) {
+                        if (y + row < 0 || y + row >= h) continue;
+                        buf.set(img.data.subarray(row * img.width * 4, (row * img.width + Math.min(img.width, w - x)) * 4), ((y + row) * w + x) * 4);
+                    }
+                }
+                const blob = new Blob([encodePng(w, h, buf)], { type });
+                queueMicrotask(() => cb(blob));
+            };
+        }
         this._classes = new Set();
         this._listeners = new Listeners();
         const classes = this._classes;
@@ -89,7 +108,8 @@ class FakeElement {
     showModal() { this.open = true; }
     close() { if (this.open) { this.open = false; this.dispatch('close'); } }
     scrollIntoView(opts) { this.scrolledTo = opts || true; }
-    getContext(kind) { return kind === '2d' ? (this._ctx ||= new FakeCanvasContext()) : null; }
+    getContext(kind) { return kind === '2d' ? (this._ctx ||= new FakeCanvasContext(true)) : null; }
+    clearDrawn() { if (this._ctx) this._ctx.images.length = 0; }
 }
 
 export function parseIndexIds(htmlPath) {
@@ -100,8 +120,11 @@ export function parseIndexIds(htmlPath) {
 }
 
 class FakeCanvasContext {
-    constructor() { this.putImageDataCalls = 0; this.lastImage = null; this.fillStyle = ''; }
-    putImageData(img) { this.putImageDataCalls++; this.lastImage = img; }
+    constructor(record = false) { this.putImageDataCalls = 0; this.lastImage = null; this.fillStyle = ''; this.record = record; this.images = []; }
+    putImageData(img, x = 0, y = 0) {
+        this.putImageDataCalls++; this.lastImage = img;
+        if (this.record) this.images.push({ img, x, y });
+    }
     fillRect() {}
 }
 

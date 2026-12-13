@@ -211,8 +211,15 @@ const DEFAULT_SETTINGS = {
     colorCorrection: 'cgb',   // CGB colours: 'raw' | 'cgb' | 'gba' (see COLOR_CORRECTION_MODES in ppu.js)
     dmgPalette: 'green',      // DMG shades: a key of DMG_PALETTES
     // ---- end SGB / colour ----
+    ppuAccuracy: 'accurate',  // 'accurate' (dot-exact PPU) | 'fast' (see ppu.accuracy)
+    sgbDefaultBorder: 'off',  // 'off' | 'sgb-games' | 'always' (see sgb.setDefaultBorder)
+    rumble: true,             // vibrate the gamepad / phone for rumble cartridges
+    gbaMode: false,           // CGB games see the register hand-over of a Game Boy Advance (cpu.gbaMode)
     bindings: null,
 };
+
+const PPU_ACCURACY_MODES = ['accurate', 'fast'];
+const SGB_DEFAULT_BORDER_MODES = ['off', 'sgb-games', 'always'];
 
 // ---- SGB / colour: DMG palettes (shade 0 = lightest .. 3 = darkest), set via ppu.setDmgColors ----
 const DMG_PALETTES = {
@@ -250,6 +257,9 @@ class Settings {
             for (const k of ['sgb', 'sgbBorder']) if (typeof data[k] === 'boolean') v[k] = data[k];
             if (Object.prototype.hasOwnProperty.call(COLOR_CORRECTION_LABELS, data.colorCorrection)) v.colorCorrection = data.colorCorrection;
             if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, data.dmgPalette)) v.dmgPalette = data.dmgPalette;
+            if (PPU_ACCURACY_MODES.includes(data.ppuAccuracy)) v.ppuAccuracy = data.ppuAccuracy;
+            if (SGB_DEFAULT_BORDER_MODES.includes(data.sgbDefaultBorder)) v.sgbDefaultBorder = data.sgbDefaultBorder;
+            for (const k of ['rumble', 'gbaMode']) if (typeof data[k] === 'boolean') v[k] = data[k];
         }
         this.values = v;
         this.bindings.set(data && data.bindings);
@@ -280,7 +290,7 @@ class Settings {
     }
 }
 
-return { BUTTON_ACTIONS, EXTRA_ACTIONS, ACTIONS, PAD_ACTIONS, DEFAULT_KEYS, DEFAULT_PAD, ACTION_LABELS, keyToken, keyLabel, padLabel, Bindings, SETTINGS_KEY, DEFAULT_SETTINGS, DMG_PALETTES, COLOR_CORRECTION_LABELS, Settings };
+return { BUTTON_ACTIONS, EXTRA_ACTIONS, ACTIONS, PAD_ACTIONS, DEFAULT_KEYS, DEFAULT_PAD, ACTION_LABELS, keyToken, keyLabel, padLabel, Bindings, SETTINGS_KEY, DEFAULT_SETTINGS, PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES, DMG_PALETTES, COLOR_CORRECTION_LABELS, Settings };
 })();
 
 // ---- js/rewind.js ----
@@ -637,9 +647,14 @@ class CheatSet {
     return value;
   }
 
+  // Applies the enabled GameShark codes. `write(addr, value, bank)` is called per code with the
+  // code's bank byte as the third argument (older two-argument callbacks simply ignore it).
+  // The MMU honours it in mmu.cheatWrite(addr, value, bank), without touching the game's own
+  // banking state: for A000-BFFF the bank byte selects the external RAM bank, for D000-DFFF
+  // the CGB WRAM bank (its low 3 bits, 0 meaning 1); other addresses ignore it.
   applyRam(write) {
     for (const entry of this.list) {
-      if (entry.type === 'gs' && entry.enabled) write(entry.addr, entry.value);
+      if (entry.type === 'gs' && entry.enabled) write(entry.addr, entry.value, entry.bank);
     }
   }
 
@@ -662,6 +677,2199 @@ class CheatSet {
 }
 
 return { parseCheat, CheatSet };
+})();
+
+// ---- js/ppu.js ----
+__modules["ppu"] = (function () {
+// Default DMG look (green LCD). Swap by editing this table or calling ppu.setDmgColors().
+// Index = shade 0 (lightest) .. 3 (darkest).
+const DEFAULT_DMG_COLORS = [
+    [224, 248, 208],
+    [136, 192, 112],
+    [52, 104, 86],
+    [8, 24, 32]
+];
+
+// Packed pixel format for the Uint32Array view on the RGBA framebuffer.
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function pack(r, g, b) {
+    return LITTLE_ENDIAN
+        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
+        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
+}
+// 15-bit BGR555 -> packed pixel (x*255/31 scaling)
+function pack555(v) {
+    const r = ((v & 0x1F) * 255 / 31) | 0;
+    const g = (((v >> 5) & 0x1F) * 255 / 31) | 0;
+    const b = (((v >> 10) & 0x1F) * 255 / 31) | 0;
+    return pack(r, g, b);
+}
+
+// ---- SGB / colour: CGB colour correction ----------------------------------
+// 15-bit BGR555 -> packed pixel lookup tables, one per mode (built once, 32768 entries), so a
+// palette write costs one table read. 'raw' is the plain x*255/31 scaling above (the PPU
+// default; tests and the ROM runner rely on it). The others mix the channels like Gambatte
+// (R = 13r+2g+b, G = 3g+b, B = 3r+2g+11b, normalised so white stays 255) and then apply a
+// gamma ratio (LCD gamma / display gamma): 'cgb' is the plain Gambatte CGB LCD look
+// (washed-out, slightly shifted colours), 'gba' a darker, more desaturated approximation of a
+// GBC game on the Game Boy Advance screen. Rows sum to 1: white stays white, black black.
+const COLOR_CORRECTION_MODES = ['raw', 'cgb', 'gba'];
+const CC_PARAMS = {
+    cgb: { gIn: 2.2, gOut: 2.2, m: [13 / 16, 2 / 16, 1 / 16, 0, 12 / 16, 4 / 16, 3 / 16, 2 / 16, 11 / 16] },
+    gba: { gIn: 2.8, gOut: 2.2, m: [0.80, 0.135, 0.065, 0.11, 0.79, 0.10, 0.08, 0.17, 0.75] },
+};
+const colorLuts = {};
+function colorLut(mode) {
+    if (!CC_PARAMS[mode]) mode = 'raw';
+    if (colorLuts[mode]) return colorLuts[mode];
+    const lut = new Uint32Array(32768);
+    const p = CC_PARAMS[mode];
+    if (!p) {
+        for (let v = 0; v < 32768; v++) lut[v] = pack555(v);
+    } else {
+        const m = p.m, k = p.gIn / p.gOut;
+        const enc = (x) => Math.round(Math.pow(x < 0 ? 0 : (x > 1 ? 1 : x), k) * 255);
+        for (let v = 0; v < 32768; v++) {
+            const r = (v & 0x1F) / 31, g = ((v >> 5) & 0x1F) / 31, b = ((v >> 10) & 0x1F) / 31;
+            lut[v] = pack(enc(m[0] * r + m[1] * g + m[2] * b), enc(m[3] * r + m[4] * g + m[5] * b), enc(m[6] * r + m[7] * g + m[8] * b));
+        }
+    }
+    return (colorLuts[mode] = lut);
+}
+// ---- end SGB / colour ------------------------------------------------------
+
+const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREEZE
+
+// ---- Line timing (dots = T-cycles at single speed) ----------------------
+// Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
+//
+// Two renderers, selected by ppu.accuracy:
+//  'accurate' (default): every visible line is produced by one dot-stepped state machine.
+//    Mode 2 runs the OAM scan entry by entry (2 dots per entry, scanTo), mode 3 is the BG/window
+//    fetcher + BG FIFO + object fetch model (beginSlow/runLine) from its first dot, and mode 3
+//    ends when that model has pushed its last pixel (m3End): its length is emergent, not taken
+//    from a formula. The machine is run lazily up to the current dot whenever the PPU is
+//    stepped (the CPU steps it before every VRAM/OAM/IO access) and before every register
+//    write, so the result is the same as stepping it one dot at a time.
+//  'fast': the previous renderer, kept unchanged for comparison. Mode 3 length follows Pan
+//    Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn on the line + the per-OBJ
+//    penalty (6..11 dots, see computeMode3Len), capped at 289, and the line is drawn in one go
+//    (renderRange). The first pixel-affecting register write during a line's pixel transfer
+//    switches that line to the dot model, which replays the line from its first dot and then
+//    follows the writes; LCDC/SCX/WX writes re-derive the mode-3 length from the model.
+// Both agree exactly when nothing changes during a line (see tests/ppu.test.mjs).
+// VARIABLE_MODE3 (fast mode only): false gives the old fixed 172/204 split (e.g. to bisect a
+// timing regression).
+const VARIABLE_MODE3 = true;
+const LINE_DOTS = 456;
+const MODE2_DOTS = 80;
+const MODE3_MIN = 172;
+const MODE3_MAX = 289;
+const FRAME_DOTS = 70224;
+// First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
+const LCD_ON_MODE0_DOTS = MODE2_DOTS;
+// CGB double speed: the PPU starts this many dots into line 0 when the LCD is turned on.
+// FITTED (not derived): 2 dots is one CPU M-cycle in double speed, i.e. the LCD behaves as if
+// switched on at the start rather than the end of the writing M-cycle, but single speed shows
+// no such offset, so it cannot be explained by the PPU model alone (see also CGB_MODE0_EARLY).
+// The T-cycle write phases do not explain it either: SameBoy's LCDC_CGB_DOUBLE conflict keeps
+// the old enable bit until the end of the M-cycle, and its display.c has no double-speed LCD-on
+// offset (its own PPU timeline differs from this one in where line 0 starts).
+const CGB_2X_LCD_ON_DOTS = 2;
+// CGB single speed: STAT enters mode 0 this many dots early (see cgbMode0Early()).
+// FITTED (Mealybug hdma_timing-C, mooneye CGB STAT timing). SameBoy has a related but different
+// rule (single speed on every model: STAT reads mode 0 one dot before the mode-0 interrupt;
+// double speed: both one dot later), which this model, where the DMG needs no such offset,
+// does not reproduce. It is mainly the time of the mode-0 interrupt, not of STAT reads: with
+// CGB_MODE0_EARLY = 0, 44 suite ROMs fail (mostly Mealybug CGB images timed by that
+// interrupt), and a CGB STAT read phase of -3..+3 T-cycles changes that by at most one.
+// Shifting the whole CGB single-speed timeline 2 dots instead (LCD on 2 dots in, as in double
+// speed, and no mode-0-only offset) fails 44 Mealybug CGB ROMs: their pipelines are pinned to
+// the mode-2 interrupt, so this is a mode-0-only effect. Relative to LCD-on, mode 0 comes 2
+// dots early in both speeds (single: this; double: CGB_2X_LCD_ON_DOTS moves everything).
+const CGB_MODE0_EARLY = 2;
+// LY reads 153 only for this many dots of line 153, then 0.
+const LY153_DOTS = 4;
+const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
+// LY reads the next line number this many dots before the end of HBlank.
+const LY_EARLY_DOTS = 4;
+// Line 0 (after VBlank): the mode 2 STAT request comes this many dots into the line rather
+// than at its start as on lines 1-143, while its time relative to VBlank stays the same
+// (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
+const LINE0_EARLY = 4;
+// ---- Mode 3 dot model (see runLine) ----------------------------------------
+// A dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
+// output, run lazily up to the current dot. In 'accurate' mode it draws every line; in 'fast'
+// mode only lines with a pixel-affecting register write during mode 3 (see the header above).
+// Dot numbers below are in units of this.cycles during mode 3. A CPU write reaches the model
+// at the T-cycle given by writePhase() (the CPU brings the PPU to exactly that T-cycle first,
+// see CPU.syncPpu), so the model needs no per-register write latency of its own.
+// First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
+// PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
+// plus stalls. STAT reports mode 0 from the dot in which the last (160th) pixel is pushed
+// (SameBoy Core/display.c: mode 0 is entered in the same dot as position_in_line reaches
+// 160, in single speed), i.e. END_LAG = 1 between that dot and `end` (the dot after it).
+// With the 172-dot minimum mode 3 (Pan Docs "Mode 3 length") that fixes PX0 = 172 - 160 + 1.
+// (Before the CPU wrote PPU registers at their own phase this was 15, with every write
+// latency 2 dots larger to compensate.)
+const END_LAG = 1;
+const PX0 = MODE3_MIN - 160 + END_LAG;
+// Lines on which an object was fetched end OBJ_END_EARLY dots earlier still. FITTED to mooneye
+// intr_2_mode0_timing_sprites (the CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended
+// mode 3 ends: M-cycles = floor(dots / 4)). It is not a STAT read-phase effect: with the CPU
+// able to read STAT at any T-cycle (CPU.syncPpu), OBJ_END_EARLY = 0 and a STAT read phase of
+// -3, -2, -1, +1 or +2 T-cycles all fail that test (and -3..-1 also intr_2_mode0_timing,
+// intr_2_mode3_timing, lcdon_timing-GS, hdma_timing-C); +3 passes it but fails hdma_timing-C
+// and would only move the same 3 dots into an undocumented read phase (SameBoy reads every
+// register at the M-cycle edge). Nor is it the object-fetch stall: SameBoy's fetch (wait for
+// the fetcher's tile-high step with a non-empty FIFO, then 6 dots) gives the same 6 + max(0,
+// 5 - j) dots as ours. What the tests pin: intr_2_mode0_timing_sprites puts the object-line
+// STAT mode-0 change 3 dots before the CPU's read sample point, while hblank_ly_scx_timing-GS
+// puts the mode-0 interrupt exactly on the IRQ sample point; our reads and IRQs are sampled at
+// the same T-cycle (T_READ = T_IRQ), so one of the two needs a 3-dot offset on object lines.
+// A DMG STAT read phase of +3 instead (OBJ_END_EARLY = 0) gains 189 gbmicrotest/gambatte DMG
+// sprite and window ROMs but loses 61 others (6 mooneye wilbertpol intr_2_mode0_scxN_timing_
+// nops, gambatte window late_disable/late_wx/m2int_*_m3stat) - no better than the constant.
+// Double speed: 0 (and so not FITTED there): with 3, 2, 1, 0, -1 the suite passes +0, +0,
+// +52, +150, +98 more gambatte sprites *_ds_* m3stat ROMs (none lost at 0), a clean optimum at
+// no correction; the 3 is a single-speed effect. CGB single speed: 1 and 2 pass 3 to 6 more
+// ROMs but lose one m0enable ROM, inconclusive, kept at 3 like the DMG. Unresolved.
+const OBJ_END_EARLY = 3;
+// Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
+// (bounds the look-ahead in m3End).
+const END_WINDOW = END_LAG + OBJ_END_EARLY;
+// The line is completed (drawn, window line counter advanced) this many dots into mode 0, so
+// writes during the last pixels (up to END_LAG + 3 dots after mode 0 started) still count.
+const LINE_TAIL = 8;
+// BG fetcher: tile map read, tile data low and high read this many dots after the FIFO
+// was (re)filled; the fetched tile can be pushed FETCH_DOTS dots after the fetch started.
+const F_MAP = 0, F_LO = 2, F_HI = 4, FETCH_DOTS = 6;
+const CGB_DATA_LATE = 1; // CGB: tile data reads one dot later
+// Object fetch: tile data low/high read when this many stall dots are left.
+const OBJ_LO_AT = 2, OBJ_HI_AT = 0;
+const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_change_scx)
+// CPU write phases of the PPU registers (see writePhase): T-cycles relative to the end of the
+// writing M-cycle (the CPU's T_WRITE), from SameBoy Core/sm83_cpu.c cycle_write() and its
+// dmg/cgb/cgb_double conflict maps: GB_CONFLICT_READ_OLD 0, READ_NEW -1, WRITE_CPU +1,
+// SCX_DMG_AND_CGB_DOUBLE -2, PALETTE_DMG -2 (old | new for one T-cycle, then new),
+// PALETTE_CGB -2 on CGB-D/E and -1 on CGB-C and older, DMG_LCDC -2, WX_DMG 0 (with the
+// "WX just changed" dot, see runLine), LCDC_CGB 0, LCDC_CGB_DOUBLE -2.
+const WP_DMG = new Int8Array(0x30);       // indexed by addr - 0xFF40 (FF40-FF6F)
+const WP_CGB = new Int8Array(0x30);
+const WP_CGB_2X = new Int8Array(0x30);
+WP_DMG[0x00] = -2; WP_DMG[0x03] = -2;                               // LCDC, SCX
+// FITTED: DMG SCY. SameBoy has GB_CONFLICT_READ_NEW (-1) for it; with this model's fetcher
+// (which takes the tile row from SCY in the dot of each bitplane read) -1 fails Mealybug
+// m3_scy_change@dmg (627 pixels), -2 matches it. So this model's DMG fetcher samples SCY one
+// dot off SameBoy's relative to the rest of its pipeline (SameBoy computes the address in
+// the dot before the read); not resolved, so -2 stays a fitted number. The same holds for the
+// LCDC fetcher bits (tile data / maps / window / OBJ size): SameBoy's DMG_LCDC applies them at
+// -1, here they need -2 (see prePhase); SCX (-2) agrees with SameBoy. So this fetcher takes
+// SCY and the LCDC bits one T-cycle before SameBoy's, but not SCX: the offset is not uniform
+// and moving the fetch dots would break the SCX timing.
+WP_DMG[0x02] = -2;                                                  // SCY
+WP_DMG[0x07] = WP_DMG[0x08] = WP_DMG[0x09] = -2;                    // BGP, OBP0, OBP1
+WP_CGB[0x07] = WP_CGB[0x08] = WP_CGB[0x09] = -2;                    // (CGB-C: -1, see writePhase)
+WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
+// Two-step writes (a first value at one T-cycle, the written value at a later one; see
+// prePhase/preWrite, done by CPU.wr): STAT_DMG (the DMG "STAT write" bug: STAT is $FF for one
+// T-cycle), DMG_LCDC (BG_EN / OBJ_EN one T-cycle after the other bits; LCDC then has phase -1),
+// LCDC_CGB_DOUBLE (BG_EN and the LCD enable 2 T-cycles after the other bits). Not modelled
+// from those maps: STAT_CGB(_DOUBLE) (see prePhase) and the TILE_SEL glitch windows of
+// LCDC_CGB(_DOUBLE) (the CGB TILE_SEL rule in lmFetch stands in).
+WP_CGB_2X[0x00] = -2; WP_CGB_2X[0x03] = -2;                         // LCDC, SCX
+// prePhase(): no first step.
+const NO_PRE = 99;
+// Bit-reversed bytes (horizontal flip of a tile row)
+const REV8 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+    let r = 0;
+    for (let b = 0; b < 8; b++) if (i & (1 << b)) r |= 0x80 >> b;
+    REV8[i] = r;
+}
+
+function newLineModel() {
+    return {
+        slow: false,   // current line rendered by the dot model
+        dot: 0,        // next dot to simulate
+        lx: 0,         // X of the next pixel popped from the BG FIFO (< 0: discarded)
+        fifoN: 0,      // pixels left in the BG FIFO (one tile)
+        p: 0,          // dot at which the FIFO was last (re)filled / the fetcher restarted
+        stage: 0,      // fetcher: 0 = map read due, 1 = low, 2 = high, 3 = tile ready
+        lo: 0, hi: 0, attr: 0,                  // tile in the FIFO
+        fTile: 0, fAttr: 0, fLo: 0, fHi: 0, fRow: 0, fWin: false, // tile being fetched
+        stall: 0,      // dots left of an object fetch stall
+        sprPend: -1,   // object being fetched
+        oLo: 0, oHi: 0, // its tile data
+        sprIdx: 0,     // next object in X order
+        tileUsed: false, x0Used: false, drawn: false,
+        outLcdc: 0,    // LCDC in the dot last run (prevLcdc of the next one)
+        prevLcdc: 0,   // LCDC in the previous dot
+        win: false,    // fetcher in window mode
+        winX: 0, bgX: 0, winCount: 0,
+        winLx: 0,      // X at which the window was last activated
+        wxDot: -1,     // dot from which a WX written during this line applies
+        win0: false,   // window enabled in LCDC when mode 3 started
+        insZero: false, // DMG window glitch pixel pending
+        end: -1,       // dot after the last pixel
+        scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
+        // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
+        // until the next pixel-affecting register write (m3Sync clears it).
+        pEnd: -1, pDrawn: false,
+        ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
+        oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
+        oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
+        oIdx: new Uint8Array(176),   // OAM offset (CGB priority)
+    };
+}
+// Scratch copy of the line model for timing look-ahead (m3End, predictMode3Len): runLine runs
+// on it with dry = true, which only touches its scalar fields (its typed arrays are shared
+// with the real model and only read). Module-level: never part of a PPU's state.
+const DRY = newLineModel();
+const BIG = 0x7FFFFFFF;
+// DRY <- m (every scalar field; Object.assign is several times slower here)
+function lmToDry(m) {
+    const d = DRY;
+    d.slow = m.slow; d.dot = m.dot; d.lx = m.lx; d.fifoN = m.fifoN; d.p = m.p; d.stage = m.stage;
+    d.lo = m.lo; d.hi = m.hi; d.attr = m.attr;
+    d.fTile = m.fTile; d.fAttr = m.fAttr; d.fLo = m.fLo; d.fHi = m.fHi; d.fRow = m.fRow; d.fWin = m.fWin;
+    d.stall = m.stall; d.sprPend = m.sprPend; d.oLo = m.oLo; d.oHi = m.oHi; d.sprIdx = m.sprIdx;
+    d.tileUsed = m.tileUsed; d.x0Used = m.x0Used; d.drawn = m.drawn;
+    d.outLcdc = m.outLcdc; d.prevLcdc = m.prevLcdc;
+    d.win = m.win; d.winX = m.winX; d.bgX = m.bgX; d.winCount = m.winCount; d.winLx = m.winLx;
+    d.wxDot = m.wxDot; d.win0 = m.win0; d.insZero = m.insZero; d.end = m.end;
+    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
+    d.ord = m.ord; d.oCol = m.oCol; d.oAttr = m.oAttr; d.oIdx = m.oIdx;
+    return d;
+}
+// OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
+// The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
+// cycles 0..3 -> row 1 (row 0 is never corrupted); blargg oam_bug 4/5 pin this down.
+const OAM_BUG_ROW_OFFSET = 1;
+
+class PPU {
+    constructor(mmu) {
+        this.mmu = mmu;
+
+        // Registers
+        this.lcdc = 0;
+        this.stat = 0;
+        this.scy = 0;
+        this.scx = 0;
+        this.ly = 0;
+        this.lyc = 0;
+        this.bgp = 0;
+        this.obp0 = 0;
+        this.obp1 = 0;
+        this.wy = 0;
+        this.wx = 0;
+        this.windowLine = 0;
+        this.windowEnableLatch = false;
+
+        // CGB Palettes (64 bytes each = 8 palettes x 4 colours x 2 bytes)
+        this.cgbBgPal = new Uint8Array(64);
+        this.cgbObjPal = new Uint8Array(64);
+        this.bgpi = 0; // FF68
+        this.obpi = 0; // FF6A
+
+        // Framebuffer: ImageData in the browser, plain RGBA buffer elsewhere (Node tests)
+        if (typeof ImageData !== 'undefined') {
+            this.frameBuffer = new ImageData(160, 144);
+        } else {
+            this.frameBuffer = { width: 160, height: 144, data: new Uint8ClampedArray(160 * 144 * 4) };
+        }
+        this.pix32 = new Uint32Array(this.frameBuffer.data.buffer);
+        this.canvas = (typeof document !== 'undefined') ? document.getElementById('screen') : null;
+        this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
+
+        this.mode = 2;
+        this.cycles = 0;
+        this.halfT = 0;        // CGB double speed: a CPU T-cycle (half a dot) not yet run (see tick())
+        this.stallLock = 0;    // speed-switch stall: 0 none, 1 no VRAM/OAM access, 2 no OAM (see speedStall)
+        this.lineBlack = false; // current line's pixels are black (stallLock 1 when its mode 3 began)
+        this.frameComplete = false;
+        this.statLine = false; // STAT interrupt line (for rising-edge detection)
+        this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
+        this.hblankExtra = 0;     // line 0: HBlank is LINE0_EARLY dots longer
+
+        // DMG shades -> RGB (single place to change the look)
+        this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
+
+        // Precomputed packed palettes
+        this.colors32 = new Uint32Array(4);
+        this.dmgBg32 = new Uint32Array(4);
+        this.dmgObj32 = new Uint32Array(8);   // [0..3]=OBP0, [4..7]=OBP1
+        this.cgbBg32 = new Uint32Array(32);
+        this.cgbObj32 = new Uint32Array(32);
+
+        // Per-line scratch (preallocated)
+        this.bgIdx = new Uint8Array(160);     // BG colour index 0..3
+        this.bgPrio = new Uint8Array(160);    // CGB BG-attribute priority
+        this.sprDone = new Uint8Array(160);   // pixel already claimed by a sprite
+        // Sprites selected by the OAM scan of the current line (OAM index order)
+        this.spCount = 0;
+        this.spO = new Uint8Array(10);        // OAM byte offset (index * 4)
+        this.spX = new Int16Array(10);        // screen X of leftmost pixel
+        this.spRow = new Uint8Array(10);      // unflipped row within the object (0..15)
+        this.spOrder = new Uint8Array(10);    // priority order, winner first
+        this.spH16 = false;                   // object height at scan time
+        this.penOrder = new Uint8Array(10);   // scratch for computeMode3Len
+        this.penSeen = new Int16Array(10);
+
+        // Line state
+        this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
+        this.selGlitch = 0;        // CGB TILE_SEL glitch data latch (see lmFetch)
+        this.hdmaDue = false;      // CGB: this HBlank's DMA block has not been started yet
+        this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
+        // CPU-CGB hardware revision modelled by the dot model: 'D' (default, also stands for E) or
+        // 'C'. Revision C re-reads SCY for each tile data fetch (see lmFetch), like the DMG.
+        // A hardware property: kept across reset(), saved in states (older states: 'D').
+        this.cgbRevision = 'D';
+        this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
+        this.mode3Len = MODE3_MIN; // length of the current line's mode 3
+        this.winTriggered = false; // window drawn on the current line
+        this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
+        this.lcdOnLine = false;    // first line after LCD turn-on (pseudo mode 0)
+        // Renderer: 'accurate' (dot-stepped state machine for every line) or 'fast' (whole-line
+        // renderer, see the header). Host setting: saved in states for reference, not restored
+        // by load(). Change it between frames (a switch in mid-line may leave that one line with
+        // the other renderer's timing).
+        this.accuracy = 'accurate';
+        this.scanIdx = 0;          // accurate: next OAM entry the mode-2 scan looks at (40 = done)
+
+        // SGB State
+        this.sgbMask = 0; // 0=Cancel, 1=Freeze, 2=Black, 3=Color0
+        this.sgbFreezeFrames = 0;
+        this.sgbPalettes = new Uint16Array(2048); // 4KB system palette memory (PAL_TRN)
+        this.sgbPalettesLoaded = false;
+        this.sgbPal = new Uint16Array(16);        // 4 palettes x 4 colours, BGR555
+        this.sgbColorEnabled = false;
+        // SGB / colour (host-side, not saved): CGB colour LUT (see colorLut) and the SGB output
+        // hook. While sgbOut is set (an active SGB, see js/sgb.js) the line renderers write
+        // shade indices 0..3 into sgbOut.shades instead of RGBA, and sgbOut.frameDone() turns
+        // them into colours per 8x8 cell when the frame is finished.
+        this.lut = colorLut('raw');
+        this.sgbOut = null;
+
+        this.rebuildAllPalettes();
+    }
+
+    reset() {
+        if (this.mmu.bootRomActive) { this.coldReset(); return; }
+        this.lcdc = 0x91;
+        this.scy = 0;
+        this.scx = 0;
+        this.ly = 0;
+        this.lyc = 0;
+        this.bgp = 0xFC; // post-boot value
+        this.obp0 = 0xE4;
+        this.obp1 = 0xE4;
+        this.wy = 0;
+        this.wx = 0;
+        this.windowLine = 0;
+        this.windowEnableLatch = false;
+        this.frameComplete = false;
+
+        // CGB boot ROM in DMG-compatibility mode has already loaded 8 BG and 16 OBJ palette bytes
+        // (auto-increment on), leaving the index registers at 0x88 / 0x90.
+        const compat = !!this.mmu.cgbHardware && !this.mmu.cgbMode;
+        this.bgpi = compat ? 0x88 : 0;
+        this.obpi = compat ? 0x90 : 0;
+        this.mmu.opri = compat ? 1 : 0; // compat mode: DMG-style object priority
+
+        // CGB palettes start as a grayscale fallback (compat mode)
+        const grey = [0x7FFF, 0x56B5, 0x294A, 0x0000];
+        for (let i = 0; i < 8; i++) {
+            for (let c = 0; c < 4; c++) {
+                this.cgbBgPal[i * 8 + c * 2] = grey[c] & 0xFF;
+                this.cgbBgPal[i * 8 + c * 2 + 1] = grey[c] >> 8;
+                this.cgbObjPal[i * 8 + c * 2] = grey[c] & 0xFF;
+                this.cgbObjPal[i * 8 + c * 2 + 1] = grey[c] >> 8;
+            }
+        }
+
+        // SGB state
+        this.sgbMask = 0;
+        this.sgbFreezeFrames = 0;
+        this.sgbPalettes.fill(0);
+        this.sgbPalettesLoaded = false;
+        this.sgbPal.fill(0);
+        this.sgbColorEnabled = false;
+
+        this.cycles = 0;
+        this.halfT = 0;
+        this.stallLock = 0;
+        this.lineBlack = false;
+        this.mode = 2;
+        this.mode3Len = MODE3_MIN;
+        this.lineScx7 = 0;
+        this.selGlitch = 0;
+        this.hdmaDue = false;
+        this.lm.slow = false;
+        this.linePending = false;
+        this.winTriggered = false;
+        this.lyWrapped = false;
+        this.lcdOnLine = false;
+        this.spCount = 0;
+        this.scanIdx = 0;
+        this.stat = 0x80 | 2;       // writable bits clear, mode 2
+        this.statLine = false;
+        this.earlyOamIrq = false;
+        this.hblankExtra = 0;
+        this.updateLycFlag();
+        this.updateStatLine(false);
+
+        this.rebuildAllPalettes();
+        this.bootVram();
+
+        // Blank screen (light shade of the DMG palette)
+        this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
+        if (this.ctx) this.renderFrame();
+    }
+
+    // Power-on state for a run through a user-supplied boot ROM (mmu.bootRomActive): LCD off,
+    // LY=0, every register 0. CGB palette RAM: BG white (7FFF), OBJ unspecified on hardware, so
+    // FF here. VRAM/OAM are cleared by MMU.startBoot().
+    coldReset() {
+        this.lcdc = 0; this.scy = 0; this.scx = 0; this.ly = 0; this.lyc = 0;
+        this.bgp = 0; this.obp0 = 0; this.obp1 = 0; this.wy = 0; this.wx = 0;
+        this.windowLine = 0;
+        this.windowEnableLatch = false;
+        this.frameComplete = false;
+        this.bgpi = 0; this.obpi = 0;
+        this.mmu.opri = 0;
+        for (let i = 0; i < 64; i += 2) { this.cgbBgPal[i] = 0xFF; this.cgbBgPal[i + 1] = 0x7F; }
+        this.cgbObjPal.fill(0xFF);
+
+        this.sgbMask = 0;
+        this.sgbFreezeFrames = 0;
+        this.sgbPalettes.fill(0);
+        this.sgbPalettesLoaded = false;
+        this.sgbPal.fill(0);
+        this.sgbColorEnabled = false;
+
+        // As after writing LCDC with the LCD turned off (see writeByte)
+        this.cycles = 0;
+        this.halfT = 0;
+        this.stallLock = 0;
+        this.lineBlack = false;
+        this.mode = 0;
+        this.mode3Len = MODE3_MIN;
+        this.lineScx7 = 0;
+        this.selGlitch = 0;
+        this.hdmaDue = false;
+        this.lm.slow = false;
+        this.linePending = false;
+        this.winTriggered = false;
+        this.lyWrapped = false;
+        this.lcdOnLine = false;
+        this.spCount = 0;
+        this.scanIdx = 0;
+        this.stat = 0x80;
+        this.statLine = false;
+        this.earlyOamIrq = false;
+        this.hblankExtra = 0;
+        this.updateLycFlag();
+        this.updateStatLine(false);
+
+        this.rebuildAllPalettes();
+        this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
+        if (this.ctx) this.renderFrame();
+    }
+
+    // VRAM as the boot ROM leaves it (the boot ROM itself is not run): the ® tile ($8190,
+    // tile $19; on DMG and CGB) and, on DMG, the logo decompressed from the cartridge header
+    // into tiles 1-24 plus its tile map. Only done for a cartridge that carries the logo.
+    bootVram() {
+        const rom = this.mmu.rom, vram = this.mmu.vram;
+        if (!rom || rom.length < 0x150 || rom[0x104] !== 0xCE || rom[0x105] !== 0xED || !vram) return;
+        const reg = [0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C];
+        for (let r = 0; r < 8; r++) { vram[0x190 + r * 2] = reg[r]; vram[0x191 + r * 2] = 0; }
+        if (this.mmu.cgbHardware) return;
+        const dbl = (n) => { let v = 0; for (let b = 0; b < 4; b++) if (n & (1 << b)) v |= 3 << (b * 2); return v; };
+        let a = 0x10;
+        for (let i = 0; i < 48; i++) {
+            const v = rom[0x104 + i];
+            for (const n of [v >> 4, v & 15]) {
+                for (let k = 0; k < 2; k++) { vram[a] = dbl(n); vram[a + 1] = 0; a += 2; }
+            }
+        }
+        for (let i = 0; i < 12; i++) { vram[0x1904 + i] = i + 1; vram[0x1924 + i] = i + 13; }
+        vram[0x1910] = 0x19;
+    }
+
+    // ---- Palette caches ------------------------------------------------
+
+    setDmgColors(colors) {
+        this.colors = colors.map(c => c.slice());
+        this.rebuildDmgPalettes();
+    }
+
+    // SGB / colour: CGB colour correction mode ('raw', 'cgb', 'gba'; see colorLut).
+    setColorCorrection(mode) {
+        this.lut = colorLut(mode);
+        this.rebuildAllPalettes();
+    }
+
+    // SGB / colour: attach (out = { shades: Uint32Array(160*144), frameDone() }) or detach (null)
+    // the SGB output stage. Only an active SGB attaches it; otherwise nothing changes.
+    setSgbOutput(out) {
+        if (out === this.sgbOut) return;
+        this.sgbOut = out || null;
+        this.pix32 = out ? out.shades : new Uint32Array(this.frameBuffer.data.buffer);
+        this.rebuildDmgPalettes();
+    }
+
+    rebuildAllPalettes() {
+        this.rebuildDmgPalettes();
+        const lut = this.lut;
+        for (let i = 0; i < 32; i++) {
+            this.cgbBg32[i] = lut[(this.cgbBgPal[i * 2] | (this.cgbBgPal[i * 2 + 1] << 8)) & 0x7FFF];
+            this.cgbObj32[i] = lut[(this.cgbObjPal[i * 2] | (this.cgbObjPal[i * 2 + 1] << 8)) & 0x7FFF];
+        }
+    }
+
+    rebuildDmgPalettes() {
+        for (let s = 0; s < 4; s++) {
+            if (this.sgbOut) {
+                this.colors32[s] = s; // SGB: shade index, coloured by sgbOut.frameDone()
+            } else if (this.sgbColorEnabled) {
+                this.colors32[s] = pack555(this.sgbPal[s]);
+            } else {
+                const c = this.colors[s];
+                this.colors32[s] = pack(c[0], c[1], c[2]);
+            }
+        }
+        this.updateDmgPalette(0);
+        this.updateDmgPalette(1);
+        this.updateDmgPalette(2);
+    }
+
+    // which: 0=BGP 1=OBP0 2=OBP1
+    updateDmgPalette(which) {
+        const reg = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
+        const dst = which === 0 ? this.dmgBg32 : this.dmgObj32;
+        const off = which === 2 ? 4 : 0;
+        for (let i = 0; i < 4; i++) dst[off + i] = this.colors32[(reg >> (i * 2)) & 3];
+    }
+
+    updateCgbEntry(isObj, byteIdx) {
+        const pal = isObj ? this.cgbObjPal : this.cgbBgPal;
+        const i = byteIdx >> 1;
+        (isObj ? this.cgbObj32 : this.cgbBg32)[i] = this.lut[(pal[i * 2] | (pal[i * 2 + 1] << 8)) & 0x7FFF];
+    }
+
+    // ---- Registers ------------------------------------------------------
+
+    readByte(addr) {
+        switch (addr) {
+            case 0xFF40: return this.lcdc;
+            case 0xFF41:
+                if (this.inLyEarly()) return (this.stat & ~0x04) | 0x80; // LY=LYC flag is 0 while LY changes
+                return this.stat | 0x80;
+            case 0xFF42: return this.scy;
+            case 0xFF43: return this.scx;
+            case 0xFF44: return this.inLyEarly() ? this.ly + 1 : this.ly;
+            case 0xFF45: return this.lyc;
+            case 0xFF47: return this.bgp;
+            case 0xFF48: return this.obp0;
+            case 0xFF49: return this.obp1;
+            case 0xFF4A: return this.wy;
+            case 0xFF4B: return this.wx;
+
+            case 0xFF68: return this.bgpi;
+            case 0xFF69: return this.cgbBgPal[this.bgpi & 0x3F];
+            case 0xFF6A: return this.obpi;
+            case 0xFF6B: return this.cgbObjPal[this.obpi & 0x3F];
+        }
+        return 0xFF;
+    }
+
+    // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
+    inLyEarly() {
+        return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
+            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra - LY_EARLY_DOTS;
+    }
+
+    // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
+    // moment LY changes at the end of HBlank (next line's OAM scan is about to start).
+    oamBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        if (m === 2 || m === 3) return true;
+        return m === 0 && this.ly < 143 && this.inLyEarly();
+    }
+
+    // CPU access to VRAM is blocked during pixel transfer, and in the last M-cycle of the
+    // OAM scan (not on the first line after LCD on, which has no OAM scan).
+    vramBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        if (m === 3) return true;
+        return m === 2 && this.cycles >= MODE2_DOTS - 4;
+    }
+
+    // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
+    // last M-cycle and during pixel transfer; VRAM writes during pixel transfer only.
+    oamWriteBlocked() {
+        if (!(this.lcdc & 0x80)) return false;
+        const m = this.mode;
+        return m === 3 || (m === 2 && this.cycles < MODE2_DOTS - 4);
+    }
+
+    vramWriteBlocked() {
+        return this.mode === 3 && (this.lcdc & 0x80) !== 0;
+    }
+
+    // ---- DMG OAM corruption bug (Pan Docs "OAM Corruption Bug") ----------
+    // Called by the CPU (at the end of the M-cycle) for an access to FE00-FEFF or a 16-bit
+    // INC/DEC of a value in that range. During the OAM scan the PPU reads one 8-byte row of
+    // OAM per M-cycle; a CPU access in the same M-cycle corrupts that row. OAM has a 16-bit
+    // data bus, but the patterns are bitwise, so each word is handled as two bytes.
+    // kind: 0 = write, 1 = read, 2 = read during increment/decrement.
+    oamBug(kind) {
+        if (this.mode !== 2 || !(this.lcdc & 0x80) || this.mmu.cgbMode || this.mmu.cgbHardware) return;
+        // (line 0: the scan keeps its timing relative to the STAT request, see LINE0_EARLY)
+        const row = ((this.cycles - this.hblankExtra) >> 2) + OAM_BUG_ROW_OFFSET;
+        if (row < 1 || row > 19) return; // row 0 (objects 0 and 1) is never corrupted
+        const oam = this.mmu.oam;
+        const r = row << 3, p = r - 8;
+        if (kind === 0) {
+            for (let i = 0; i < 2; i++) { // first word: ((a ^ c) & (b ^ c)) ^ c
+                const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
+                oam[r + i] = ((a ^ c) & (b ^ c)) ^ c;
+            }
+            for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
+            return;
+        }
+        if (kind === 2 && row >= 4 && row < 19) {
+            // The preceding row's first word is glitched, then that row is copied both to
+            // the accessed row and to the row two before it.
+            const pp = r - 16;
+            for (let i = 0; i < 2; i++) { // (b & (a | c | d)) | (a & c & d)
+                const a = oam[pp + i], b = oam[p + i], c = oam[r + i], d = oam[p + 4 + i];
+                oam[p + i] = (b & (a | c | d)) | (a & c & d);
+            }
+            for (let i = 0; i < 8; i++) oam[r + i] = oam[pp + i] = oam[p + i];
+        }
+        // Read corruption: first word b | (a & c) (also lands in the preceding row),
+        // last three words copied from the preceding row.
+        for (let i = 0; i < 2; i++) {
+            const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
+            oam[r + i] = oam[p + i] = b | (a & c);
+        }
+        for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
+    }
+
+    // T-cycle at which the PPU sees a CPU write to `addr`, relative to the end of the writing
+    // M-cycle (the CPU's T_WRITE), in CPU T-cycles; the CPU brings the PPU to that T-cycle
+    // before calling writeByte() (CPU.syncPpu).
+    // LCD on/off (LCDC bit 7) is not moved: SameBoy changes the enable bit one T-cycle after
+    // the -2 of DMG_LCDC and then delays a DMG LCD start by one more dot (display state 23),
+    // CGB LCDC_CGB(_DOUBLE) change it at 0: in all cases the LCD switches at the end of the
+    // M-cycle. Likewise BG_EN in double speed (LCDC_CGB_DOUBLE keeps it for 2 T-cycles).
+    writePhase(addr, val) {
+        const i = addr - 0xFF40;
+        if (i < 0 || i >= 0x30) return 0;
+        const mmu = this.mmu;
+        if (i === 1) return this.prePhase(addr, val) === NO_PRE ? 0 : 1; // STAT: second step at +1
+        let d;
+        if (!mmu.cgbHardware) d = i === 0 && ((val ^ this.lcdc) & 0x03) ? -1 : WP_DMG[i]; // LCDC: see prePhase
+        else {
+            const io = mmu.ioHandler;
+            if (io && io.doubleSpeed) {
+                d = WP_CGB_2X[i];
+                if (i === 0 && ((val ^ this.lcdc) & 0x81)) d = 0;
+                return d;
+            }
+            d = WP_CGB[i];
+            if (d === -2 && this.cgbRevision === 'C') d = -1;
+        }
+        if (i === 0 && ((val ^ this.lcdc) & 0x80)) d = 0;
+        return d;
+    }
+
+    // Two-step writes (SameBoy sm83_cpu.c cycle_write): the phase (as in writePhase) at which a
+    // first value (preWrite) reaches the PPU before the written value does at writePhase(), or
+    // NO_PRE. Only STAT and LCDC have one; CPU.wr asks for FF40/FF41 only.
+    //  STAT, DMG (GB_CONFLICT_STAT_DMG; Pan Docs "Spurious STAT interrupts"): STAT is $FF for one
+    //    T-cycle at 0, the written value follows at +1. Every source is enabled meanwhile, so a
+    //    STAT interrupt is requested if the PPU is in HBlank or VBlank or LY=LYC (not for the
+    //    OAM scan: its source is a pulse at the line start, SameBoy mode_for_interrupt; with it,
+    //    47 Gambatte DMG STAT ROMs fail).
+    //  LCDC, CGB double speed (LCDC_CGB_DOUBLE): at -2 with the old BG_EN and LCD enable bits,
+    //    at 0 with the new ones (only a two-step write if both kinds of bits change).
+    //  LCDC, DMG (DMG_LCDC): at -2 with the old BG_EN and OBJ_EN (see preWrite for the cases in
+    //    which they switch off at once), at -1 the written value; the fetcher's bits (maps,
+    //    TILE_SEL, OBJ size, window enable) change at -2. This replaces the earlier model of the
+    //    same timing (all of LCDC at -2, pixel mixer one dot late) with SameBoy's two steps, with
+    //    one difference: SameBoy's first step ORs in the new BG_EN (BG switched on at -2, off at
+    //    -1); here BG_EN is switched on at -1 too, as Mealybug m3_lcdc_bg_en_change@dmg
+    //    requires (with the OR, the first pixel of every switched-on span differs: 232 pixels).
+    //    SameBoy has its fetcher bits at -1, as it has SCY (see WP_DMG): with -1 here
+    //    m3_lcdc_tile_sel_change, _bg_map_change, _win_map_change, _obj_size_change(_scx),
+    //    _tile_sel_win_change and _win_en_change_multiple_wx fail on DMG. So this fetcher
+    //    takes LCDC and SCY one T-cycle before SameBoy's does; with SCX -2 in both, that offset
+    //    is not uniform and remains unexplained.
+    // Not taken from SameBoy: STAT_CGB (old LYC-enable bit for one T-cycle) and STAT_CGB_DOUBLE
+    // (old mode-0 enable bit for one T-cycle). With this PPU's STAT line (the OAM-scan source
+    // is a level for all of mode 2, a pulse in SameBoy) they make the Gambatte CGB tests worse:
+    // 9 (single speed) and 1 (double speed) lycstatwirq/lycEnable/m1 cases fail that pass
+    // without them, 3 pass that fail without them; so CGB STAT is written in one step at 0.
+    prePhase(addr, val) {
+        const mmu = this.mmu;
+        if (addr === 0xFF41) {
+            return mmu.cgbHardware ? NO_PRE : 0;
+        }
+        if (addr === 0xFF40 && !mmu.cgbHardware) {
+            const x = val ^ this.lcdc;
+            return (x & 0x03) && !(x & 0x80) ? -2 : NO_PRE;
+        }
+        if (addr === 0xFF40 && mmu.cgbHardware) {
+            const io = mmu.ioHandler, x = val ^ this.lcdc;
+            if (io && io.doubleSpeed && (x & 0x81) && (x & 0x7E)) return -2;
+        }
+        return NO_PRE;
+    }
+
+    // First step of a two-step write (see prePhase), at its phase.
+    preWrite(addr, val) {
+        if (addr === 0xFF41) {
+            // DMG: STAT reads as $FF for this T-cycle, so the HBlank, VBlank and LY=LYC sources
+            // are all enabled. Not the OAM-scan source: SameBoy's mode-2 condition only exists at
+            // the instant mode 2 begins (display.c state 7; at that edge its STAT_DMG hack writes
+            // ~$20 when HBlank but not OAM interrupts were enabled), and the Gambatte DMG tests
+            // (miscmstatirq, m2enable, lycEnable) fail when it is included.
+            this.stat |= 0x78;
+            if (!(this.lcdc & 0x80)) return;
+            const m = this.mode;
+            const line = (m === 0 && !this.lcdOnLine) || m === 1 || (this.stat & 0x04) !== 0;
+            if (line && !this.statLine) this.mmu.io[0x0F] |= 2;
+            this.statLine = this.statLine || line;
+        } else if (addr === 0xFF40 && !this.mmu.cgbHardware) {
+            // DMG: the fetcher's bits now, BG_EN and OBJ_EN (read by the pixel mixer) a T-cycle
+            // later - except that switching them off already reaches the first visible pixel
+            // (m3_lcdc_bg_en_change, m3_lcdc_obj_en_change; SameBoy: OBJ_EN at position 0), and
+            // OBJ_EN off during an object fetch aborts it now (SameBoy: during_object_fetch).
+            let old = this.lcdc;
+            const m = this.lm;
+            if (this.inPx() && (old & 0x80)) {
+                this.m3Sync();
+                if (m.lx === 0) old &= val | ~0x03;
+                if (!(val & 0x02) && m.stall > 0) old &= ~0x02;
+            }
+            this.writeByte(0xFF40, (val & ~0x03) | (old & 0x03));
+        } else if (addr === 0xFF40) {
+            this.writeByte(0xFF40, (val & ~0x81) | (this.lcdc & 0x81));
+        }
+    }
+
+    // Registers that affect pixels call m3Sync() (via inPx()) BEFORE the new value is applied
+    // during pixel transfer, so the dot model has drawn the line up to "now" with the old value.
+    //
+    // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU before every
+    // VRAM/OAM/IO access - for a write to one of these registers to the T-cycle writePhase()
+    // gives - so `this.cycles` is the exact dot of the write. Without a bus (callers stepping
+    // the PPU per instruction, or writing directly), it is wherever the caller left the PPU.
+    writeByte(addr, val) {
+        switch (addr) {
+            case 0xFF40: {
+                const m3 = this.inPx() && val !== this.lcdc && (this.lcdc & 0x80) !== 0;
+                if (m3) {
+                    this.m3Sync();
+                    // DMG: switching objects off during an object fetch aborts it; pixel output
+                    // resumes at once and the object is not drawn (m3_lcdc_obj_en_change_variant).
+                    const m = this.lm;
+                    if (m.stall > 0 && !this.mmu.cgbHardware && (this.lcdc & 0x02) && !(val & 0x02)) {
+                        m.stall = 0;
+                        m.sprPend = -1;
+                    }
+                }
+                if (this.linePending && !(val & 0x80)) this.flushLine(); // LCD off: complete the line
+                const wasOn = (this.lcdc & 0x80) !== 0;
+                this.lcdc = val;
+                const isOn = (val & 0x80) !== 0;
+                if (m3 && isOn) this.m3Retime();
+                if (wasOn && !isOn) {
+                    this.lm.slow = false; // the partly drawn line stays as it is
+                    // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
+                    // flag keeps its last value (no comparisons while off; mooneye
+                    // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
+                    this.ly = 0;
+                    this.cycles = 0;
+                    this.mode = 0;
+                    this.stat &= ~0x03;
+                    this.windowLine = 0;
+                    this.windowEnableLatch = false;
+                    this.updateStatLine(false);
+                    this.earlyOamIrq = false;
+                    this.hblankExtra = 0;
+                    this.lyWrapped = false;
+                    this.lcdOnLine = false;
+                } else if (!wasOn && isOn) {
+                    // LCD on: line 0 starts without OAM scan, reported as mode 0 (no mode-2 or
+                    // mode-0 STAT source on this pseudo mode 0), and is 4 dots shorter.
+                    this.cycles = this.mmu.cgbHardware && this.cgbMode0Early() === 0 ? CGB_2X_LCD_ON_DOTS : 0;
+                    this.hdmaDue = false;
+                    this.windowLine = 0;
+                    this.windowEnableLatch = (this.wy === 0);
+                    this.lyWrapped = false;
+                    this.lcdOnLine = true;
+                    this.mode3Len = MODE3_MIN;
+                    this.lm.slow = false;
+                    this.enter(0, 0);
+                }
+                break;
+            }
+            case 0xFF41:
+                this.stat = (this.stat & 0x07) | (val & 0x78);
+                this.updateStatLine(true);
+                break;
+            case 0xFF42: if (this.inPx() && val !== this.scy) this.m3Sync(); this.scy = val; break;
+            case 0xFF43:
+                if (this.inPx() && val !== this.scx) {
+                    this.m3Sync();
+                    this.scx = val;
+                    if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
+                }
+                this.scx = val;
+                break;
+            case 0xFF44: break;
+            case 0xFF45:
+                this.lyc = val;
+                if (this.lcdc & 0x80) {
+                    this.updateLycFlag();
+                    this.updateStatLine(true);
+                }
+                break;
+            case 0xFF47:
+                if (this.inPx() && val !== this.bgp) this.m3PalWrite(0, val);
+                this.bgp = val; this.updateDmgPalette(0); break;
+            case 0xFF48:
+                if (this.inPx() && val !== this.obp0) this.m3PalWrite(1, val);
+                this.obp0 = val; this.updateDmgPalette(1); break;
+            case 0xFF49:
+                if (this.inPx() && val !== this.obp1) this.m3PalWrite(2, val);
+                this.obp1 = val; this.updateDmgPalette(2); break;
+            case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(); this.wy = val; break;
+            case 0xFF4B:
+                if (this.inPx() && val !== this.wx) {
+                    this.m3Sync();
+                    this.wx = val;
+                    this.lm.wxDot = this.lm.dot;
+                    this.m3Retime();
+                }
+                this.wx = val;
+                break;
+
+            case 0xFF68: this.bgpi = val; break;
+            case 0xFF69: {
+                if (this.inPx()) this.m3Sync();
+                const i = this.bgpi & 0x3F;
+                this.cgbBgPal[i] = val;
+                this.updateCgbEntry(false, i);
+                if (this.bgpi & 0x80) this.bgpi = (this.bgpi & 0x80) | ((this.bgpi + 1) & 0x3F);
+                break;
+            }
+            case 0xFF6A: this.obpi = val; break;
+            case 0xFF6B: {
+                if (this.inPx()) this.m3Sync();
+                const i = this.obpi & 0x3F;
+                this.cgbObjPal[i] = val;
+                this.updateCgbEntry(true, i);
+                if (this.obpi & 0x80) this.obpi = (this.obpi & 0x80) | ((this.obpi + 1) & 0x3F);
+                break;
+            }
+        }
+    }
+
+    // ---- STAT line ------------------------------------------------------
+
+    updateLycFlag() {
+        if (this.ly === this.lyc) this.stat |= 0x04; else this.stat &= ~0x04;
+    }
+
+    // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
+    updateStatLine(raise = true) {
+        let line = false;
+        if (!(this.lcdc & 0x80)) {
+            // LCD off: only the frozen LY=LYC flag can hold the line; no IRQ while off, but
+            // a line still high when the LCD is turned back on gives no new rising edge.
+            this.statLine = (this.stat & 0x44) === 0x44;
+            return;
+        }
+        const s = this.stat;
+        switch (this.mode) {
+            case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
+            case 1: line = (s & 0x10) !== 0; break;
+            case 2: line = (s & 0x20) !== 0; break;
+        }
+        if (!line && (s & 0x40) && (s & 0x04)) line = true;
+        if (line && !this.statLine && raise) this.mmu.io[0x0F] |= 2;
+        this.statLine = line;
+    }
+
+    // Set LY and mode together, then evaluate the STAT line once.
+    enter(ly, mode) {
+        this.ly = ly;
+        this.mode = mode;
+        this.stat = (this.stat & 0xFC) | mode;
+        this.updateLycFlag();
+        this.updateStatLine(true);
+    }
+
+    setMode(mode) {
+        this.mode = mode;
+        this.stat = (this.stat & 0xFC) | mode;
+        this.updateStatLine(true);
+    }
+
+    checkLYC() {
+        if (!(this.lcdc & 0x80)) return;
+        this.updateLycFlag();
+        this.updateStatLine(true);
+    }
+
+    // ---- Timing ---------------------------------------------------------
+
+    // Advance by `t` CPU T-cycles (the CPU's clock: 4 per M-cycle in either speed). Single
+    // speed: one dot per T-cycle. CGB double speed: one dot per two T-cycles; an odd T-cycle
+    // is kept in halfT, so the CPU can bring the PPU to any T-cycle of an M-cycle (CPU.syncPpu).
+    tick(t) {
+        const io = this.mmu.ioHandler;
+        if (io && io.doubleSpeed) {
+            t += this.halfT;
+            this.halfT = t & 1;
+            t >>= 1;
+        }
+        if (t > 0) this.step(t);
+    }
+
+    // CGB speed switch: the CPU is stopped for 8200 T-cycles after STOP, and the PPU's VRAM/OAM
+    // access stays locked as it was when the stall began (Pan Docs FF4D "KEY1"): begun in mode 0
+    // or 1, the PPU can read no video memory and lines drawn meanwhile are black; in mode 2 it
+    // cannot read OAM, so no objects are found; in mode 3 nothing changes.
+    speedStall(on) {
+        if (!on || !(this.lcdc & 0x80)) { this.stallLock = 0; return; }
+        const m = this.mode;
+        this.stallLock = m === 3 ? 0 : (m === 2 ? 2 : 1);
+    }
+
+    // `this.cycles` counts dots since the start of the current mode (mode 1: of the current
+    // line). With the LCD off it counts dots towards the next blank frame.
+    // Accurate mode: one state machine; the OAM scan and the mode-3 model are brought up to the
+    // current dot on every call, and every event (mode change, HDMA, line completion) is taken
+    // at its own dot, so any split of `cycles` into calls gives the same result.
+    step(cycles) {
+        if (this.accuracy === 'fast') { this.stepFast(cycles); return; }
+        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
+            this.cycles += cycles;
+            while (this.cycles >= FRAME_DOTS) {
+                this.cycles -= FRAME_DOTS;
+                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
+                this.frameComplete = true;
+            }
+            return;
+        }
+
+        this.cycles += cycles;
+        const mmu = this.mmu;
+
+        for (;;) {
+            switch (this.mode) {
+                case 2: // OAM scan, one entry every 2 dots (line 0: timed from its STAT change, as oamBug)
+                    if (this.cycles < MODE2_DOTS) { this.scanTo(this.cycles - this.hblankExtra); return; }
+                    this.scanTo(MODE2_DOTS);
+                    this.cycles -= MODE2_DOTS;
+                    this.startMode3();
+                    break;
+                case 3: { // pixel transfer: ends when the fetcher/FIFO model has drawn the line
+                    const len = this.m3End();
+                    if (len < 0) return;
+                    this.mode3Len = len;
+                    this.cycles -= len;
+                    this.finishLine();
+                    this.setMode(0);
+                    if (mmu.cgbMode) this.hdmaDue = true;
+                    break;
+                }
+                case 0: { // HBlank (376 - mode3Len dots); the model still outputs its last pixels
+                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
+                        const at = 1 - this.cgbMode0Early();
+                        if (this.cycles < at) { this.lmCatchUp(this.cycles); return; }
+                        this.lmCatchUp(at);
+                        this.hdmaDue = false;
+                        mmu.stepHDMA();
+                    }
+                    if (this.linePending) {
+                        if (this.cycles < LINE_TAIL) { this.lmCatchUp(this.cycles); return; }
+                        this.flushLine();
+                    }
+                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
+                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
+                        this.cycles -= LCD_ON_MODE0_DOTS;
+                        this.lcdOnLine = false;
+                        // No OAM scan, so no objects on this line (SameBoy Core/display.c, first
+                        // line 0 after LCD on: n_visible_objs = 0 and no add_object_from_index).
+                        this.scanIdx = 40;
+                        this.spCount = 0;
+                        this.startMode3();
+                        break;
+                    }
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
+                    if (this.ly === 143 && mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
+                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
+                        this.earlyOamIrq = true;
+                        if ((this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
+                    }
+                    if (this.cycles < len) return;
+                    this.cycles -= len;
+                    this.hblankExtra = 0;
+                    const ly = this.ly + 1;
+                    if (ly >= 144) {
+                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
+                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
+                        this.earlyOamIrq = false;
+                        this.enter(ly, 1);
+                        mmu.io[0x0F] |= 1; // VBlank IRQ
+                        this.frameComplete = true;
+                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
+                            this.sgbMask = 0;
+                            this.sgbFreezeFrames = 0;
+                        }
+                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
+                    } else {
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.enter(ly, 2);
+                        if (ly === this.wy) this.windowEnableLatch = true;
+                    }
+                    break;
+                }
+                case 1: { // VBlank (10 lines x 456)
+                    if (this.ly === 153 && !this.lyWrapped) {
+                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
+                        if (this.cycles < LY153_DOTS) return;
+                        this.lyWrapped = true;
+                        this.ly = 0;
+                        this.updateLycFlag();
+                        this.updateStatLine(true);
+                    }
+                    if (this.cycles < LINE_DOTS) return;
+                    this.cycles -= LINE_DOTS;
+                    if (this.lyWrapped) {
+                        this.lyWrapped = false;
+                        this.windowLine = 0;
+                        this.windowEnableLatch = (this.wy === 0);
+                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+                        // HBlank is longer by as much, so line 1 starts on time.
+                        this.cycles += LINE0_EARLY;
+                        this.hblankExtra = LINE0_EARLY;
+                        this.scanIdx = 0;
+                        this.spCount = 0;
+                        this.enter(0, 2);
+                    } else {
+                        this.enter(this.ly + 1, 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Accurate mode, mode 3: run the line model up to the current dot and return the mode 3
+    // length if mode 3 is over by now (STAT has shown mode 0 since dot len - CGB early), else -1.
+    // Mode 3 ends END_LAG (+ OBJ_END_EARLY) dots before the model pushes its last pixel; when
+    // that pixel is less than END_WINDOW dots ahead, a dry copy of the model is run that far
+    // to see where it lands. Nothing else is predicted: a register write changes the outcome
+    // at the next call.
+    m3End() {
+        const m = this.lmEnsure();
+        const c = this.cycles;
+        if (m.dot < c) this.runLine(c, false);
+        const lim = c + (this.mmu.cgbHardware ? this.cgbMode0Early() : 0);
+        let end = m.end, drawn = m.drawn;
+        if (m.lx < 160) {
+            if (m.pEnd >= 0) { // found by an earlier look-ahead, no write since
+                end = m.pEnd; drawn = m.pDrawn;
+            } else {
+                const until = lim + END_WINDOW;
+                if (m.dot + 160 - m.lx > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
+                this.lm = lmToDry(m);
+                this.runLine(until, true);
+                this.lm = m;
+                end = DRY.end; drawn = DRY.drawn;
+                if (end >= 0) { m.pEnd = end; m.pDrawn = drawn; }
+            }
+        }
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? this.objEndEarly() : 0);
+        if (len > MODE3_MAX) len = MODE3_MAX;
+        return len <= lim ? len : -1;
+    }
+
+    // Accurate mode, mode 3: the mode 3 length if no register changes from now on (a dry run of
+    // the model to its last pixel). For cyclesUntilNextEvent and savestates only.
+    predictMode3Len() {
+        const m = this.lmEnsure();
+        let end = m.end, drawn = m.drawn;
+        if (m.lx < 160) {
+            this.lm = lmToDry(m);
+            if (DRY.dot < this.cycles) this.runLine(this.cycles, true);
+            this.runLine(BIG, true);
+            this.lm = m;
+            end = DRY.end; drawn = DRY.drawn;
+        }
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? this.objEndEarly() : 0);
+        return len > MODE3_MAX ? MODE3_MAX : len;
+    }
+
+    // The line model of the current line (started now from dot 0 if this line was begun by the
+    // fast renderer, i.e. after a switch of `accuracy` or loading a state without one).
+    lmEnsure() {
+        const m = this.lm;
+        if (!m.slow) this.beginSlow();
+        return m;
+    }
+
+    // Accurate mode, start of mode 0: the model outputs its last pixels up to mode-0 dot c.
+    lmCatchUp(c) {
+        if (this.linePending && this.lm.slow) this.runLine(this.mode3Len + c, false);
+    }
+
+    // Accurate mode, mode 2: OAM scan up to `dot` dots into mode 2 (entry i is read at dot 2i;
+    // first 10 matches in OAM order, with the object height as of that dot).
+    scanTo(dot) {
+        let i = this.scanIdx;
+        const n = dot >= MODE2_DOTS ? 40 : (dot + 1) >> 1;
+        if (i >= n) return;
+        // OAM DMA in progress: every entry read now is off-screen (Pan Docs "OAM DMA Transfer").
+        // The CPU clocks the PPU M-cycle by M-cycle while a DMA runs, so it applies per entry.
+        // Likewise while a speed-switch stall keeps OAM locked (speedStall).
+        if ((this.mmu.dmaActive && this.mmu.dmaOamWord() >= 0) || this.stallLock !== 0) { this.scanIdx = n; return; }
+        const oam = this.mmu.oam, y = this.ly;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow;
+        let count = this.spCount;
+        for (; i < n && count < 10; i++) {
+            const o = i << 2;
+            const sy = oam[o] - 16;
+            if (y < sy || y >= sy + ((this.lcdc & 0x04) ? 16 : 8)) continue;
+            spO[count] = o;
+            spX[count] = oam[o + 1] - 8;
+            spRow[count] = y - sy;
+            count++;
+        }
+        this.scanIdx = count < 10 ? i : 40;
+        this.spCount = count;
+    }
+
+    // Accurate mode: end of the OAM scan. Priority order and height as the fast renderer keeps
+    // them (only used if the line is handed to it; the model needs neither).
+    scanFinish() {
+        const count = this.spCount, spX = this.spX, order = this.spOrder;
+        this.spH16 = (this.lcdc & 0x04) !== 0;
+        for (let i = 0; i < count; i++) order[i] = i;
+        if (count > 1 && (!this.mmu.cgbMode || (this.mmu.opri & 1))) {
+            for (let i = 1; i < count; i++) {
+                const v = order[i], vx = spX[v];
+                let j = i - 1;
+                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
+                order[j + 1] = v;
+            }
+        }
+    }
+
+    // The fast renderer's step() (accuracy = 'fast'), unchanged.
+    stepFast(cycles) {
+        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
+            this.cycles += cycles;
+            while (this.cycles >= FRAME_DOTS) {
+                this.cycles -= FRAME_DOTS;
+                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
+                this.frameComplete = true;
+            }
+            return;
+        }
+
+        this.cycles += cycles;
+
+        for (;;) {
+            switch (this.mode) {
+                case 2: // OAM Search (80 cycles)
+                    if (this.cycles < MODE2_DOTS) return;
+                    this.cycles -= MODE2_DOTS;
+                    this.startMode3();
+                    break;
+                case 3: // Pixel Transfer (mode3Len cycles)
+                    // CGB: STAT reports mode 0 a little before the pixel pipeline is done; `cycles`
+                    // keeps counting from the end of mode3Len, so it starts negative in mode 0.
+                    if (this.cycles < this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0)) return;
+                    this.cycles -= this.mode3Len;
+                    this.finishLine();
+                    this.setMode(0);
+                    if (this.mmu.cgbMode) this.hdmaDue = true; // HBlank DMA, see below
+                    break;
+                case 0: { // HBlank (376 - mode3Len cycles)
+                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
+                        if (this.cycles < 1 - this.cgbMode0Early()) return;
+                        this.hdmaDue = false;
+                        this.mmu.stepHDMA();
+                    }
+                    if (this.linePending) {
+                        if (this.cycles < LINE_TAIL) return;
+                        this.flushLine();
+                    }
+                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
+                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
+                        this.cycles -= LCD_ON_MODE0_DOTS;
+                        this.lcdOnLine = false;
+                        this.startMode3(true); // no OAM scan: no objects on this line
+                        break;
+                    }
+                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
+                    if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
+                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
+                        this.earlyOamIrq = true;
+                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                    }
+                    if (this.cycles < len) return;
+                    this.cycles -= len;
+                    this.hblankExtra = 0;
+                    const ly = this.ly + 1;
+                    if (ly >= 144) {
+                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
+                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
+                        this.earlyOamIrq = false;
+                        this.enter(ly, 1);
+                        this.mmu.io[0x0F] |= 1; // VBlank IRQ
+                        this.frameComplete = true;
+                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
+                            this.sgbMask = 0;
+                            this.sgbFreezeFrames = 0;
+                        }
+                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
+                    } else {
+                        this.enter(ly, 2);
+                        if (ly === this.wy) this.windowEnableLatch = true;
+                    }
+                    break;
+                }
+                case 1: { // VBlank (10 lines x 456)
+                    if (this.ly === 153 && !this.lyWrapped) {
+                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
+                        if (this.cycles < LY153_DOTS) return;
+                        this.lyWrapped = true;
+                        this.ly = 0;
+                        this.updateLycFlag();
+                        this.updateStatLine(true);
+                    }
+                    if (this.cycles < LINE_DOTS) return;
+                    this.cycles -= LINE_DOTS;
+                    if (this.lyWrapped) {
+                        this.lyWrapped = false;
+                        this.windowLine = 0;
+                        this.windowEnableLatch = (this.wy === 0);
+                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
+                        // HBlank is longer by as much, so line 1 starts on time.
+                        this.cycles += LINE0_EARLY;
+                        this.hblankExtra = LINE0_EARLY;
+                        this.enter(0, 2);
+                    } else {
+                        this.enter(this.ly + 1, 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // T-cycles until the next mode change, LY change, STAT/VBlank request, frameComplete or
+    // HDMA step; step(n) with n <= this value triggers nothing before its final cycle, and
+    // exactly this value triggers the transition. LCD off: <= 456 (next blank-frame tick).
+    cyclesUntilNextEvent() {
+        let r;
+        if (!(this.lcdc & 0x80)) {
+            r = FRAME_DOTS - this.cycles;
+            return r >= LINE_DOTS ? LINE_DOTS : (r > 0 ? r : 1);
+        }
+        switch (this.mode) {
+            case 2: r = MODE2_DOTS - this.cycles; break;
+            case 3: r = (this.accuracy === 'fast' ? this.mode3Len : this.predictMode3Len()) -
+                (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
+            case 0:
+                if (this.hdmaDue) { r = 1 - this.cgbMode0Early() - this.cycles; break; }
+                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
+                if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
+                break;
+            default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
+        }
+        return r > 0 ? r : 1;
+    }
+
+    // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
+    // Accurate mode: the OAM scan is already done (scanTo) and the line model starts at dot 0;
+    // mode3Len is only known when mode 3 ends (m3End).
+    // noScan: first line after LCD on, which has no OAM scan (no objects).
+    startMode3(noScan = false) {
+        this.setMode(3);
+        this.lm.slow = false;
+        this.lineScx7 = this.scx & 7;
+        this.winTriggered = false;
+        this.lineBlack = this.stallLock === 1;
+        if (this.accuracy !== 'fast') {
+            this.scanFinish();
+            this.mode3Len = MODE3_MIN; // placeholder until m3End
+            this.beginSlow();
+            return;
+        }
+        if (noScan || this.stallLock !== 0) { this.spCount = 0; this.spH16 = (this.lcdc & 0x04) !== 0; } else this.scanSprites();
+        this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
+    }
+
+    // Lines with an object fetch: mode 3 ends this many dots earlier (single speed only, see
+    // OBJ_END_EARLY).
+    objEndEarly() {
+        const io = this.mmu.ioHandler;
+        return io && io.doubleSpeed ? 0 : OBJ_END_EARLY;
+    }
+
+    // CGB in single speed: STAT (and its interrupt, VRAM access) switch to mode 0 this many
+    // dots before the end of mode3Len; the HBlank DMA starts one dot after that (hdma_timing-C).
+    cgbMode0Early() {
+        const io = this.mmu.ioHandler;
+        return io && io.doubleSpeed ? 0 : CGB_MODE0_EARLY;
+    }
+
+    // End of mode 3: the line is completed LINE_TAIL dots later (flushLine).
+    finishLine() {
+        this.linePending = true;
+    }
+
+    // Draw the line (fast path) or the rest of it (dot model), advance the window line counter.
+    flushLine() {
+        this.linePending = false;
+        const m = this.lm;
+        if (m.slow) {
+            this.runLine(0x7FFFFFFF, false);
+            m.slow = false;
+            if (m.winCount) this.windowLine++;
+        } else {
+            this.renderRange(0, 160);
+            if (this.winTriggered) this.windowLine++;
+        }
+        // drawn during a speed-switch stall without access to video memory (speedStall)
+        if (this.lineBlack) {
+            this.lineBlack = false;
+            if (this.ly < 144) this.pix32.fill(pack(0, 0, 0), this.ly * 160, this.ly * 160 + 160);
+        }
+    }
+
+    // ---- Mode 3 dot model -------------------------------------------------
+
+    // Pixel transfer in progress: mode 3, or the start of mode 0 before the line is completed.
+    inPx() {
+        return this.mode === 3 || this.linePending;
+    }
+
+    // A pixel-affecting register is about to change during pixel transfer: switch the line to
+    // the dot model (the registers have not changed since mode 3 started, so it can start
+    // from dot 0) and run it up to now: the CPU has brought the PPU to the T-cycle at which
+    // this register is written (writePhase), so the new value is used from this dot on.
+    m3Sync() {
+        if (!(this.lcdc & 0x80)) return;
+        if (!this.lm.slow) this.beginSlow();
+        this.lm.pEnd = -1; // a register changes: m3End's look-ahead is void
+        this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
+    }
+
+    // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
+    // palette reads as old | new (SameBoy GB_CONFLICT_PALETTE_DMG).
+    m3PalWrite(which, val) {
+        this.m3Sync();
+        if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
+        const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
+        if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
+        this.updateDmgPalette(which);
+        this.runLine(this.lm.dot + 1, false);
+    }
+
+    // Fast mode, after an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
+    // (Accurate mode needs no prediction: m3End decides at every step.)
+    m3Retime() {
+        if (this.accuracy !== 'fast' || !this.lm.slow || this.mode !== 3) return;
+        const m = this.lm;
+        const snap = Object.assign({}, m);
+        this.runLine(0x7FFFFFFF, true);
+        const end = m.end, drawn = m.drawn;
+        Object.assign(m, snap);
+        let len = end - END_LAG - (drawn ? 3 : 0);
+        if (len > MODE3_MAX) len = MODE3_MAX;
+        this.mode3Len = len;
+    }
+
+    beginSlow() {
+        const m = this.lm;
+        m.slow = true;
+        m.dot = 0;
+        m.lx = -8 - this.lineScx7;
+        m.fifoN = 0;
+        m.p = PX0 - 8 - FETCH_DOTS; // dummy tile is pushed at PX0 - 8
+        m.stage = 3;
+        m.lo = m.hi = m.attr = 0;
+        m.fTile = m.fAttr = m.fLo = m.fHi = m.fRow = 0;
+        m.fWin = false;
+        m.stall = 0;
+        m.sprPend = -1;
+        m.sprIdx = 0;
+        m.tileUsed = m.x0Used = m.drawn = false;
+        m.outLcdc = m.prevLcdc = this.lcdc;
+        m.win = false;
+        m.winX = m.bgX = m.winCount = 0;
+        m.wxDot = -1;
+        m.win0 = (this.lcdc & 0x20) !== 0;
+        m.insZero = false;
+        m.end = -1;
+        m.pEnd = -1;
+        m.pDrawn = false;
+        m.scyNow = m.scyPrev = this.scy;
+        m.oCol.fill(0);
+        // objects in X order, ties by OAM index (spO is in OAM order)
+        const ord = m.ord, spX = this.spX, n = this.spCount;
+        for (let i = 0; i < n; i++) {
+            let j = i - 1;
+            while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
+            ord[j + 1] = i;
+        }
+    }
+
+    // Run the dot model of the current line for dots [m.dot, until). dry: timing only (no
+    // VRAM reads, no output, windowLine untouched); the caller restores the state.
+    runLine(until, dry) {
+        const m = this.lm;
+        const spX = this.spX, ord = m.ord, count = this.spCount;
+        const dmg = !this.mmu.cgbHardware;
+        const objLoAt = dmg ? OBJ_LO_AT : CGB_OBJ_LO_AT;
+        const late = dmg ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
+        // pixel output (registers and palettes cannot change during one call)
+        const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
+        const plain = (this.sgbOut ? 0 : this.sgbMask) === 0;
+        const pix = this.pix32, pixBase = this.ly * 160, oCol = m.oCol;
+        let d = m.dot;
+        for (; d < until && m.lx < 160; d++) {
+            m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
+            const lcdc = this.lcdc;
+            m.prevLcdc = m.outLcdc; // LCDC in the previous dot
+            m.outLcdc = lcdc;
+            if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
+                if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
+                const st = --m.stall;
+                if (!dry) {
+                    if (st === objLoAt) m.oLo = this.lmObjByte(m.sprPend, 0);
+                    else if (st === OBJ_HI_AT) this.selGlitch = m.oHi = this.lmObjByte(m.sprPend, 1);
+                    if (st === 0) this.lmObject(m.sprPend);
+                }
+                continue;
+            }
+            // Window: starts when the next pixel is at WX - 7; the fetcher restarts. DMG: the
+            // enable bit must already have been set a dot earlier, and a window switched on
+            // just after that point still starts one pixel late (m3_lcdc_win_en_change_multiple_wx),
+            // except in the dot in which WX changes (m3_wx_6_change).
+            if (!m.win && (lcdc & (dmg ? m.prevLcdc : lcdc) & 0x20) && this.windowEnableLatch &&
+                (m.lx === this.wx - 7 || (dmg && m.lx === this.wx - 6 && d !== m.wxDot))) {
+                m.win = true;
+                if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
+                m.winLx = m.lx;
+                m.winX = 0;
+                m.fifoN = 0;
+                // WX = 0 with SCX % 8 != 0: the window starts a dot later (m3_window_timing_wx_0)
+                m.p = (this.wx === 0 && (this.scx & 7)) ? d + 1 : d;
+                m.stage = 0;
+            }
+            if (m.fifoN === 0 && m.stage === 3 && d >= m.p + FETCH_DOTS) {
+                let ins = false;
+                if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
+                    m.lx = -8 - (this.scx & 7);
+                    if (!dry) this.lineScx7 = this.scx & 7;
+                } else if (dmg && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
+                    this.wx === (m.lx < -7 ? 0 : m.lx + 7)) {
+                    // DMG: window enabled at the start of the line but switched off before WX
+                    // matched; when it would have started at a BG tile, one pixel of colour 0
+                    // goes out ahead of that tile (Pan Docs "Window"; m3_lcdc_win_en_change_multiple_wx).
+                    ins = true;
+                }
+                m.lo = m.fLo; m.hi = m.fHi; m.attr = m.fAttr;
+                m.fifoN = 8;
+                m.p = ins ? d + 1 : d;
+                m.stage = 0;
+                m.tileUsed = false;
+                m.insZero = ins;
+            }
+            if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
+            if (m.fifoN === 0) continue; // waiting for the fetcher
+            // WX matching again while the window is shown, at the start of a window tile:
+            // one pixel of colour 0 is inserted.
+            if (m.win && m.fifoN === 8 && m.lx === this.wx - 7 && m.lx !== m.winLx && (lcdc & 0x20)) {
+                const x = m.lx++;
+                if (!dry) this.lmPixel(x, -1, lcdc);
+                if (m.lx === 160) m.end = d + 1;
+                continue;
+            }
+            // Objects starting at this pixel
+            while (m.sprIdx < count && spX[ord[m.sprIdx]] < m.lx) m.sprIdx++;
+            if (m.sprIdx < count && spX[ord[m.sprIdx]] === m.lx) {
+                const s = ord[m.sprIdx++];
+                if (lcdc & 0x02) {
+                    let st;
+                    if (m.lx === -8) { // OAM X = 0
+                        st = m.x0Used ? 6 : 11;
+                        m.x0Used = true;
+                    } else {
+                        const j = 8 - m.fifoN;
+                        st = (m.tileUsed || j >= 5) ? 6 : 11 - j;
+                        m.tileUsed = true;
+                    }
+                    m.stall = st - 1;
+                    m.sprPend = s;
+                    m.drawn = true;
+                    continue;
+                }
+            }
+            if (m.insZero) { // glitch pixel (see the tile push above)
+                m.insZero = false;
+                const x = m.lx++;
+                if (!dry) this.lmPixel(x, -1, lcdc);
+                if (m.lx === 160) m.end = d + 1;
+                continue;
+            }
+            // Pop one pixel (DMG: BG_EN / OBJ_EN reach the mixer a T-cycle after the other
+            // LCDC bits, see preWrite).
+            const i = 8 - m.fifoN--;
+            const x = m.lx++;
+            if (!dry) {
+                if (plain && x >= 0 && oCol[x + 8] === 0) { // common case of lmPixel, inlined
+                    const bit = 7 - i;
+                    const col = ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
+                    pix[pixBase + x] = cgb ? bg32[((m.attr & 7) << 2) + col]
+                        : ((lcdc & 0x01) ? bg32[col] : this.colors32[0]);
+                } else this.lmPixel(x, i, lcdc);
+            }
+            if (m.lx === 160) m.end = d + 1;
+        }
+        m.dot = d;
+    }
+
+    // BG/window fetcher steps due at dot d.
+    lmFetch(d, dry) {
+        const m = this.lm;
+        const j = d - m.p;
+        const lcdc = this.lcdc;
+        const mmu = this.mmu;
+        const vram = mmu.vram;
+        if (m.stage === 0) {
+            if (j < F_MAP) return;
+            m.stage = 1;
+            if (m.win && !(lcdc & 0x20)) m.win = false; // window switched off: back to BG
+            m.fWin = m.win;
+            if (dry) return;
+            let a;
+            if (m.win) {
+                const wl = this.windowLine;
+                a = ((lcdc & 0x40) ? 0x1C00 : 0x1800) + (((wl >> 3) & 0x1F) << 5) + (m.winX++ & 0x1F);
+                m.fRow = wl & 7;
+            } else {
+                const y = (this.ly + this.scy) & 0xFF;
+                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (((this.scx >> 3) + m.bgX++) & 0x1F);
+                m.fRow = y & 7;
+            }
+            m.fTile = vram[a];
+            m.fAttr = mmu.cgbMode ? vram[a + 0x2000] : 0;
+        }
+        if (m.stage === 1 || m.stage === 2) {
+            const hiStep = m.stage === 2;
+            if (j < (hiStep ? F_HI : F_LO) + (mmu.cgbHardware ? CGB_DATA_LATE : 0)) return;
+            m.stage++;
+            if (dry) return;
+            let row = m.fRow;
+            // DMG and CGB-C: SCY is read again for each bitplane; CGB-D/E use the row latched at the
+            // tile map read (SameBoy: fetcher_y for models > CGB_C). CGB-C takes SCY as of the dot
+            // before the data read, i.e. at the DMG read dot (mealybug m3_scy_change2 and
+            // m3_scy_change both match their cgb_c images with this rule).
+            if (!m.fWin) {
+                if (!mmu.cgbHardware) row = (this.ly + this.scy) & 7;
+                else if (this.cgbRevision === 'C') row = (this.ly + m.scyPrev) & 7;
+            }
+            const attr = m.fAttr;
+            if (attr & 0x40) row = 7 - row;
+            const t = m.fTile;
+            // CGB: TILE_SEL reaches the fetcher a dot after the other LCDC bits (m3_lcdc_tile_sel_change)
+            const sel = mmu.cgbHardware ? m.prevLcdc : lcdc;
+            let a = (sel & 0x10) ? (t << 4) : (0x1000 + (((t ^ 0x80) - 0x80) << 4));
+            a += (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0);
+            // CGB, TILE_SEL changed in the dot of the read (Mealybug PPU documentation, "TILE_SEL"):
+            // set: the byte last read through $8000 addressing (object or BG tile data) is used;
+            // cleared: the tile index is read as data, and the $8000-addressed byte is latched.
+            // (Only lines drawn by this model update the latch.)
+            let v;
+            if (!mmu.cgbHardware) v = vram[a];
+            else if (!((sel ^ lcdc) & 0x10)) {
+                v = vram[a];
+                if (sel & 0x10) this.selGlitch = v;
+            } else if (lcdc & 0x10) v = this.selGlitch;
+            else {
+                v = t;
+                this.selGlitch = vram[(t << 4) + (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0)];
+            }
+            if (attr & 0x20) v = REV8[v];
+            if (hiStep) m.fHi = v; else m.fLo = v;
+            if (hiStep) return;
+            if (j >= F_HI) this.lmFetch(d, dry);
+        }
+    }
+
+    // Object tile data read (hi: 0 = low bitplane, 1 = high), with the OBJ size as of now.
+    // OAM DMA in progress: tile number and attributes come from the 16-bit word the DMA is
+    // writing (Pan Docs "OAM DMA Transfer"; lmObjOam gives the offset to read them from).
+    lmObjOam(s) {
+        const mmu = this.mmu;
+        if (mmu.dmaActive) { const w = mmu.dmaOamWord(); if (w >= 0) return w - 2; }
+        return this.spO[s];
+    }
+
+    lmObjByte(s, hi) {
+        const mmu = this.mmu;
+        const o = this.lmObjOam(s);
+        const attr = mmu.oam[o + 3];
+        const h16 = (this.lcdc & 0x04) !== 0;
+        let t = mmu.oam[o + 2];
+        let py = this.spRow[s] & (h16 ? 15 : 7);
+        if (attr & 0x40) py ^= h16 ? 15 : 7;
+        if (h16) t &= 0xFE;
+        const v = mmu.vram[((mmu.cgbMode && (attr & 0x08)) ? 0x2000 : 0) + (t << 4) + (py << 1) + hi];
+        return (attr & 0x20) ? REV8[v] : v;
+    }
+
+    // Object fetch done: merge its row into the object pixels ahead of the beam.
+    lmObject(s) {
+        const m = this.lm;
+        const mmu = this.mmu;
+        const cgb = !!mmu.cgbMode;
+        const o = this.spO[s];
+        const attr = mmu.oam[this.lmObjOam(s) + 3];
+        const b1 = m.oLo, b2 = m.oHi;
+        const a = (cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0)) | (attr & 0x80);
+        const cgbPrio = cgb && !(mmu.opri & 1);
+        const oCol = m.oCol, oAttr = m.oAttr, oIdx = m.oIdx;
+        const min = m.lx + 8;
+        let pos = this.spX[s] + 8;
+        for (let bit = 7; bit >= 0; bit--, pos++) {
+            if (pos < min) continue;
+            const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+            if (col === 0) continue;
+            if (oCol[pos] === 0 || (cgbPrio && o < oIdx[pos])) {
+                oCol[pos] = col; oAttr[pos] = a; oIdx[pos] = o;
+            }
+        }
+    }
+
+    // Output pixel x (< 0: discarded) from FIFO position i (-1: colour 0), mixing in the
+    // object pixel.
+    lmPixel(x, i, lcdc) {
+        const m = this.lm;
+        const oc = x >= -8 ? m.oCol[x + 8] : 0;
+        if (x < 0) { if (oc) m.oCol[x + 8] = 0; return; }
+        const cgb = !!this.mmu.cgbMode;
+        const bit = 7 - i;
+        let col = i < 0 ? 0 : ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
+        let color;
+        if (cgb) color = this.cgbBg32[((m.attr & 7) << 2) + col];
+        else if (lcdc & 0x01) color = this.dmgBg32[col];
+        else { col = 0; color = this.colors32[0]; }
+        if (oc) {
+            m.oCol[x + 8] = 0;
+            const oa = m.oAttr[x + 8];
+            if (!(lcdc & 0x02)) { /* objects switched off: fetched pixels are not shown */ }
+            else if ((cgb && !(lcdc & 0x01)) || col === 0 || !((cgb && (m.attr & 0x80)) || (oa & 0x80))) {
+                color = (cgb ? this.cgbObj32 : this.dmgObj32)[(oa & 0x7F) + oc];
+            }
+        }
+        const mask = this.sgbOut ? 0 : this.sgbMask; // SGB output: masked when the frame is coloured
+        if (mask === 1) return;
+        if (mask === 2 || mask === 3) color = mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255);
+        this.pix32[this.ly * 160 + x] = color;
+    }
+
+    // OAM scan: first 10 objects on this line in OAM order, plus priority order.
+    scanSprites() {
+        const oam = this.mmu.oam;
+        const y = this.ly;
+        const h16 = (this.lcdc & 0x04) !== 0;
+        const height = h16 ? 16 : 8;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow, order = this.spOrder;
+        let count = 0;
+        for (let i = 0; i < 40 && count < 10; i++) {
+            const o = i << 2;
+            const sy = oam[o] - 16;
+            if (y < sy || y >= sy + height) continue;
+            spO[count] = o;
+            spX[count] = oam[o + 1] - 8;
+            spRow[count] = y - sy;
+            order[count] = count;
+            count++;
+        }
+        this.spCount = count;
+        this.spH16 = h16;
+        if (count === 0) return;
+        this.sprDone.fill(0);
+
+        // Priority order, winner first. Entries are already in OAM index order.
+        // CGB (OPRI bit0 = 0): OAM index. DMG / OPRI=1: smaller X, then OAM index.
+        if (!this.mmu.cgbMode || (this.mmu.opri & 1)) {
+            for (let i = 1; i < count; i++) {
+                const v = order[i];
+                const vx = spX[v];
+                let j = i - 1;
+                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
+                order[j + 1] = v;
+            }
+        }
+    }
+
+    // Pan Docs "Mode 3 length" approximation (registers as at the start of mode 3).
+    computeMode3Len() {
+        let len = MODE3_MIN + this.lineScx7;
+        const lcdc = this.lcdc;
+        const wx = this.wx;
+        let winStart = 999;
+        if ((lcdc & 0x20) && this.windowEnableLatch && wx <= 166) {
+            len += 6;
+            if (wx === 0 && this.lineScx7) len++; // see runLine
+            winStart = wx - 7; // < 0 for WX < 7: objects left of the screen see window tiles too
+        }
+        const count = this.spCount;
+        if (count && (lcdc & 0x02)) {
+            // objects in X order (insertion sort of <= 10 entries)
+            const spX = this.spX, ord = this.penOrder, seen = this.penSeen;
+            for (let i = 0; i < count; i++) {
+                let j = i - 1;
+                while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
+                ord[j + 1] = i;
+            }
+            let nSeen = 0, drawn = false;
+            const scx = this.scx;
+            for (let k = 0; k < count; k++) {
+                const x = spX[ord[k]];       // screen X of the leftmost pixel (-8..247)
+                if (x >= 160) continue;      // OAM X >= 168: not drawn, no penalty
+                let key, rem;
+                if (x === -8) {
+                    // OAM X = 0: 11 dots regardless of SCX for the first such object; further
+                    // objects at X = 0 share its fetch like objects on the same tile (6 dots).
+                    key = 0x200;
+                    rem = 7;
+                } else if (x >= winStart) {
+                    const c = x - wx + 7;    // window coordinate
+                    key = 0x100 | ((c >> 3) & 0xFF);
+                    rem = 7 - (c & 7);
+                } else {
+                    const c = x + scx;       // background coordinate (may be < 0 near x=0)
+                    key = (c >> 3) & 0xFF;
+                    rem = 7 - (c & 7);
+                }
+                let dup = false;
+                for (let s = 0; s < nSeen; s++) if (seen[s] === key) { dup = true; break; }
+                if (!dup) {
+                    seen[nSeen++] = key;
+                    if (rem > 2) len += rem - 2;
+                }
+                len += 6;
+                drawn = true;
+            }
+            if (drawn) len -= this.objEndEarly(); // see OBJ_END_EARLY
+        }
+        return len > MODE3_MAX ? MODE3_MAX : len;
+    }
+
+    // ---- SGB hooks ------------------------------------------------------
+
+    setSgbMask(mode) {
+        this.sgbMask = mode & 3;
+        this.sgbFreezeFrames = 0;
+    }
+
+    // PAL_TRN: capture 4KB of tile data currently in VRAM as system palette memory.
+    sgbPaletteTransfer() {
+        const vram = this.mmu.vram;
+        const base = (this.lcdc & 0x10) ? 0x0000 : 0x0800;
+        for (let i = 0; i < 2048; i++) {
+            this.sgbPalettes[i] = vram[base + i * 2] | (vram[base + i * 2 + 1] << 8);
+        }
+        this.sgbPalettesLoaded = true;
+    }
+
+    // Set SGB palette idx (0..3) to four BGR555 colours. Only palette 0 is used for display
+    // (no attribute files), applied to the whole DMG screen.
+    setSgbPalette(idx, colors) {
+        if (!colors || idx < 0 || idx > 3) return;
+        for (let i = 0; i < 4; i++) this.sgbPal[idx * 4 + i] = colors[i] & 0x7FFF;
+        this.sgbColorEnabled = true;
+        this.rebuildDmgPalettes();
+    }
+
+    // PAL_SET: pick four palettes out of the system palette memory
+    sgbPaletteSet(ids) {
+        if (!this.sgbPalettesLoaded) return;
+        for (let p = 0; p < 4; p++) {
+            const base = (ids[p] & 0x1FF) * 4;
+            this.setSgbPalette(p, [this.sgbPalettes[base], this.sgbPalettes[base + 1],
+                this.sgbPalettes[base + 2], this.sgbPalettes[base + 3]]);
+        }
+    }
+
+    // ---- Rendering ------------------------------------------------------
+
+    // Draw pixels [x0, x1) of the current line with the current register values.
+    renderRange(x0, x1) {
+        // Window state must advance even when the SGB mask hides the picture.
+        const winStart = this.windowStartIn(x0, x1);
+        const mask = this.sgbOut ? 0 : this.sgbMask; // SGB output: masked when the frame is coloured
+        if (mask === 1) return; // Freeze: keep previous frame
+        if (mask === 2 || mask === 3) {
+            const base = this.ly * 160;
+            this.pix32.fill(mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255), base + x0, base + x1);
+            return;
+        }
+        this.renderBackground(x0, x1, winStart);
+        this.renderSprites(x0, x1);
+    }
+
+    // First pixel in [x0, x1) that shows the window (x1 if none). The window starts when the
+    // beam reaches WX-7 while it is enabled; once started on a line it may be switched off
+    // and on again (LCDC bit 5) and resumes at the same window coordinates.
+    windowStartIn(x0, x1) {
+        const wx = this.wx;
+        if (!(this.lcdc & 0x20) || wx > 166 || !this.windowEnableLatch) return x1;
+        const start = wx < 7 ? 0 : wx - 7;
+        if (start >= x1) return x1;
+        if (start < x0) {
+            if (!this.winTriggered) return x1; // enabled after WX was passed: not this line
+            return x0;
+        }
+        this.winTriggered = true;
+        return start;
+    }
+
+    renderBackground(x0 = 0, x1 = 160, winStart = this.windowStartIn(x0, x1)) {
+        const mmu = this.mmu;
+        const vram = mmu.vram;
+        const cgb = !!mmu.cgbMode;
+        const lcdc = this.lcdc;
+        const y = this.ly;
+        const out = this.pix32;
+        const lineBase = y * 160;
+        const bgIdx = this.bgIdx;
+        const bgPrio = this.bgPrio;
+        const wx = this.wx;
+        const winY = this.windowLine;
+
+        // DMG with BG/window disabled: blank of shade 0
+        if (!cgb && !(lcdc & 0x01)) {
+            out.fill(this.colors32[0], lineBase + x0, lineBase + x1);
+            bgIdx.fill(0, x0, x1);
+            bgPrio.fill(0, x0, x1);
+            return;
+        }
+
+        const pal32 = cgb ? this.cgbBg32 : this.dmgBg32;
+        const signed = !(lcdc & 0x10);
+
+        // Segment 1: background [x0, winStart); Segment 2: window [winStart, x1)
+        for (let seg = 0; seg < 2; seg++) {
+            let x, xe, coordX0, mapBase, rowOff, fineY;
+            if (seg === 0) {
+                x = x0; xe = winStart;
+                coordX0 = this.scx;
+                mapBase = (lcdc & 0x08) ? 0x1C00 : 0x1800;
+                const yy = y + this.scy;
+                rowOff = ((yy >> 3) & 0x1F) << 5;
+                fineY = yy & 7;
+            } else {
+                x = winStart; xe = x1;
+                coordX0 = 7 - wx;
+                mapBase = (lcdc & 0x40) ? 0x1C00 : 0x1800;
+                rowOff = ((winY >> 3) & 0x1F) << 5;
+                fineY = winY & 7;
+            }
+
+            while (x < xe) {
+                const cx = coordX0 + x;
+                const fx = cx & 7;
+                let n = 8 - fx;
+                if (n > xe - x) n = xe - x;
+                const mapOff = mapBase + rowOff + ((cx >> 3) & 0x1F);
+                let tileId = vram[mapOff];
+                let ty = fineY, bankOff = 0, palBase = 0, xFlip = false, prio = 0;
+                if (cgb) {
+                    const attr = vram[mapOff + 0x2000];
+                    palBase = (attr & 7) << 2;
+                    bankOff = (attr & 0x08) ? 0x2000 : 0;
+                    xFlip = (attr & 0x20) !== 0;
+                    if (attr & 0x40) ty = 7 - ty;
+                    prio = (attr & 0x80) ? 1 : 0;
+                }
+                if (signed && tileId > 127) tileId -= 256;
+                const tOff = (signed ? 0x1000 : 0) + tileId * 16 + ty * 2 + bankOff;
+                const b1 = vram[tOff];
+                const b2 = vram[tOff + 1];
+                for (let i = 0; i < n; i++) {
+                    const bit = xFlip ? (fx + i) : (7 - fx - i);
+                    const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+                    bgIdx[x] = col;
+                    bgPrio[x] = prio;
+                    out[lineBase + x] = pal32[palBase + col];
+                    x++;
+                }
+            }
+        }
+    }
+
+    // Objects selected by scanSprites(), clipped to pixels [x0, x1). Tile number, attributes
+    // and tile data are read now (current OAM/VRAM/palettes); LCDC bit 1 is checked per range.
+    renderSprites(x0 = 0, x1 = 160) {
+        const lcdc = this.lcdc;
+        const count = this.spCount;
+        if (!(lcdc & 0x02) || count === 0) return;
+
+        const mmu = this.mmu;
+        const oam = mmu.oam;
+        const vram = mmu.vram;
+        const cgb = !!mmu.cgbMode;
+        const h16 = this.spH16;
+        const height = h16 ? 16 : 8;
+        const spO = this.spO, spX = this.spX, spRow = this.spRow, order = this.spOrder;
+
+        // Resolve per pixel: first sprite in priority order with an opaque pixel wins,
+        // then BG priority is applied to that winner only. sprDone is cleared per line.
+        const out = this.pix32;
+        const lineBase = this.ly * 160;
+        const bgIdx = this.bgIdx, bgPrio = this.bgPrio, done = this.sprDone;
+        const masterPrio = cgb && !(lcdc & 0x01); // CGB: BG loses all priority
+        const obj32 = cgb ? this.cgbObj32 : this.dmgObj32;
+
+        for (let k = 0; k < count; k++) {
+            const s = order[k];
+            const sx0 = spX[s];
+            if (sx0 >= x1 || sx0 + 8 <= x0) continue;
+            const o = spO[s];
+            const attr = oam[o + 3];
+            let py = spRow[s];
+            if (attr & 0x40) py = height - 1 - py;
+            let t = oam[o + 2];
+            if (h16) t &= 0xFE;
+            if (py >= 8) { py -= 8; t += 1; }
+            const addr = ((cgb && (attr & 0x08)) ? 0x2000 : 0) + t * 16 + py * 2;
+            const b1 = vram[addr], b2 = vram[addr + 1];
+            const xFlip = (attr & 0x20) !== 0;
+            const behind = (attr & 0x80) !== 0;
+            const palBase = cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0);
+            const pe = x1 - sx0 < 8 ? x1 - sx0 : 8;
+            for (let px = x0 > sx0 ? x0 - sx0 : 0; px < pe; px++) {
+                const sx = sx0 + px;
+                if (done[sx]) continue;
+                const bit = xFlip ? px : (7 - px);
+                const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
+                if (col === 0) continue;
+                done[sx] = 1;
+                if (!masterPrio && bgIdx[sx] !== 0 && (bgPrio[sx] || behind)) continue;
+                out[lineBase + sx] = obj32[palBase + col];
+            }
+        }
+    }
+
+    renderFrame() {
+        if (!this.ctx) return;
+        // SGB / colour: with an SGB border the SGB draws the 256x224 picture itself
+        if (this.sgbOut && this.sgbOut.borderShown) this.sgbOut.present(this.ctx);
+        else this.ctx.putImageData(this.frameBuffer, 0, 0);
+    }
+
+    // ---- Save states ----------------------------------------------------
+
+    save() {
+        return {
+            lcdc: this.lcdc,
+            stat: this.stat,
+            scy: this.scy,
+            scx: this.scx,
+            ly: this.ly,
+            lyc: this.lyc,
+            bgp: this.bgp,
+            obp0: this.obp0,
+            obp1: this.obp1,
+            wy: this.wy,
+            wx: this.wx,
+            cgbBgPal: Array.from(this.cgbBgPal),
+            cgbObjPal: Array.from(this.cgbObjPal),
+            bgpi: this.bgpi,
+            obpi: this.obpi,
+            mode: this.mode,
+            cycles: this.cycles,
+            frameComplete: this.frameComplete,
+            statLine: this.statLine,
+            earlyOamIrq: this.earlyOamIrq,
+            hblankExtra: this.hblankExtra,
+            windowLine: this.windowLine,
+            windowEnableLatch: this.windowEnableLatch,
+            sgbMask: this.sgbMask,
+            sgbFreezeFrames: this.sgbFreezeFrames,
+            sgbColorEnabled: this.sgbColorEnabled,
+            sgbPal: Array.from(this.sgbPal),
+            sgbPalettesLoaded: this.sgbPalettesLoaded,
+            sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
+            // incremental line state (absent in older states). Accurate mode in mode 3: the
+            // length the line will have if nothing changes, so a 'fast' PPU can resume it.
+            mode3Len: (this.accuracy !== 'fast' && this.mode === 3 && (this.lcdc & 0x80) && this.lm.slow)
+                ? this.predictMode3Len() : this.mode3Len,
+            accuracy: this.accuracy,
+            scanIdx: this.scanIdx,
+            lineScx7: this.lineScx7,
+            selGlitch: this.selGlitch,
+            hdmaDue: this.hdmaDue,
+            lm: this.lm.slow ? this.saveLineModel() : null,
+            linePending: this.linePending,
+            winTriggered: this.winTriggered,
+            lyWrapped: this.lyWrapped,
+            lcdOnLine: this.lcdOnLine,
+            cgbRevision: this.cgbRevision,
+            halfT: this.halfT,
+            stallLock: this.stallLock,
+            lineBlack: this.lineBlack,
+            spH16: this.spH16,
+            spO: Array.from(this.spO.subarray(0, this.spCount)),
+            spX: Array.from(this.spX.subarray(0, this.spCount)),
+            spRow: Array.from(this.spRow.subarray(0, this.spCount)),
+            spOrder: Array.from(this.spOrder.subarray(0, this.spCount)),
+            // pixels of a partly drawn line (not otherwise part of the state)
+            linePixels: (this.lm.slow && this.lm.lx > 0 && this.ly < 144)
+                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + Math.min(160, this.lm.lx))) : null
+        };
+    }
+
+    saveLineModel() {
+        const out = {};
+        for (const [k, v] of Object.entries(this.lm)) out[k] = ArrayBuffer.isView(v) ? Array.from(v) : v;
+        return out;
+    }
+
+    loadLineModel(data) {
+        const m = this.lm;
+        m.slow = false;
+        m.oCol.fill(0);
+        if (!data || typeof data !== 'object' || !this.inPx()) return;
+        for (const [k, v] of Object.entries(m)) {
+            if (!(k in data)) continue;
+            if (ArrayBuffer.isView(v)) { if (Array.isArray(data[k])) v.set(data[k].slice(0, v.length)); }
+            else if (typeof data[k] === typeof v) m[k] = data[k];
+        }
+    }
+
+    load(data) {
+        if (!data) return;
+        this.lcdc = data.lcdc ?? 0;
+        this.stat = data.stat ?? 0;
+        this.scy = data.scy ?? 0;
+        this.scx = data.scx ?? 0;
+        this.ly = data.ly ?? 0;
+        this.lyc = data.lyc ?? 0;
+        this.bgp = data.bgp ?? 0;
+        this.obp0 = data.obp0 ?? 0;
+        this.obp1 = data.obp1 ?? 0;
+        this.wy = data.wy ?? 0;
+        this.wx = data.wx ?? 0;
+        if (data.cgbBgPal) this.cgbBgPal.set(data.cgbBgPal.slice(0, 64));
+        if (data.cgbObjPal) this.cgbObjPal.set(data.cgbObjPal.slice(0, 64));
+        this.bgpi = data.bgpi ?? 0;
+        this.obpi = data.obpi ?? 0;
+        this.mode = data.mode ?? 2;
+        this.cycles = data.cycles ?? 0;
+        this.frameComplete = !!data.frameComplete;
+        this.earlyOamIrq = !!data.earlyOamIrq; // absent in older states
+        this.hblankExtra = data.hblankExtra === LINE0_EARLY ? LINE0_EARLY : 0; // absent in older states
+        this.windowLine = data.windowLine || 0;
+        this.windowEnableLatch = !!data.windowEnableLatch;
+        this.sgbMask = data.sgbMask || 0;
+        this.sgbFreezeFrames = data.sgbFreezeFrames || 0;
+        this.sgbColorEnabled = !!data.sgbColorEnabled;
+        this.sgbPal.fill(0);
+        if (data.sgbPal) this.sgbPal.set(data.sgbPal.slice(0, 16));
+        this.sgbPalettes.fill(0);
+        this.sgbPalettesLoaded = !!(data.sgbPalettesLoaded && data.sgbPalettes);
+        if (this.sgbPalettesLoaded) this.sgbPalettes.set(data.sgbPalettes.slice(0, 2048));
+
+        this.rebuildAllPalettes();
+
+        this.lyWrapped = !!data.lyWrapped;
+        this.lcdOnLine = !!data.lcdOnLine;
+        this.cgbRevision = data.cgbRevision === 'C' ? 'C' : 'D'; // absent in older states
+        this.halfT = data.halfT === 1 ? 1 : 0; // absent in older states
+        this.stallLock = data.stallLock === 1 || data.stallLock === 2 ? data.stallLock : 0;
+        this.lineBlack = !!data.lineBlack;
+        // absent in older states: their lines were completed when mode 3 ended
+        this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
+        this.selGlitch = 0;
+        this.hdmaDue = !!data.hdmaDue && this.mode === 0;
+        if (typeof data.mode3Len === 'number') {
+            this.mode3Len = data.mode3Len;
+            this.lineScx7 = data.lineScx7 || 0;
+            this.selGlitch = (data.selGlitch || 0) & 0xFF;
+            this.winTriggered = !!data.winTriggered;
+            this.spH16 = !!data.spH16;
+            const n = Math.min(10, (data.spO && data.spO.length) || 0);
+            this.spCount = n;
+            if (n) {
+                this.spO.set(data.spO.slice(0, n));
+                this.spX.set(data.spX.slice(0, n));
+                this.spRow.set(data.spRow.slice(0, n));
+                this.spOrder.set(data.spOrder.slice(0, n));
+            }
+            this.sprDone.fill(0);
+            // Line model of a line with mid-mode-3 writes (states without it - including
+            // older ones split by the previous renderer - redraw the line when mode 3 ends).
+            this.loadLineModel(data.lm);
+            const drawn = this.lm.slow ? Math.min(160, Math.max(0, this.lm.lx)) : 0;
+            if (drawn > 0 && Array.isArray(data.linePixels) && this.ly < 144) {
+                this.pix32.set(data.linePixels.slice(0, drawn), this.ly * 160);
+            }
+        } else {
+            // Old state: it was timed with the fixed 172/204 split; finish this line that way.
+            this.mode3Len = MODE3_MIN;
+            this.lm.slow = false;
+            this.lineScx7 = this.scx & 7;
+            this.winTriggered = false;
+            this.spCount = 0;
+            if (this.mode === 3 && this.ly < 144) this.scanSprites();
+        }
+        // Accurate mode's OAM scan position (absent in older and in fast-mode states: a scan
+        // in progress starts over; spO.. then hold the previous line's objects).
+        if (typeof data.scanIdx === 'number' && (data.accuracy !== 'fast' || this.accuracy === 'fast' || this.mode !== 2)) {
+            this.scanIdx = Math.max(0, Math.min(40, data.scanIdx | 0));
+        } else if (this.mode === 2) {
+            this.scanIdx = 0;
+            this.spCount = 0;
+        } else {
+            this.scanIdx = 40;
+        }
+        // Accurate mode: a line in pixel transfer without a line model (state made by the fast
+        // renderer) is replayed by the model from its first dot.
+        if (this.accuracy !== 'fast' && (this.lcdc & 0x80) && this.inPx() && !this.lm.slow && this.ly < 144) {
+            this.beginSlow();
+            this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
+        }
+
+        // Restore STAT line state without raising a spurious interrupt
+        if (typeof data.statLine === 'boolean') this.statLine = data.statLine;
+        else this.updateStatLine(false);
+    }
+}
+
+return { DEFAULT_DMG_COLORS, COLOR_CORRECTION_MODES, colorLut, VARIABLE_MODE3, NO_PRE, PPU };
 })();
 
 // ---- js/cpu.js ----
@@ -705,7 +2913,8 @@ __modules["cpu"] = (function () {
 // half dot of CGB double speed itself) and can be brought to a T-cycle other than the
 // M-cycle edge: a write to a PPU register reaches the PPU at that register's phase
 // (PPU.writePhase: -2..+1 T-cycles around T_WRITE, from SameBoy's cycle_write conflict
-// maps) and a write to IF one T-cycle after the edge (IF_WRITE_PHASE). Timer, serial, APU
+// maps; STAT and LCDC writes that SameBoy does in two steps first put an intermediate value at
+// PPU.prePhase) and a write to IF one T-cycle after the edge (IF_WRITE_PHASE). Timer, serial, APU
 // and OAM DMA stay on the edge; the PPU's offset from them (ppuLag) is closed by the next
 // advance - at the latest at the end of the instruction - so IF & IE are always sampled at
 // T_IRQ with every component at the same T-cycle, and a PPU request raised at or before
@@ -722,6 +2931,8 @@ __modules["cpu"] = (function () {
 //  - Without a bus (unit tests with a mock MMU) nothing is advanced: the
 //    caller steps the peripherals by the returned cycles, as before, and all
 //    accesses of an instruction are seen at its start.
+
+const { NO_PRE } = __modules["ppu"];
 
 const FZ = 0x80; // Zero
 const FN = 0x40; // Subtract
@@ -791,6 +3002,11 @@ class CPU {
         // State
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
+
+        // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
+        // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
+        // A hardware property like ppu.cgbRevision: kept across reset(), saved in states.
+        this.gbaMode = false;
     }
 
     // Let the CPU drive the rest of the machine (see the header comment).
@@ -814,17 +3030,57 @@ class CPU {
 
     // isCGB: CGB hardware. cgbFeatures: the cartridge unlocked CGB mode; otherwise the CGB boot
     // ROM leaves the console in DMG compatibility mode (different DE/HL).
+    // gbaMode (CGB hardware only): the AGB boot ROM ends with an extra INC B (Pan Docs "Power Up
+    // Sequence", CPU registers): B is one more than on the CGB and the flags are those of that
+    // INC: CGB mode A=11 F=00 B=01; DMG mode B=01 (B=00 + 1; the CGB's licensee title checksum
+    // case is not modelled, as for the CGB) with Z=0 H=0 N=0 C=0, so F=00.
+    //
+    // Cold start (mmu.bootRomActive, a user-supplied boot ROM: see MMU.startBoot): the machine is
+    // in true power-on state, PC=0 with every register 0, and the hardware model is the boot
+    // ROM's (mmu.bootRomKind), whatever the arguments say. A CGB boot ROM starts in CGB mode for
+    // a CGB cartridge and in DMG compatibility for a DMG-only one (what its KEY0 write selects;
+    // see IO.bootLocked for the latch when FF50 is written).
     reset(isCGB = false, cgbFeatures = isCGB) {
+        const mmu = this.mmu;
+        const headerCgb = () => {
+            const r = mmu.rom, c = r && r.length > 0x143 ? r[0x143] : 0;
+            return c === 0x80 || c === 0xC0;
+        };
+        if (mmu.bootRomActive && mmu.bootRomKind) {
+            const cgb = mmu.bootRomKind === 'cgb';
+            mmu.cgbHardware = cgb;
+            mmu.cgbMode = cgb && headerCgb();
+            mmu.bootHwForced = true;
+            this.a = this.f = this.b = this.c = this.d = this.e = this.h = this.l = 0;
+            this.sp = 0;
+            this.pc = 0;
+            this.ticks = 0;
+            this.pend = -LOOKAHEAD;
+            this.flushed = 0;
+            this.apuPend = 0;
+            this.ppuLag = 0;
+            this.ime = false;
+            this.special = 0;
+            console.log(`CPU Reset (cold start, ${mmu.bootRomKind} boot ROM)`);
+            return;
+        }
+        if (mmu.bootHwForced) { // the boot ROM was removed after a cold start: back to the cartridge's own model
+            mmu.bootHwForced = false;
+            mmu.cgbMode = headerCgb();
+            mmu.cgbHardware = mmu.cgbMode;
+            isCGB = mmu.cgbHardware; cgbFeatures = mmu.cgbMode;
+        }
+        const agb = isCGB && this.gbaMode;
         if (isCGB && !cgbFeatures) {
             this.a = 0x11;
-            this.f = 0x80;
-            this.b = 0x00; this.c = 0x00;
+            this.f = agb ? 0x00 : 0x80;
+            this.b = agb ? 0x01 : 0x00; this.c = 0x00;
             this.d = 0x00; this.e = 0x08;
             this.h = 0x00; this.l = 0x7C;
         } else if (isCGB) {
             this.a = 0x11;
-            this.f = 0x80;
-            this.b = 0x00; this.c = 0x00;
+            this.f = agb ? 0x00 : 0x80;
+            this.b = agb ? 0x01 : 0x00; this.c = 0x00;
             this.d = 0xFF; this.e = 0x56;
             this.h = 0x00; this.l = 0x0D;
         } else {
@@ -1006,8 +3262,17 @@ class CPU {
             // PPU registers: the PPU sees the write at its own phase (PPU.writePhase). IF: the
             // CPU's write lands one T-cycle after the M-cycle edge (SameBoy GB_CONFLICT_WRITE_CPU
             // for IF on every model), so a PPU request raised in that T-cycle is overwritten.
-            const d = ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) && this.ppu !== null
-                ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE : 0);
+            const ppuReg = ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) && this.ppu !== null;
+            const d = ppuReg ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE : 0);
+            // Two-step writes (STAT, LCDC; PPU.prePhase): a first value reaches the PPU at its own
+            // T-cycle, then the written value at `d`.
+            if (ppuReg && addr <= 0xFF41 && !mmu.dmaActive) {
+                const p = this.ppu.prePhase(addr, val);
+                if (p !== NO_PRE) {
+                    if (this.bus !== null) this.syncPpu(p);
+                    this.ppu.preWrite(addr, val);
+                }
+            }
             if (d !== 0 && this.bus !== null) this.syncPpu(d);
             else this.sync();
             if (addr >= 0xFF10 && addr < 0xFF40) this.flushApu();
@@ -1798,7 +4063,8 @@ class CPU {
             halted: this.halted,
             eiPending: this.eiPending,
             haltBug: this.haltBug,
-            locked: this.locked
+            locked: this.locked,
+            gbaMode: this.gbaMode
         };
     }
 
@@ -1820,6 +4086,7 @@ class CPU {
         this.eiPending = !!data.eiPending;
         this.haltBug = !!data.haltBug;
         this.locked = !!data.locked;
+        this.gbaMode = !!data.gbaMode; // absent in older states: CGB
     }
 }
 
@@ -1828,9 +4095,19 @@ return { SPEED_SWITCH_T, CPU };
 
 // ---- js/mmu.js ----
 __modules["mmu"] = (function () {
-// Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3/MBC5 in the MMU; MBC7, HuC1,
-// HuC-3, Pocket Camera and MMM01 as mapper objects at the end of this file), VRAM/WRAM
-// banking, IO dispatch, OAM DMA, CGB HDMA, battery saves, savestates.
+// Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3(+MBC30)/MBC5(+rumble) in the
+// MMU; MBC6, MBC7, TAMA5, HuC1, HuC-3, Pocket Camera and MMM01 as mapper objects at the end of
+// this file), VRAM/WRAM banking, IO dispatch, OAM DMA, CGB HDMA, boot ROM overlay, infrared
+// port (FF56 + cartridge IR), battery saves (own and common .sav layouts), savestates.
+//
+// Host-facing API (all DOM-free; hooks are non-enumerable so they are not savestate fields):
+//   loadBootRom(bytes) / startBoot() / bootRomActive / hasBootRom / bootRomKind   boot ROM
+//   irOut(cb) / irIn(lightOn)                                                     infrared
+//   onRumble(cb)                                                                  MBC5 rumble
+//   exportSave() / importSave(bytes) -> {ok, reason}                              common .sav
+//   exportBatteryRam() / importBatteryRam(bytes)                                  own persistence
+//   cheatWrite(addr, value, bank)                                                 GameShark
+//   setTilt(x, y), cameraSource                                                   MBC7 / camera
 
 // ---- OAM DMA buses (see MMU.dmaBusAddr) ----
 const BUS_MAIN = 0; // DMG: cartridge and WRAM; CGB: cartridge only
@@ -1876,9 +4153,18 @@ function copyInto(dst, src) {
     dst.set(src.length > dst.length ? src.subarray(0, dst.length) : src);
 }
 
-const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0x1E, 0x22, 0xFC, 0xFE, 0xFF]);
+// 0x20 (MBC6: SRAM + flash) and 0xFD (TAMA5: RAM + clock) have no battery flag in the header
+// but always keep their data.
+const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0x1E, 0x20, 0x22, 0xFC, 0xFD, 0xFE, 0xFF]);
 const RAM_SIZES = [0, 2048, 8192, 32768, 131072, 65536];
-const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp
+const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp (own persistence format)
+const RTC_STD_44 = 44;   // common .sav trailer: 10 x u32 (live S M H DL DH, latched S M H DL DH) + u32 unix time
+const RTC_STD_48 = 48;   // same with a u64 unix time (BGB / SameBoy / mGBA / VBA-M)
+
+/** Define a non-enumerable field: host-side hooks and derived values are not savestate state. */
+function hidden(o, key, value) {
+    Object.defineProperty(o, key, { value, writable: true, enumerable: false, configurable: true });
+}
 
 // MBC1M multicart detection: 1 MiB ROM whose bank 0x10 carries its own header logo.
 function isMbc1Multicart(rom) {
@@ -1898,6 +4184,20 @@ class MMU {
         // the ROM image, header parsing and savestates never see it. Non-enumerable so the
         // "every field is saved" guard in tests/savestate.test.mjs does not count it as state.
         Object.defineProperty(this, 'cheats', { value: null, writable: true, enumerable: false, configurable: true });
+        // Boot ROM (see loadBootRom): bytes or null, 'dmg' | 'cgb' | null. The overlay is on while
+        // bootRomActive (saved) is true; a write of a non-zero value to FF50 turns it off.
+        hidden(this, 'bootRom', null);
+        hidden(this, 'bootRomKind', null);
+        this.bootRomActive = false;
+        // Infrared (see irOut/irIn): host callback, light seen by the sensor, last emitted LED state.
+        hidden(this, 'irCb', null);
+        hidden(this, 'irLight', false);
+        hidden(this, 'irLedOut', false);
+        // MBC5 rumble (see onRumble) and MBC30 (MBC3 with 8 RAM banks / 256 ROM banks): from the header.
+        hidden(this, 'rumbleCb', null);
+        hidden(this, 'rumbleOn', false);
+        hidden(this, 'hasRumble', false);
+        hidden(this, 'mbc30', false);
         this.romBankCount = 1;
         this.romBankMask = 0;      // bankCount-1 when power of two, else -1
         this.romBank = 1;          // effective switchable ROM bank number (unwrapped)
@@ -2008,6 +4308,7 @@ class MMU {
 
         this.hasBattery = BATTERY_TYPES.has(type);
         this.hasRtc = type === 0x0F || type === 0x10;
+        this.hasRumble = type >= 0x1C && type <= 0x1E; // MBC5+RUMBLE: bit 3 of the RAM bank register
         // MBC1M multicart (1 MiB, a second Nintendo logo at the start of bank 0x10): the
         // board wires only 4 bits of the low bank register, and the 2-bit register is bits 4-5.
         this.mbc1Shift = (this.mbcType === 1 && isMbc1Multicart(this.rom)) ? 4 : 5;
@@ -2027,9 +4328,28 @@ class MMU {
         if (this.mapper) ramSize = this.mapper.ramSize(ramSize);
         this.ramSizeExpected = ramSize;
         this.eram = new Uint8Array(ramSize);
+        // MBC30 (Pocket Monsters Crystal): MBC3 wired for 256 ROM banks and 8 RAM banks
+        this.mbc30 = this.mbcType === 3 && (this.romBankCount > 128 || ramSize > 32768);
         if (this.mapper) this.mapper.reset();
 
-        // Banking state
+        this.rtc.fill(0);
+        this.rtcLatched.fill(0);
+        this.rtcLast = this.now();
+        this.rtcSub = 0;
+        this.ramDirty = false;
+        this.powerOnState();
+        // Without a boot ROM the machine starts at 0100 in the state the boot ROM leaves behind:
+        // IF reads E1 (VBlank request pending). With one, everything is power-on (startBoot()).
+        this.bootRomActive = this.bootRom !== null;
+        this.io[0x0F] = this.bootRomActive ? 0x00 : 0x01;
+
+        if (this.verbose) {
+            console.log(`Loading ROM size: ${romData.length} bytes, CGB: ${this.cgbMode}, MBC: ${this.mbcType} (Type 0x${type.toString(16)}), RAM: ${ramSize}, battery: ${this.hasBattery}`);
+        }
+    }
+
+    /** Power-on values of the mapper registers and all memory except ROM, cartridge RAM and the RTC. */
+    powerOnState() {
         this.ramEnabled = false;
         this.ramBank = 0;
         this.bankingMode = 0;
@@ -2038,12 +4358,9 @@ class MMU {
         this.mbc2Bank = 1;
         this.romBank = 1;
         this.rtcReg = -1;
-        this.rtc.fill(0);
-        this.rtcLatched.fill(0);
         this.rtcLatchState = 0xFF;
-        this.rtcLast = this.now();
-        this.rtcSub = 0;
-        this.ramDirty = false;
+        if (this.mapper) this.mapper.load(undefined);
+        this.setRumble(false);
 
         // Clear memory to prevent artifacts from previous games
         this.vram.fill(0);
@@ -2051,7 +4368,6 @@ class MMU {
         this.wram.fill(0);
         this.hram.fill(0);
         this.io.fill(0);
-        this.io[0x0F] = 0x01; // the boot ROM leaves the VBlank request pending (IF reads E1)
 
         this.vramBank = 0;
         this.vbk = 0;
@@ -2072,10 +4388,55 @@ class MMU {
         this.resetDma();
 
         this.updateBanks();
+        this.irLedRecompute();
+    }
 
-        if (this.verbose) {
-            console.log(`Loading ROM size: ${romData.length} bytes, CGB: ${this.cgbMode}, MBC: ${this.mbcType} (Type 0x${type.toString(16)}), RAM: ${ramSize}, battery: ${this.hasBattery}`);
+    // ------------------------------------------------------------------
+    // Boot ROM
+    // ------------------------------------------------------------------
+    // The boot ROM is mapped over the cartridge until a non-zero write to FF50: a 256 byte DMG
+    // image covers 0000-00FF; a 2304 byte CGB image covers 0000-00FF and 0200-08FF (the
+    // cartridge header at 0100-01FF stays visible, the boot ROM reads it). No boot ROM is
+    // shipped; the host loads one the user supplies.
+
+    get hasBootRom() { return this.bootRom !== null; }
+
+    /**
+     * Install a boot ROM image (Uint8Array / ArrayBuffer / array), or null to remove it.
+     * 256 bytes = DMG/MGB/SGB, 2304 bytes = CGB/AGB. Returns { ok, kind?, reason? }.
+     * Takes effect at the next loadRom() or startBoot() (it does not touch a running game).
+     */
+    loadBootRom(bytes) {
+        if (bytes === null || bytes === undefined) {
+            this.bootRom = null; this.bootRomKind = null; this.bootRomActive = false;
+            return { ok: true, kind: null };
         }
+        const u8 = bytes instanceof Uint8Array ? bytes : (bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes));
+        if (u8.length !== 256 && u8.length !== 2304) {
+            return { ok: false, reason: 'Boot ROM must be 256 bytes (DMG) or 2304 bytes (CGB), got ' + u8.length };
+        }
+        this.bootRom = u8.slice();
+        this.bootRomKind = u8.length === 256 ? 'dmg' : 'cgb';
+        return { ok: true, kind: this.bootRomKind };
+    }
+
+    /**
+     * Cold start for the reset path: when a boot ROM is installed, map it over the cartridge and
+     * put the MMU in power-on state (mapper registers, WRAM/VRAM/OAM/HRAM, all IO and IF = 0,
+     * HDMA/DMA idle; cartridge RAM and the RTC are kept). Returns true when the machine must
+     * now start at PC=0 in power-on state (see bootRomActive); false = classic post-boot start.
+     */
+    startBoot() {
+        if (this.bootRom === null) { this.bootRomActive = false; return false; }
+        this.powerOnState();
+        this.bootRomActive = true;
+        return true;
+    }
+
+    /** Byte of the boot ROM visible at addr (< 0x4000), or -1 when the cartridge shows through. */
+    bootByte(addr) {
+        const b = this.bootRom;
+        return (addr < 0x100 || (addr >= 0x200 && addr < b.length)) ? b[addr] : -1;
     }
 
     // ------------------------------------------------------------------
@@ -2110,6 +4471,9 @@ class MMU {
         }
         this.romBank0Offset = this.wrapRomBank(bank0) * 16384;
         this.romBankOffset = this.wrapRomBank(this.romBank) * 16384 - 0x4000;
+        // mappers whose 4000-7FFF windows are not one 16 KiB bank (MBC6) supply the offset of
+        // the contiguous case, or one that points outside the ROM so reads take readRom()
+        if (this.mapper !== null && this.mapper.romOffset !== undefined) this.romBankOffset = this.mapper.romOffset();
 
         // External RAM geometry
         const size = this.eram.length;
@@ -2125,7 +4489,8 @@ class MMU {
             this.ramOffset = 0;
         } else {
             this.rtcReg = -1;
-            this.ramOffset = ramBanks > 0 ? (this.ramBank % ramBanks) * 8192 : 0;
+            const rb = this.hasRumble ? this.ramBank & 7 : this.ramBank; // bit 3 drives the motor
+            this.ramOffset = ramBanks > 0 ? (rb % ramBanks) * 8192 : 0;
         }
 
         this.vramOffset = this.vramBank * 8192 - 0x8000;
@@ -2137,14 +4502,16 @@ class MMU {
     // ------------------------------------------------------------------
     readByte(addr) {
         if (addr < 0x4000) {
+            if (this.bootRomActive) { const b = this.bootByte(addr); if (b >= 0) return b; }
             const v = this.rom[this.romBank0Offset + addr];
             if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
             return v === undefined ? 0xFF : v;
         }
         if (addr < 0x8000) {
             const v = this.rom[this.romBankOffset + addr];
-            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
-            return v === undefined ? 0xFF : v;
+            if (v === undefined) return this.romMiss(addr);
+            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v);
+            return v;
         }
         if (addr < 0xA000) {
             if (this.ppuBlocks && this.ppu.vramBlocked()) return 0xFF;
@@ -2169,6 +4536,13 @@ class MMU {
         if (addr < 0xFFFF) return this.hram[addr - 0xFF80];
         if (addr === 0xFFFF) return this.ie;
         return 0;
+    }
+
+    /** 4000-7FFF read that fell outside the ROM image: open bus, or a mapper window (MBC6 flash). */
+    romMiss(addr) {
+        const m = this.mapper;
+        const v = m !== null && m.readRom !== undefined ? m.readRom(addr) : 0xFF;
+        return this.cheats !== null && this.cheats.hasRomPatches ? this.cheats.romPatch(addr, v) : v;
     }
 
     readExtRam(addr) {
@@ -2213,7 +4587,12 @@ class MMU {
             case 0xFF4C: case 0xFF4E: case 0xFF50: case 0xFF71:
                 return 0xFF;
             // CGB-only registers (all read FF on DMG)
-            case 0xFF56: return this.cgbMode ? ((this.io[0x56] & 0xC1) | 0x3E) : 0xFF; // RP: no IR light
+            case 0xFF56: { // RP: bit 1 = 0 while the sensor sees light (needs read enable 3 in bits 6-7)
+                if (!this.cgbMode) return 0xFF;
+                const v = this.io[0x56];
+                const seen = (v & 0xC0) === 0xC0 && (this.irLight || (v & 1) !== 0); // own LED is seen too
+                return (v & 0xC1) | (seen ? 0x3C : 0x3E);
+            }
             case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
             case 0xFF74: return this.cgbMode ? this.io[0x74] : 0xFF; // only accessible in CGB mode
             case 0xFF75: return this.cgbHardware ? (this.io[0x75] | 0x8F) : 0xFF;
@@ -2274,6 +4653,11 @@ class MMU {
 
     writeIO(addr, val) {
         if (addr === 0xFF46) { this.startOamDma(val); return; }
+        if (addr === 0xFF50) { if (val !== 0 && this.bootRomActive) { this.bootRomActive = false; if (this.ioHandler) this.ioHandler.bootLocked(this.io[0x4C]); } this.io[0x50] = val; return; }
+        if (addr === 0xFF56) { // RP infrared port (CGB mode only)
+            if (this.cgbMode) { this.io[0x56] = val & 0xC1; this.irLedRecompute(); }
+            return;
+        }
 
         if (this.cgbHardware) {
             switch (addr) {
@@ -2346,10 +4730,10 @@ class MMU {
                 if (addr < 0x2000) {
                     this.ramEnabled = (val & 0x0F) === 0x0A;
                 } else if (addr < 0x4000) {
-                    this.romBank = (val & 0x7F) || 1;
+                    this.romBank = (val & (this.mbc30 ? 0xFF : 0x7F)) || 1;
                     this.updateBanks();
                 } else if (addr < 0x6000) {
-                    if (val <= 0x03 || (val >= 0x08 && val <= 0x0C)) {
+                    if (val <= (this.mbc30 ? 0x07 : 0x03) || (val >= 0x08 && val <= 0x0C)) {
                         this.ramBank = val;
                         this.updateBanks();
                     }
@@ -2372,6 +4756,7 @@ class MMU {
                 } else if (addr < 0x6000) {
                     this.ramBank = val & 0x0F;
                     this.updateBanks();
+                    if (this.hasRumble) this.setRumble((val & 8) !== 0);
                 }
                 break;
 
@@ -2379,6 +4764,41 @@ class MMU {
                 if (this.mapper !== null) this.mapper.writeRom(addr, val);
                 break;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Rumble (MBC5+RUMBLE carts, header types 1C-1E): bit 3 of the 4000-5FFF register drives the
+    // motor (the RAM bank then only has 3 bits). Host API: onRumble(cb), cb(motorOn: boolean)
+    // is called whenever the motor state changes (and with false at power-on/loadRom if it was on).
+    // ------------------------------------------------------------------
+    onRumble(cb) { this.rumbleCb = typeof cb === 'function' ? cb : null; }
+
+    setRumble(on) {
+        if (on === this.rumbleOn) return;
+        this.rumbleOn = on;
+        if (this.rumbleCb !== null) this.rumbleCb(on);
+    }
+
+    // ------------------------------------------------------------------
+    // Infrared. Two sources: the CGB port RP (FF56: bit 0 LED, bits 6-7 read enable, bit 1 = 0
+    // while light is seen) and the IR LED of HuC1 / HuC-3 carts (mapper.irLed). Host API:
+    //   irOut(cb)      cb(ledOn: boolean) is called whenever the emitted light changes
+    //                  (LED of the port or of the cartridge, whichever is on).
+    //   irIn(lightOn)  set whether the sensor sees light from outside (another emulator's
+    //                  LED, a remote); read by FF56 bit 1 and by the HuC1 / HuC-3 IR registers.
+    // Two linked emulators: a.irOut(on => b.irIn(on)); b.irOut(on => a.irIn(on)).
+    // Not modelled: the sensor's signal fade and its "dark/ambient/bright" read-enable quirk.
+    // ------------------------------------------------------------------
+    irOut(cb) { this.irCb = typeof cb === 'function' ? cb : null; }
+
+    irIn(lightOn) { this.irLight = !!lightOn; }
+
+    /** Re-evaluate the emitted light after FF56 / mapper / state changes and notify the host. */
+    irLedRecompute() {
+        const on = (this.cgbMode && (this.io[0x56] & 1) !== 0) || (this.mapper !== null && this.mapper.irLed === 1);
+        if (on === this.irLedOut) return;
+        this.irLedOut = on;
+        if (this.irCb !== null) this.irCb(on);
     }
 
     /**
@@ -2488,7 +4908,10 @@ class MMU {
         this.eram.fill(0);
         this.eram.set(u8.subarray(0, n));
         if (this.mapper !== null && this.mapper.importExtra && u8.length > size) this.mapper.importExtra(u8.subarray(size));
-        if (this.hasRtc && u8.length >= size + RTC_TRAILER) {
+        const extra = u8.length - size;
+        if (this.hasRtc && (extra === RTC_STD_44 || extra === RTC_STD_48)) {
+            this.importRtcStd(u8, size, extra);
+        } else if (this.hasRtc && u8.length >= size + RTC_TRAILER) {
             this.rtc.set(u8.subarray(size, size + 5));
             this.rtc[0] &= 63; this.rtc[1] &= 63; this.rtc[2] &= 31; this.rtc[4] &= 0xC1;
             const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -2499,6 +4922,114 @@ class MMU {
             this.rtcLatched.set(this.rtc);
         }
         this.updateBanks();
+    }
+
+    /**
+     * Battery RAM in the layout other emulators share (BGB, SameBoy, mGBA, VBA-M): the RAM, then
+     * for MBC3+TIMER carts a 48 byte clock trailer = 10 little-endian u32 (live S, M, H, DL, DH,
+     * latched S, M, H, DL, DH) and a u64 unix time of the save. Mapper data (HuC-3 clock, TAMA5
+     * RTC in the mGBA layout, MBC6 flash after the SRAM) follows the RAM. null when the game keeps
+     * nothing. (exportBatteryRam() is the compact own format used for browser persistence.)
+     */
+    exportSave() {
+        if (!this.hasBattery) return null;
+        const size = this.eram.length;
+        const extra = this.mapper !== null && this.mapper.exportExtra ? this.mapper.exportExtra(true) : null;
+        if (size === 0 && !this.hasRtc && !extra) return null;
+        const xl = extra ? extra.length : 0;
+        const out = new Uint8Array(size + xl + (this.hasRtc ? RTC_STD_48 : 0));
+        out.set(this.eram);
+        if (extra) out.set(extra, size);
+        if (this.hasRtc) {
+            this.rtcSync();
+            const dv = new DataView(out.buffer);
+            const o = size + xl;
+            for (let i = 0; i < 5; i++) {
+                dv.setUint32(o + i * 4, this.rtc[i], true);
+                dv.setUint32(o + 20 + i * 4, this.rtcLatched[i], true);
+            }
+            const ts = Math.max(0, Math.floor((this.rtcLast - this.rtcSub) / 1000)); // when the current second began
+            dv.setUint32(o + 40, ts % 0x100000000, true);
+            dv.setUint32(o + 44, Math.floor(ts / 0x100000000), true);
+        }
+        return out;
+    }
+
+    /**
+     * Load a .sav: exactly the RAM, or RAM + clock trailer of 44 / 48 bytes (MBC3+TIMER; our own
+     * 13 byte trailer is accepted too), or RAM + the mapper data exportSave() writes.
+     * Returns { ok: true, rtc: boolean } or { ok: false, reason }. A rejected file changes nothing.
+     * On success the battery RAM is marked dirty; the host should persist it and reset the game.
+     */
+    importSave(bytes) {
+        if (!this.hasBattery) return { ok: false, reason: 'This game has no battery save' };
+        if (!bytes || bytes.length === undefined) return { ok: false, reason: 'No data' };
+        const u8 = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+        const size = this.eram.length;
+        const extra = u8.length - size;
+        const mapperLens = this.mapper !== null && this.mapper.extraSizes ? this.mapper.extraSizes : [];
+        const rtcLens = this.hasRtc ? [RTC_TRAILER, RTC_STD_44, RTC_STD_48] : [];
+        if (!(extra === 0 || mapperLens.includes(extra) || rtcLens.includes(extra))) {
+            const want = [size, ...mapperLens.map((n) => size + n), ...rtcLens.map((n) => size + n)];
+            return { ok: false, reason: 'Wrong save size: ' + u8.length + ' bytes, expected ' + want.join(' / ') };
+        }
+        if (u8.length === 0) return { ok: true, rtc: false };
+        this.importBatteryRam(u8);
+        this.ramDirty = true;
+        return { ok: true, rtc: rtcLens.includes(extra) };
+    }
+
+    /** Clock of a common-layout save (see exportSave): live and latched registers, unix time. */
+    importRtcStd(u8, size, extra) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const mask = [63, 63, 31, 0xFF, 0xC1];
+        for (let i = 0; i < 5; i++) {
+            this.rtc[i] = dv.getUint32(size + i * 4, true) & mask[i];
+            this.rtcLatched[i] = dv.getUint32(size + 20 + i * 4, true) & mask[i];
+        }
+        let ts = dv.getUint32(size + 40, true);
+        if (extra === RTC_STD_48) ts += dv.getUint32(size + 44, true) * 0x100000000;
+        const now = this.now();
+        this.rtcLast = Number.isFinite(ts) && ts > 0 && ts * 1000 <= now ? ts * 1000 : now;
+        this.rtcSub = 0;
+        this.rtcSync();
+    }
+
+    // ------------------------------------------------------------------
+    // GameShark RAM writes
+    // ------------------------------------------------------------------
+    /**
+     * Write for a GameShark code (01 BB LL HH style: value, address, bank byte): the bank byte
+     * selects the target without touching the game's own banking state.
+     *  - A000-BFFF: external RAM bank `bank` (cartridge RAM is written even while disabled)
+     *  - D000-DFFF: CGB WRAM bank `bank & 7` (0 = 1); DMG: always bank 1
+     *  - everything else, or `bank` undefined: a normal bus write (current banks)
+     * Mapper cartridges without a plain RAM window (MBC7, TAMA5, MBC6) fall back to a bus write.
+     */
+    cheatWrite(addr, value, bank) {
+        addr &= 0xFFFF; value &= 0xFF;
+        if (bank === undefined || bank === null) { this.writeByte(addr, value); return; }
+        if (addr >= 0xA000 && addr < 0xC000) {
+            const m = this.mapper;
+            if (m !== null) {
+                if (m.cheatRam !== undefined) m.cheatRam(addr, value, bank);
+                else this.writeByte(addr, value);
+                return;
+            }
+            const size = this.eram.length;
+            if (size === 0) return;
+            let idx;
+            if (size < 8192) idx = addr & this.ramAddrMask;
+            else idx = ((bank & 0xFF) % (size >> 13)) * 8192 + (addr & 0x1FFF);
+            if (idx < size) { this.eram[idx] = value & this.ramWriteMask; this.ramDirty = true; }
+            return;
+        }
+        if (addr >= 0xD000 && addr < 0xE000) {
+            const b = this.cgbMode ? ((bank & 7) || 1) : 1;
+            this.wram[b * 4096 + addr - 0xD000] = value;
+            return;
+        }
+        this.writeByte(addr, value);
     }
 
     // ------------------------------------------------------------------
@@ -2733,6 +5264,7 @@ class MMU {
             io: u8ToB64(this.io),
             oam: u8ToB64(this.oam),
             ie: this.ie,
+            bootRomActive: this.bootRomActive,
             opri: this.opri,
             cgbMode: this.cgbMode,
             cgbHardware: this.cgbHardware,
@@ -2803,6 +5335,7 @@ class MMU {
         copyInto(this.oam, decodeBytes(data.oam));
 
         this.ie = d(data.ie, 0);
+        this.bootRomActive = !!data.bootRomActive && this.bootRom !== null;
         this.opri = d(data.opri, 0);
         this.cgbMode = !!data.cgbMode;
         this.cgbHardware = data.cgbHardware !== undefined ? !!data.cgbHardware : this.cgbMode;
@@ -2835,6 +5368,8 @@ class MMU {
         this.dmaState = (this.dmaStart > 0 || this.dmaActive || this.hdmaRun) ? 1 : 0;
 
         this.updateBanks();
+        this.setRumble(this.hasRumble && (this.ramBank & 8) !== 0);
+        this.irLedRecompute();
     }
 }
 
@@ -2863,6 +5398,12 @@ function ramIndex(eram, bank, addr) {
     if (size < 8192) return addr & (size - 1);
     const banks = size >> 13;
     return (bank % banks) * 8192 + (addr & 0x1FFF);
+}
+
+/** GameShark write into RAM bank `bank` of a mapper's eram, whatever the game has selected. */
+function cheatRamAt(mmu, bank, addr, val) {
+    const i = ramIndex(mmu.eram, bank, addr);
+    if (i >= 0) { mmu.eram[i] = val; mmu.ramDirty = true; }
 }
 
 // ----------------------------------------------------------------------------
@@ -3038,16 +5579,18 @@ class HuC1 {
     }
 
     readRam(addr) {
-        if (this.irMode) return 0xC0;
+        if (this.irMode) return 0xC0 | (this.mmu.irLight ? 1 : 0); // C1: saw light, C0: dark
         const i = ramIndex(this.mmu.eram, this.ramBank, addr);
         return i < 0 ? 0xFF : this.mmu.eram[i];
     }
 
     writeRam(addr, val) {
-        if (this.irMode) { this.irLed = val & 1; return; }
+        if (this.irMode) { this.irLed = val & 1; this.mmu.irLedRecompute(); return; }
         const i = ramIndex(this.mmu.eram, this.ramBank, addr);
         if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
     }
+
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 7, addr, val); }
 
     save() { return { irMode: this.irMode, irLed: this.irLed, bank: this.bank, ramBank: this.ramBank }; }
     load(d) {
@@ -3074,9 +5617,11 @@ const HUC3_EXTRA = 140; // 128 bytes of nybbles + minutes (2) + days (2) + times
 class HuC3 {
     constructor(mmu) { this.mmu = mmu; this.mem = new Uint8Array(256); this.load(undefined); }
     ramSize(header) { return header; }
+    get extraSizes() { return [HUC3_EXTRA]; }
     reset() { this.load(undefined); }
     bank0() { return 0; }
     romBank() { return this.bank; }
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 0x0F, addr, val); }
 
     writeRom(addr, val) {
         if (addr < 0x2000) this.mode = val & 0x0F;
@@ -3092,7 +5637,7 @@ class HuC3 {
             }
             case 0xC: return 0x80 | (this.cmd << 4) | this.result; // D7 is not connected (reads high)
             case 0xD: return 0xFF;                                  // bit 0: ready
-            case 0xE: return 0xC0;                                  // IR: no light
+            case 0xE: return 0xC0 | (this.mmu.irLight ? 1 : 0);     // IR: bit 0 = light seen
             default: return 0xFF;
         }
     }
@@ -3106,7 +5651,7 @@ class HuC3 {
             }
             case 0xB: this.cmd = (val >> 4) & 7; this.arg = val & 0x0F; break;
             case 0xD: if (!(val & 1)) this.execute(); break;
-            case 0xE: this.irLed = val & 1; break;
+            case 0xE: this.irLed = val & 1; this.mmu.irLedRecompute(); break;
         }
     }
 
@@ -3360,6 +5905,7 @@ function cameraProcess(src, regs) {
 class PocketCamera {
     constructor(mmu) { this.mmu = mmu; this.regs = new Uint8Array(0x36); this.capRegs = new Uint8Array(0x36); this.load(undefined); }
     ramSize(header) { return header || 131072; }
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 0x0F, addr, val); }
     reset() { this.load(undefined); }
     bank0() { return 0; }
     romBank() { return this.bank; }
@@ -3468,6 +6014,7 @@ class PocketCamera {
 class MMM01 {
     constructor(mmu) { this.mmu = mmu; this.load(undefined); }
     ramSize(header) { return header; }
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 0x0F, addr, val); }
     reset() { this.load(undefined); }
 
     lowEff() { // bank 0 of the game (unmasked bits all 0) maps bank 1, like MBC1
@@ -3567,10 +6114,490 @@ function mmm01HeaderBase(rom) {
     return base;
 }
 
+// ----------------------------------------------------------------------------
+// MBC6 (Net de Get: Minigame @ 100). Sources: Pan Docs "MBC6" (registers, flash commands and
+// status bytes, from endrift's GBDev forum thread) and mGBA src/gb/mbc/mbc.c (_GBMBC6: register
+// decoding, ROM/flash window selection, SRAM halves). mGBA does not emulate the flash commands;
+// those follow Pan Docs and the MX29F008 data sheet behaviour it describes.
+//  0000-03FF RAM enable (0A)    0400 RAM bank A (A000-AFFF, 4 KiB banks)   0800 RAM bank B (B000-BFFF)
+//  0C00 flash enable (bit 0)    1000 flash write enable (bit 0)
+//  2000 bank A (4000-5FFF, 8 KiB)  2800 A: 00 = ROM, 08 = flash     3000 bank B (6000-7FFF)  3800 B select
+// The flash (1 MiB, 8 sectors of 128 KiB, plus a hidden 256 byte region) is a command chip at
+// 4000-7FFF: AA@5555, 55@2AAA (chip addresses = bank*8K + offset), then 90 ID, A0 program, 80+AA 55+30/10
+// erase sector / chip, 60+AA 55+04/E0/40/20 hidden erase / hidden program / unprotect / protect sector 0,
+// 77+AA 55+77 read hidden region, F0 exit. Erase and program complete instantly (status reads 80;
+// bit 1 = sector 0 protected). Programming ANDs a 128 byte page that is committed when all 128 bytes
+// were written or when an address is written twice (the "write the last byte again" of Pan Docs).
+// Sector 0 and the hidden region are only writable with flash write enable set (and, for sector 0,
+// not protected by command). Battery data: RAM (default 32 KiB) + the flash (mGBA layout), our own
+// save also keeps the hidden region and the protect flag.
+// ----------------------------------------------------------------------------
+const MBC6_FLASH = 0x100000;
+const MBC6_MISS = -0x40000000; // romBankOffset that is never inside the ROM: reads go to readRom()
+const F_ARRAY = 0, F_ID = 1, F_PROGRAM = 2, F_STATUS = 3, F_HIDDEN = 4, F_PROGRAM_HIDDEN = 5;
+
+class MBC6 {
+    constructor(mmu) {
+        this.mmu = mmu;
+        this.flash = new Uint8Array(MBC6_FLASH).fill(0xFF);
+        this.hiddenRegion = new Uint8Array(256).fill(0xFF);
+        this.page = new Uint8Array(128);
+        this.pageWritten = new Uint8Array(128);
+        this.flashVersion = 0;      // bumped by every flash change (savestate string cache)
+        this.flashCache = null;     // { version, text }
+        this.load(undefined);
+    }
+
+    get extraSizes() { return [MBC6_FLASH, MBC6_FLASH + 257]; }
+    ramSize(header) { return header > 0 ? header : 32768; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.bankA >> 1; } // 16 KiB view for display
+
+    n8() { return Math.max(1, Math.ceil(this.mmu.rom.length / 8192)); }
+
+    /** Offset for the MMU's fast path when both windows show consecutive ROM banks, else a miss. */
+    romOffset() {
+        if (this.flashA || this.flashB) return MBC6_MISS;
+        const n = this.n8();
+        const a = this.bankA % n, b = this.bankB % n;
+        return b === a + 1 ? a * 8192 - 0x4000 : MBC6_MISS;
+    }
+
+    readRom(addr) {
+        if (addr < 0x4000 || addr >= 0x8000) return 0xFF;
+        const a = addr < 0x6000;
+        const off = addr & 0x1FFF;
+        if (a ? this.flashA : this.flashB) {
+            if (!this.flashEn) return 0xFF;
+            return this.flashRead((a ? this.bankA : this.bankB) * 8192 + off);
+        }
+        const v = this.mmu.rom[(a ? this.bankA : this.bankB) % this.n8() * 8192 + off];
+        return v === undefined ? 0xFF : v;
+    }
+
+    writeRom(addr, val) {
+        if (addr < 0x4000) {
+            switch (addr >> 10) {
+                case 0: this.ramEn = (val & 0x0F) === 0x0A; return;
+                case 1: this.ramBankA = val & 7; return;
+                case 2: this.ramBankB = val & 7; return;
+                case 3: this.flashEn = (val & 1) !== 0; return;
+                case 4: this.flashWe = (val & 1) !== 0; return;
+                case 8: case 9: this.bankA = val & 0x7F; break;
+                case 10: case 11: this.flashA = (val & 0x08) !== 0; break;
+                case 12: case 13: this.bankB = val & 0x7F; break;
+                case 14: case 15: this.flashB = (val & 0x08) !== 0; break;
+                default: return;
+            }
+            this.mmu.updateBanks();
+            return;
+        }
+        if (addr >= 0x8000 || !this.flashEn) return;
+        const a = addr < 0x6000;
+        if (!(a ? this.flashA : this.flashB)) return; // ROM window: writes ignored
+        this.flashWrite((a ? this.bankA : this.bankB) * 8192 + (addr & 0x1FFF), val);
+    }
+
+    ramIdx(half, addr) {
+        const e = this.mmu.eram, size = e.length;
+        if (size === 0) return -1;
+        if (size < 4096) return addr & (size - 1);
+        return ((half ? this.ramBankB : this.ramBankA) % (size >> 12)) * 4096 + (addr & 0xFFF);
+    }
+
+    readRam(addr) {
+        if (!this.ramEn) return 0xFF;
+        const i = this.ramIdx(addr >= 0xB000, addr);
+        return i < 0 ? 0xFF : this.mmu.eram[i];
+    }
+
+    writeRam(addr, val) {
+        if (!this.ramEn) return;
+        const i = this.ramIdx(addr >= 0xB000, addr);
+        if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
+    }
+
+    cheatRam(addr, val, bank) {
+        const e = this.mmu.eram;
+        if (e.length < 4096) return;
+        e[(bank % (e.length >> 12)) * 4096 + (addr & 0xFFF)] = val;
+        this.mmu.ramDirty = true;
+    }
+
+    // ---- flash chip ----
+    sector0Open() { return this.flashWe && !this.prot0; }
+
+    flashRead(chip) {
+        chip &= 0xFFFFF;
+        switch (this.fmode) {
+            case F_ID: return (chip & 1) ? 0x81 : 0xC2;
+            case F_STATUS: case F_PROGRAM: case F_PROGRAM_HIDDEN: return 0x80 | (this.prot0 ? 0x02 : 0);
+            case F_HIDDEN: return this.hiddenRegion[chip & 0xFF];
+            default: return this.flash[chip];
+        }
+    }
+
+    touch() { this.flashVersion++; this.mmu.ramDirty = true; }
+
+    flashWrite(chip, val) {
+        chip &= 0xFFFFF;
+        // in program mode every byte is data (F0 included); the page is committed by a repeated address
+        if (this.fmode === F_PROGRAM || this.fmode === F_PROGRAM_HIDDEN) { this.programByte(chip, val); return; }
+        if (val === 0xF0) { this.fmode = F_ARRAY; this.fstate = 0; this.fprefix = 0; this.pageCount = 0; return; }
+        const lo = chip & 0x7FFF;
+        switch (this.fstate) {
+            case 0:
+                this.fstate = (lo === 0x5555 && val === 0xAA) ? 1 : 0;
+                return;
+            case 1:
+                this.fstate = (lo === 0x2AAA && val === 0x55) ? 2 : 0;
+                return;
+        }
+        // third cycle: the command
+        this.fstate = 0;
+        const prefix = this.fprefix;
+        if (prefix === 0) {
+            if (lo !== 0x5555) return;
+            switch (val) {
+                case 0x90: this.fmode = F_ID; break;
+                case 0xA0: this.fmode = F_PROGRAM; this.pageCount = 0; break;
+                case 0x80: case 0x60: case 0x77: this.fprefix = val; break;
+            }
+            return;
+        }
+        this.fprefix = 0;
+        if (prefix === 0x77) { if (val === 0x77 && lo === 0x5555) this.fmode = F_HIDDEN; return; }
+        if (prefix === 0x80) {
+            if (val === 0x30) this.eraseSector(chip >> 17);
+            else if (val === 0x10 && lo === 0x5555) for (let s = 0; s < 8; s++) this.eraseSector(s);
+            else return;
+            this.fmode = F_STATUS;
+            return;
+        }
+        // prefix 0x60: hidden region and sector 0 protection (need flash write enable)
+        if (lo !== 0x5555 || !this.flashWe) return;
+        switch (val) {
+            case 0x04: this.hiddenRegion.fill(0xFF); this.touch(); this.fmode = F_STATUS; break;
+            case 0xE0: this.fmode = F_PROGRAM_HIDDEN; this.pageCount = 0; break;
+            case 0x40: this.prot0 = false; this.touch(); this.fmode = F_STATUS; break;
+            case 0x20: this.prot0 = true; this.touch(); this.fmode = F_STATUS; break;
+        }
+    }
+
+    eraseSector(s) {
+        if (s === 0 && !this.sector0Open()) return;
+        this.flash.fill(0xFF, s * 0x20000, (s + 1) * 0x20000);
+        this.touch();
+    }
+
+    programByte(chip, val) {
+        const base = chip & ~0x7F, idx = chip & 0x7F;
+        if (this.pageCount === 0) this.pageBase = base;
+        else if (base !== this.pageBase) { this.commitPage(); this.pageBase = base; }
+        if (this.pageWritten[idx]) { this.commitPage(); this.fmode = F_STATUS; return; } // the "write again" commit
+        this.page[idx] = val;
+        this.pageWritten[idx] = 1;
+        if (++this.pageCount === 128) { this.commitPage(); this.fmode = F_STATUS; }
+    }
+
+    commitPage() {
+        const hiddenMode = this.fmode === F_PROGRAM_HIDDEN;
+        const base = this.pageBase;
+        const writable = hiddenMode ? this.flashWe : (base >= 0x20000 || this.sector0Open());
+        if (writable) {
+            const dst = hiddenMode ? this.hiddenRegion : this.flash;
+            const o = hiddenMode ? base & 0x80 : base;
+            for (let i = 0; i < 128; i++) if (this.pageWritten[i]) dst[o + i] &= this.page[i];
+            this.touch();
+        }
+        this.pageWritten.fill(0);
+        this.pageCount = 0;
+    }
+
+    exportExtra(std) {
+        const out = new Uint8Array(std ? MBC6_FLASH : MBC6_FLASH + 257);
+        out.set(this.flash);
+        if (!std) { out.set(this.hiddenRegion, MBC6_FLASH); out[MBC6_FLASH + 256] = this.prot0 ? 1 : 0; }
+        return out;
+    }
+
+    importExtra(u8) {
+        if (!u8 || u8.length < MBC6_FLASH) return;
+        this.flash.set(u8.subarray(0, MBC6_FLASH));
+        if (u8.length >= MBC6_FLASH + 257) {
+            this.hiddenRegion.set(u8.subarray(MBC6_FLASH, MBC6_FLASH + 256));
+            this.prot0 = u8[MBC6_FLASH + 256] === 1;
+        }
+        this.flashVersion++;
+    }
+
+    save() {
+        if (this.flashCache === null || this.flashCache.version !== this.flashVersion) {
+            this.flashCache = { version: this.flashVersion, text: u8ToB64(this.flash) };
+        }
+        return {
+            ramEn: this.ramEn, ramBankA: this.ramBankA, ramBankB: this.ramBankB,
+            flashEn: this.flashEn, flashWe: this.flashWe, bankA: this.bankA, bankB: this.bankB,
+            flashA: this.flashA, flashB: this.flashB, prot0: this.prot0,
+            fmode: this.fmode, fstate: this.fstate, fprefix: this.fprefix, pageBase: this.pageBase,
+            page: Array.from(this.page), pageWritten: Array.from(this.pageWritten), pageCount: this.pageCount,
+            hiddenRegion: Array.from(this.hiddenRegion), flash: this.flashCache.text,
+        };
+    }
+
+    load(d) {
+        const fresh = d === undefined;
+        d = d || {};
+        this.ramEn = !!d.ramEn;
+        this.ramBankA = num(d.ramBankA, 0) & 7;
+        this.ramBankB = num(d.ramBankB, 0) & 7;
+        this.flashEn = !!d.flashEn;
+        this.flashWe = !!d.flashWe;
+        this.bankA = num(d.bankA, 2) & 0x7F;
+        this.bankB = num(d.bankB, 3) & 0x7F;
+        this.flashA = !!d.flashA;
+        this.flashB = !!d.flashB;
+        this.fmode = clamp(0, num(d.fmode, F_ARRAY) | 0, F_PROGRAM_HIDDEN);
+        this.fstate = clamp(0, num(d.fstate, 0) | 0, 2);
+        this.fprefix = num(d.fprefix, 0) & 0xFF;
+        this.pageBase = num(d.pageBase, 0) & 0xFFF80;
+        this.pageCount = clamp(0, num(d.pageCount, 0) | 0, 128);
+        this.page.fill(0); this.pageWritten.fill(0);
+        if (Array.isArray(d.page)) for (let i = 0; i < 128 && i < d.page.length; i++) this.page[i] = d.page[i];
+        if (Array.isArray(d.pageWritten)) for (let i = 0; i < 128 && i < d.pageWritten.length; i++) this.pageWritten[i] = d.pageWritten[i] ? 1 : 0;
+        if (!fresh) {
+            // the flash is persistent: power-on keeps it, a savestate replaces it
+            if (typeof d.flash === 'string') { this.flash.set(b64ToU8(d.flash).subarray(0, MBC6_FLASH)); this.flashVersion++; }
+            if (Array.isArray(d.hiddenRegion)) for (let i = 0; i < 256 && i < d.hiddenRegion.length; i++) this.hiddenRegion[i] = d.hiddenRegion[i];
+            this.prot0 = !!d.prot0;
+        } else if (this.prot0 === undefined) this.prot0 = false;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// TAMA5 (Bandai, Tamagotchi 3). Source: mGBA src/gb/mbc/tama5.c (register protocol, RTC pages,
+// save layout) and its headers; Pan Docs only lists the cartridge type. The cartridge exposes
+// two bytes at A000-BFFF: A001 selects a register number (written byte), A000 writes the low
+// nybble of its value to the selected register (0-7) or, read back, returns data depending on
+// the register selected (A = 0xF1 "ready", C/D = low/high nybble of the result, others F1).
+//   regs 0,1  ROM bank low/high nybble (16 KiB bank = lo | hi << 4 at 4000-7FFF)
+//   regs 4,5  write data low/high nybble       regs 6,7  address high/low (a 5-bit address with reg6 bit 0)
+// Writing reg 7 runs the command selected by reg6 >> 1: 0 write the data byte to the 32 byte RAM,
+// 1 (read RAM, done on the C/D read), 2 clock/alarm commands by address (0 timer off, 1 timer on,
+// 4 minutes, 5 hours written from data; 6 / 7 read minutes / hours; 10 / 11 alarm off / on), 4 RTC
+// page access (reg4 = location, reg5 = data nybble, reg7 = 0/2/4/6 write timer/alarm/free0/free1,
+// 1/3/5/7 read them). Each RTC page is 16 nybbles (secs, mins, hours, week, day, month, year,
+// 12/24h and leap-year counter in the alarm page, flags in location D). The clock follows
+// mmu.now(); its state is saved after the RAM in mGBA's 40 byte layout (4 pages of 8 packed bytes
+// and a u64 unix time).
+// ----------------------------------------------------------------------------
+const TAMA_MASK_TIMER = [0xF, 0x7, 0xF, 0x7, 0xF, 0x3, 0x7, 0xF, 0x3, 0xF, 0x1, 0xF, 0xF, 0, 0, 0];
+const TAMA_MASK_ALARM = [0, 0, 0xF, 0x7, 0xF, 0x3, 0x7, 0xF, 0x3, 0, 0x1, 0x3, 0, 0, 0, 0];
+const TAMA_EXTRA = 40;
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+class TAMA5 {
+    constructor(mmu) {
+        this.mmu = mmu;
+        this.regs = new Uint8Array(8);
+        this.timer = new Uint8Array(16);
+        this.alarm = new Uint8Array(16);
+        this.free0 = new Uint8Array(16);
+        this.free1 = new Uint8Array(16);
+        this.load(undefined);
+    }
+
+    get extraSizes() { return [TAMA_EXTRA]; }
+    ramSize() { return 32; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.regs[0] | (this.regs[1] << 4); }
+    writeRom() {}
+
+    addr5() { return ((this.regs[6] << 4) & 0x10) | this.regs[7]; }
+    page(i) { return i === 0 ? this.timer : i === 1 ? this.alarm : i === 2 ? this.free0 : this.free1; }
+
+    writeRam(addr, val) {
+        if (addr & 1) { this.reg = val & 0xFF; return; }
+        if (this.reg >= 8) return;
+        val &= 0xF;
+        const r = this.regs;
+        r[this.reg] = val;
+        if (this.reg < 2) { this.mmu.updateBanks(); return; }
+        if (this.reg !== 7) return;
+        const address = this.addr5();
+        const out = r[4] | (r[5] << 4);
+        switch (r[6] >> 1) {
+            case 0: // RAM write
+                if (address < this.mmu.eram.length) { this.mmu.eram[address] = out; this.mmu.ramDirty = true; }
+                break;
+            case 2: this.command(address, out); break;
+            case 4: { // RTC page access
+                const loc = r[4];
+                if (loc >= 0xD) break;
+                const data = r[5];
+                switch (r[7]) {
+                    case 0: this.timer[loc] = data & TAMA_MASK_TIMER[loc]; break;
+                    case 2: this.alarm[loc] = data & TAMA_MASK_ALARM[loc]; break;
+                    case 4: this.free0[loc] = data; break;
+                    case 6: this.free1[loc] = data; break;
+                }
+                this.mmu.ramDirty = true;
+                break;
+            }
+        }
+    }
+
+    command(address, out) {
+        const pages = [this.timer, this.alarm, this.free0, this.free1];
+        const flagAnd = (m) => { for (const p of pages) p[0xD] &= m; };
+        const flagOr = (m) => { for (const p of pages) p[0xD] |= m; };
+        switch (address) {
+            case 0x00: this.latch(); this.disabled = true; flagAnd(0x7); break;       // timer off
+            case 0x01: this.latch(); this.disabled = false; this.timer[0] = 0; this.timer[1] = 0; flagOr(0x8); break; // timer on, seconds reset
+            case 0x04: this.timer[2] = out & 0xF; this.timer[3] = out >> 4; break;     // set minutes
+            case 0x05: this.timer[4] = out & 0xF; this.timer[5] = out >> 4; break;     // set hours
+            case 0x10: flagAnd(0xB); break;                                            // alarm off
+            case 0x11: flagOr(0x4); break;                                             // alarm on
+            default: return;
+        }
+        this.mmu.ramDirty = true;
+    }
+
+    readRam(addr) {
+        if (addr & 1) return 0xFF;
+        const r = this.regs;
+        if (this.reg === 0x0A) return 0xF1;
+        if (this.reg !== 0x0C && this.reg !== 0x0D) return 0xF1;
+        let value = 0xF0;
+        const address = this.addr5();
+        switch (r[6] >> 1) {
+            case 1: value = address < this.mmu.eram.length ? this.mmu.eram[address] : 0xFF; break;
+            case 2:
+                this.latch();
+                if (address === 6) value = (this.timer[3] << 4) | this.timer[2];
+                else if (address === 7) value = (this.timer[5] << 4) | this.timer[4];
+                else value = address;
+                break;
+            case 4:
+                if (this.reg === 0x0D) break; // the high nybble of an RTC read is not defined
+                this.latch();
+                if (r[4] > 0xD) { value = 0; break; }
+                if (r[7] & 1) value = this.page(r[7] >> 1)[r[4]];
+                break;
+        }
+        if (this.reg === 0x0D) value >>= 4;
+        return value | 0xF0;
+    }
+
+    cheatRam(addr, val) { // 32 byte RAM, no banks
+        const e = this.mmu.eram;
+        if (e.length) { e[addr & 0x1F] = val; this.mmu.ramDirty = true; }
+    }
+
+    /** Advance the clock to mmu.now() (whole seconds; nothing counts while the timer is off). */
+    latch() {
+        const nowS = Math.floor(this.mmu.now() / 1000);
+        const t = nowS - this.last;
+        this.last = nowS;
+        if (!(t > 0) || this.disabled) return;
+        const T = this.timer;
+        const is24 = this.alarm[0xA] !== 0;
+        let h;
+        if (is24) h = T[4] + T[5] * 10;
+        else h = T[4] + (T[5] & 1) * 10 + ((T[5] & 2) ? 12 : 0);
+        const total = T[0] + T[1] * 10 + 60 * (T[2] + T[3] * 10 + 60 * h) + t;
+        const days = Math.floor(total / 86400);
+        const rem = total - days * 86400;
+        const sec = rem % 60, min = Math.floor(rem / 60) % 60, hour = Math.floor(rem / 3600);
+        T[0] = sec % 10; T[1] = Math.floor(sec / 10);
+        T[2] = min % 10; T[3] = Math.floor(min / 10);
+        if (is24) { T[4] = hour % 10; T[5] = Math.floor(hour / 10); }
+        else { const h12 = hour % 12; T[4] = h12 % 10; T[5] = Math.floor(h12 / 10) | (hour >= 12 ? 2 : 0); }
+        if (days > 0) this.advanceDays(days);
+        this.mmu.ramDirty = true;
+    }
+
+    advanceDays(days) {
+        const T = this.timer;
+        T[6] = (T[6] + days) % 7;
+        let day = T[7] + T[8] * 10, month = T[9] + T[10] * 10, year = T[11] + T[12] * 10;
+        let leap = this.alarm[0xB] & 3;
+        if (month >= 1 && month <= 12 && day >= 1) {
+            for (let n = days % 36525; n > 0; n--) { // 100 years: the 2 digit year and the leap counter both repeat
+                const dim = DAYS_IN_MONTH[month] + (month === 2 && leap === 0 ? 1 : 0);
+                if (++day > dim) {
+                    day = 1;
+                    if (++month > 12) { month = 1; year = (year + 1) % 100; leap = (leap + 1) & 3; }
+                }
+            }
+        }
+        T[7] = day % 10; T[8] = Math.floor(day / 10);
+        T[9] = month % 10; T[10] = Math.floor(month / 10);
+        T[11] = year % 10; T[12] = Math.floor(year / 10);
+        this.alarm[0xB] = leap;
+    }
+
+    exportExtra() {
+        this.latch();
+        const out = new Uint8Array(TAMA_EXTRA);
+        const pages = [this.timer, this.alarm, this.free0, this.free1];
+        for (let p = 0; p < 4; p++) for (let i = 0; i < 8; i++) out[p * 8 + i] = pages[p][i * 2] | (pages[p][i * 2 + 1] << 4);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(32, this.last % 0x100000000, true);
+        dv.setUint32(36, Math.floor(this.last / 0x100000000), true);
+        return out;
+    }
+
+    importExtra(u8) {
+        if (!u8 || u8.length < TAMA_EXTRA) return;
+        const pages = [this.timer, this.alarm, this.free0, this.free1];
+        for (let p = 0; p < 4; p++) for (let i = 0; i < 8; i++) { pages[p][i * 2] = u8[p * 8 + i] & 0xF; pages[p][i * 2 + 1] = u8[p * 8 + i] >> 4; }
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const ts = dv.getUint32(32, true) + dv.getUint32(36, true) * 0x100000000;
+        const nowS = Math.floor(this.mmu.now() / 1000);
+        this.last = Number.isFinite(ts) && ts > 0 && ts <= nowS ? ts : nowS;
+        this.disabled = !(this.timer[0xD] & 8);
+        this.timer[0xD] &= 0xC;
+        this.alarm[0xD] = (this.alarm[0xD] & 0xC) | 1;
+        this.free0[0xD] = (this.free0[0xD] & 0xC) | 2;
+        this.free1[0xD] = (this.free1[0xD] & 0xC) | 3;
+    }
+
+    save() {
+        this.latch();
+        return {
+            reg: this.reg, regs: Array.from(this.regs), disabled: this.disabled, last: this.last,
+            timer: Array.from(this.timer), alarm: Array.from(this.alarm),
+            free0: Array.from(this.free0), free1: Array.from(this.free1),
+        };
+    }
+
+    load(d) {
+        d = d || {};
+        this.reg = num(d.reg, 0) & 0xFF;
+        this.regs.fill(0);
+        if (Array.isArray(d.regs)) for (let i = 0; i < 8 && i < d.regs.length; i++) this.regs[i] = d.regs[i] & 0xF;
+        else this.regs.fill(0);
+        this.disabled = !!d.disabled;
+        this.last = num(d.last, Math.floor(this.mmu.now() / 1000)); // unix seconds of the last latch
+        const fill = (a, src, id) => {
+            a.fill(0);
+            if (Array.isArray(src)) for (let i = 0; i < 16 && i < src.length; i++) a[i] = src[i] & 0xF;
+            else a[0xD] = id;
+        };
+        fill(this.timer, d.timer, 0); fill(this.alarm, d.alarm, 1);
+        fill(this.free0, d.free0, 2); fill(this.free1, d.free1, 3);
+    }
+}
+
 /** Mapper object for cartridge type byte `type`, or null (handled by the MMU itself). */
 function createMapper(type, mmu) {
     switch (type) {
+        case 0x20: return new MBC6(mmu);
         case 0x22: return new MBC7(mmu);
+        case 0xFD: return new TAMA5(mmu);
         case 0xFF: return new HuC1(mmu);
         case 0xFE: return new HuC3(mmu);
         case 0xFC: return new PocketCamera(mmu);
@@ -3580,2051 +6607,9 @@ function createMapper(type, mmu) {
 }
 
 /** mmu.mbcType values for the mappers above (for logs and savestates). */
-const MAPPER_MBC_TYPE = { 0x22: 7, 0xFF: 0xC1, 0xFE: 0xC3, 0xFC: 0xCA, 0x0B: 0x0B, 0x0C: 0x0B, 0x0D: 0x0B };
+const MAPPER_MBC_TYPE = { 0x20: 6, 0xFD: 0xC5, 0x22: 7, 0xFF: 0xC1, 0xFE: 0xC3, 0xFC: 0xCA, 0x0B: 0x0B, 0x0C: 0x0B, 0x0D: 0x0B };
 
-return { MMU, MBC7, HuC1, HuC3, CAMERA_W, CAMERA_H, cameraTestPattern, cameraProcess, PocketCamera, MMM01, mmm01HeaderBase, createMapper, MAPPER_MBC_TYPE };
-})();
-
-// ---- js/ppu.js ----
-__modules["ppu"] = (function () {
-// Default DMG look (green LCD). Swap by editing this table or calling ppu.setDmgColors().
-// Index = shade 0 (lightest) .. 3 (darkest).
-const DEFAULT_DMG_COLORS = [
-    [224, 248, 208],
-    [136, 192, 112],
-    [52, 104, 86],
-    [8, 24, 32]
-];
-
-// Packed pixel format for the Uint32Array view on the RGBA framebuffer.
-const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
-function pack(r, g, b) {
-    return LITTLE_ENDIAN
-        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
-        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
-}
-// 15-bit BGR555 -> packed pixel (x*255/31 scaling)
-function pack555(v) {
-    const r = ((v & 0x1F) * 255 / 31) | 0;
-    const g = (((v >> 5) & 0x1F) * 255 / 31) | 0;
-    const b = (((v >> 10) & 0x1F) * 255 / 31) | 0;
-    return pack(r, g, b);
-}
-
-// ---- SGB / colour: CGB colour correction ----------------------------------
-// 15-bit BGR555 -> packed pixel lookup tables, one per mode (built once, 32768 entries), so a
-// palette write costs one table read. 'raw' is the plain x*255/31 scaling above (the PPU
-// default; tests and the ROM runner rely on it). The others mix the channels like Gambatte
-// (R = 13r+2g+b, G = 3g+b, B = 3r+2g+11b, normalised so white stays 255) and then apply a
-// gamma ratio (LCD gamma / display gamma): 'cgb' is the plain Gambatte CGB LCD look
-// (washed-out, slightly shifted colours), 'gba' a darker, more desaturated approximation of a
-// GBC game on the Game Boy Advance screen. Rows sum to 1: white stays white, black black.
-const COLOR_CORRECTION_MODES = ['raw', 'cgb', 'gba'];
-const CC_PARAMS = {
-    cgb: { gIn: 2.2, gOut: 2.2, m: [13 / 16, 2 / 16, 1 / 16, 0, 12 / 16, 4 / 16, 3 / 16, 2 / 16, 11 / 16] },
-    gba: { gIn: 2.8, gOut: 2.2, m: [0.80, 0.135, 0.065, 0.11, 0.79, 0.10, 0.08, 0.17, 0.75] },
-};
-const colorLuts = {};
-function colorLut(mode) {
-    if (!CC_PARAMS[mode]) mode = 'raw';
-    if (colorLuts[mode]) return colorLuts[mode];
-    const lut = new Uint32Array(32768);
-    const p = CC_PARAMS[mode];
-    if (!p) {
-        for (let v = 0; v < 32768; v++) lut[v] = pack555(v);
-    } else {
-        const m = p.m, k = p.gIn / p.gOut;
-        const enc = (x) => Math.round(Math.pow(x < 0 ? 0 : (x > 1 ? 1 : x), k) * 255);
-        for (let v = 0; v < 32768; v++) {
-            const r = (v & 0x1F) / 31, g = ((v >> 5) & 0x1F) / 31, b = ((v >> 10) & 0x1F) / 31;
-            lut[v] = pack(enc(m[0] * r + m[1] * g + m[2] * b), enc(m[3] * r + m[4] * g + m[5] * b), enc(m[6] * r + m[7] * g + m[8] * b));
-        }
-    }
-    return (colorLuts[mode] = lut);
-}
-// ---- end SGB / colour ------------------------------------------------------
-
-const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREEZE
-
-// ---- Line timing (dots = T-cycles at single speed) ----------------------
-// Every visible line is 456 dots: mode 2 (80) + mode 3 (variable) + mode 0 (376 - mode 3).
-//
-// Two renderers, selected by ppu.accuracy:
-//  'accurate' (default): every visible line is produced by one dot-stepped state machine.
-//    Mode 2 runs the OAM scan entry by entry (2 dots per entry, scanTo), mode 3 is the BG/window
-//    fetcher + BG FIFO + object fetch model (beginSlow/runLine) from its first dot, and mode 3
-//    ends when that model has pushed its last pixel (m3End): its length is emergent, not taken
-//    from a formula. The machine is run lazily up to the current dot whenever the PPU is
-//    stepped (the CPU steps it before every VRAM/OAM/IO access) and before every register
-//    write, so the result is the same as stepping it one dot at a time.
-//  'fast': the previous renderer, kept unchanged for comparison. Mode 3 length follows Pan
-//    Docs "Mode 3 length": 172 + SCX%8 + 6 if the window is drawn on the line + the per-OBJ
-//    penalty (6..11 dots, see computeMode3Len), capped at 289, and the line is drawn in one go
-//    (renderRange). The first pixel-affecting register write during a line's pixel transfer
-//    switches that line to the dot model, which replays the line from its first dot and then
-//    follows the writes; LCDC/SCX/WX writes re-derive the mode-3 length from the model.
-// Both agree exactly when nothing changes during a line (see tests/ppu.test.mjs).
-// VARIABLE_MODE3 (fast mode only): false gives the old fixed 172/204 split (e.g. to bisect a
-// timing regression).
-const VARIABLE_MODE3 = true;
-const LINE_DOTS = 456;
-const MODE2_DOTS = 80;
-const MODE3_MIN = 172;
-const MODE3_MAX = 289;
-const FRAME_DOTS = 70224;
-// First line after LCD turn-on: no OAM scan, reported as mode 0, 4 dots shorter overall.
-const LCD_ON_MODE0_DOTS = MODE2_DOTS;
-// CGB double speed: the PPU starts this many dots into line 0 when the LCD is turned on.
-// FITTED (not derived): 2 dots is one CPU M-cycle in double speed, i.e. the LCD behaves as if
-// switched on at the start rather than the end of the writing M-cycle, but single speed shows
-// no such offset, so it cannot be explained by the PPU model alone (see also CGB_MODE0_EARLY).
-// The T-cycle write phases do not explain it either: SameBoy's LCDC_CGB_DOUBLE conflict keeps
-// the old enable bit until the end of the M-cycle, and its display.c has no double-speed LCD-on
-// offset (its own PPU timeline differs from this one in where line 0 starts).
-const CGB_2X_LCD_ON_DOTS = 2;
-// CGB single speed: STAT enters mode 0 this many dots early (see cgbMode0Early()).
-// FITTED (Mealybug hdma_timing-C, mooneye CGB STAT timing). SameBoy has a related but different
-// rule (single speed on every model: STAT reads mode 0 one dot before the mode-0 interrupt;
-// double speed: both one dot later), which this model, where the DMG needs no such offset,
-// does not reproduce. It is mainly the time of the mode-0 interrupt, not of STAT reads: with
-// CGB_MODE0_EARLY = 0, 44 suite ROMs fail (mostly Mealybug CGB images timed by that
-// interrupt), and a CGB STAT read phase of -3..+3 T-cycles changes that by at most one.
-const CGB_MODE0_EARLY = 2;
-// LY reads 153 only for this many dots of line 153, then 0.
-const LY153_DOTS = 4;
-const CGB_EARLY_OAM_DOTS = 4; // CGB: the line-144 mode 2 STAT request leads VBlank by this many dots
-// LY reads the next line number this many dots before the end of HBlank.
-const LY_EARLY_DOTS = 4;
-// Line 0 (after VBlank): the mode 2 STAT request comes this many dots into the line rather
-// than at its start as on lines 1-143, while its time relative to VBlank stays the same
-// (mooneye intr_1_2_timing; the Mealybug Tearoom handlers compensate for it).
-const LINE0_EARLY = 4;
-// ---- Mode 3 dot model (see runLine) ----------------------------------------
-// A dot-accurate model of the BG/window fetcher, the BG FIFO, object fetches and the pixel
-// output, run lazily up to the current dot. In 'accurate' mode it draws every line; in 'fast'
-// mode only lines with a pixel-affecting register write during mode 3 (see the header above).
-// Dot numbers below are in units of this.cycles during mode 3. A CPU write reaches the model
-// at the T-cycle given by writePhase() (the CPU brings the PPU to exactly that T-cycle first,
-// see CPU.syncPpu), so the model needs no per-register write latency of its own.
-// First real BG tile enters the FIFO at this dot; a dummy tile (8 discarded pixels) at
-// PX0 - 8; then SCX%8 more pixels are discarded, so pixel x is output at dot PX0 + SCX%8 + x
-// plus stalls. STAT reports mode 0 from the dot in which the last (160th) pixel is pushed
-// (SameBoy Core/display.c: mode 0 is entered in the same dot as position_in_line reaches
-// 160, in single speed), i.e. END_LAG = 1 between that dot and `end` (the dot after it).
-// With the 172-dot minimum mode 3 (Pan Docs "Mode 3 length") that fixes PX0 = 172 - 160 + 1.
-// (Before the CPU wrote PPU registers at their own phase this was 15, with every write
-// latency 2 dots larger to compensate.)
-const END_LAG = 1;
-const PX0 = MODE3_MIN - 160 + END_LAG;
-// Lines on which an object was fetched end OBJ_END_EARLY dots earlier still. FITTED to mooneye
-// intr_2_mode0_timing_sprites (the CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended
-// mode 3 ends: M-cycles = floor(dots / 4)). It is not a STAT read-phase effect: with the CPU
-// able to read STAT at any T-cycle (CPU.syncPpu), OBJ_END_EARLY = 0 and a STAT read phase of
-// -3, -2, -1, +1 or +2 T-cycles all fail that test (and -3..-1 also intr_2_mode0_timing,
-// intr_2_mode3_timing, lcdon_timing-GS, hdma_timing-C); +3 passes it but fails hdma_timing-C
-// and would only move the same 3 dots into an undocumented read phase (SameBoy reads every
-// register at the M-cycle edge). The likely cause is the object-fetch stall model (Pan Docs'
-// 6..11-dot penalty) ending 3 dots later than the hardware's mode 0; unresolved.
-const OBJ_END_EARLY = 3;
-// Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
-// (bounds the look-ahead in m3End).
-const END_WINDOW = END_LAG + OBJ_END_EARLY;
-// The line is completed (drawn, window line counter advanced) this many dots into mode 0, so
-// writes during the last pixels (up to END_LAG + 3 dots after mode 0 started) still count.
-const LINE_TAIL = 8;
-// BG fetcher: tile map read, tile data low and high read this many dots after the FIFO
-// was (re)filled; the fetched tile can be pushed FETCH_DOTS dots after the fetch started.
-const F_MAP = 0, F_LO = 2, F_HI = 4, FETCH_DOTS = 6;
-const CGB_DATA_LATE = 1; // CGB: tile data reads one dot later
-// Object fetch: tile data low/high read when this many stall dots are left.
-const OBJ_LO_AT = 2, OBJ_HI_AT = 0;
-const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_change_scx)
-// CPU write phases of the PPU registers (see writePhase): T-cycles relative to the end of the
-// writing M-cycle (the CPU's T_WRITE), from SameBoy Core/sm83_cpu.c cycle_write() and its
-// dmg/cgb/cgb_double conflict maps: GB_CONFLICT_READ_OLD 0, READ_NEW -1, WRITE_CPU +1,
-// SCX_DMG_AND_CGB_DOUBLE -2, PALETTE_DMG -2 (old | new for one T-cycle, then new),
-// PALETTE_CGB -2 on CGB-D/E and -1 on CGB-C and older, DMG_LCDC -2, WX_DMG 0 (with the
-// "WX just changed" dot, see runLine), LCDC_CGB 0, LCDC_CGB_DOUBLE -2.
-const WP_DMG = new Int8Array(0x30);       // indexed by addr - 0xFF40 (FF40-FF6F)
-const WP_CGB = new Int8Array(0x30);
-const WP_CGB_2X = new Int8Array(0x30);
-WP_DMG[0x00] = -2; WP_DMG[0x03] = -2;                               // LCDC, SCX
-// FITTED: DMG SCY. SameBoy has GB_CONFLICT_READ_NEW (-1) for it; with this model's fetcher
-// (which takes the tile row from SCY in the dot of each bitplane read) -1 fails Mealybug
-// m3_scy_change@dmg (627 pixels), -2 matches it. So this model's DMG fetcher samples SCY one
-// dot off SameBoy's relative to the rest of its pipeline (SameBoy computes the address in
-// the dot before the read); not resolved, so -2 stays a fitted number.
-WP_DMG[0x02] = -2;                                                  // SCY
-WP_DMG[0x07] = WP_DMG[0x08] = WP_DMG[0x09] = -2;                    // BGP, OBP0, OBP1
-WP_CGB[0x07] = WP_CGB[0x08] = WP_CGB[0x09] = -2;                    // (CGB-C: -1, see writePhase)
-WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
-// Not modelled from those maps: the two-step writes (DMG_LCDC: old | new BG_EN for one
-// T-cycle; LCDC_CGB(_DOUBLE): TILE_SEL glitch window; STAT_DMG / STAT_CGB(_DOUBLE): the DMG
-// "STAT write" bug and the CGB LYC-enable delay), which are written here in one step at the
-// phase of their first step (STAT: 0). The DMG mixer's one-dot LCDC lag (runLine mixLag) and
-// the CGB TILE_SEL rule (lmFetch) stand in for the LCDC parts.
-WP_CGB_2X[0x00] = -2; WP_CGB_2X[0x03] = -2;                         // LCDC, SCX
-// Bit-reversed bytes (horizontal flip of a tile row)
-const REV8 = new Uint8Array(256);
-for (let i = 0; i < 256; i++) {
-    let r = 0;
-    for (let b = 0; b < 8; b++) if (i & (1 << b)) r |= 0x80 >> b;
-    REV8[i] = r;
-}
-
-function newLineModel() {
-    return {
-        slow: false,   // current line rendered by the dot model
-        dot: 0,        // next dot to simulate
-        lx: 0,         // X of the next pixel popped from the BG FIFO (< 0: discarded)
-        fifoN: 0,      // pixels left in the BG FIFO (one tile)
-        p: 0,          // dot at which the FIFO was last (re)filled / the fetcher restarted
-        stage: 0,      // fetcher: 0 = map read due, 1 = low, 2 = high, 3 = tile ready
-        lo: 0, hi: 0, attr: 0,                  // tile in the FIFO
-        fTile: 0, fAttr: 0, fLo: 0, fHi: 0, fRow: 0, fWin: false, // tile being fetched
-        stall: 0,      // dots left of an object fetch stall
-        sprPend: -1,   // object being fetched
-        oLo: 0, oHi: 0, // its tile data
-        sprIdx: 0,     // next object in X order
-        tileUsed: false, x0Used: false, drawn: false,
-        outLcdc: 0,    // LCDC as seen by the pixel mixer (one dot late)
-        prevLcdc: 0,   // LCDC in the previous dot
-        win: false,    // fetcher in window mode
-        winX: 0, bgX: 0, winCount: 0,
-        winLx: 0,      // X at which the window was last activated
-        wxDot: -1,     // dot from which a WX written during this line applies
-        win0: false,   // window enabled in LCDC when mode 3 started
-        insZero: false, // DMG window glitch pixel pending
-        end: -1,       // dot after the last pixel
-        scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
-        // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
-        // until the next pixel-affecting register write (m3Sync clears it).
-        pEnd: -1, pDrawn: false,
-        ord: new Uint8Array(10),     // objects in X order (index into spO/spX/spRow)
-        oCol: new Uint8Array(176),   // object pixels by X + 8: colour 1..3 (0 = none)
-        oAttr: new Uint8Array(176),  // palette base | 0x80 behind BG
-        oIdx: new Uint8Array(176),   // OAM offset (CGB priority)
-    };
-}
-// Scratch copy of the line model for timing look-ahead (m3End, predictMode3Len): runLine runs
-// on it with dry = true, which only touches its scalar fields (its typed arrays are shared
-// with the real model and only read). Module-level: never part of a PPU's state.
-const DRY = newLineModel();
-const BIG = 0x7FFFFFFF;
-// DRY <- m (every scalar field; Object.assign is several times slower here)
-function lmToDry(m) {
-    const d = DRY;
-    d.slow = m.slow; d.dot = m.dot; d.lx = m.lx; d.fifoN = m.fifoN; d.p = m.p; d.stage = m.stage;
-    d.lo = m.lo; d.hi = m.hi; d.attr = m.attr;
-    d.fTile = m.fTile; d.fAttr = m.fAttr; d.fLo = m.fLo; d.fHi = m.fHi; d.fRow = m.fRow; d.fWin = m.fWin;
-    d.stall = m.stall; d.sprPend = m.sprPend; d.oLo = m.oLo; d.oHi = m.oHi; d.sprIdx = m.sprIdx;
-    d.tileUsed = m.tileUsed; d.x0Used = m.x0Used; d.drawn = m.drawn;
-    d.outLcdc = m.outLcdc; d.prevLcdc = m.prevLcdc;
-    d.win = m.win; d.winX = m.winX; d.bgX = m.bgX; d.winCount = m.winCount; d.winLx = m.winLx;
-    d.wxDot = m.wxDot; d.win0 = m.win0; d.insZero = m.insZero; d.end = m.end;
-    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
-    d.ord = m.ord; d.oCol = m.oCol; d.oAttr = m.oAttr; d.oIdx = m.oIdx;
-    return d;
-}
-// OAM bug: row accessed by the OAM scan = (dots into mode 2) / 4 + this (see PPU.oamBug).
-// The CPU calls in at the end of its M-cycle, so the first M-cycle of mode 2 shows
-// cycles 0..3 -> row 1 (row 0 is never corrupted); blargg oam_bug 4/5 pin this down.
-const OAM_BUG_ROW_OFFSET = 1;
-
-class PPU {
-    constructor(mmu) {
-        this.mmu = mmu;
-
-        // Registers
-        this.lcdc = 0;
-        this.stat = 0;
-        this.scy = 0;
-        this.scx = 0;
-        this.ly = 0;
-        this.lyc = 0;
-        this.bgp = 0;
-        this.obp0 = 0;
-        this.obp1 = 0;
-        this.wy = 0;
-        this.wx = 0;
-        this.windowLine = 0;
-        this.windowEnableLatch = false;
-
-        // CGB Palettes (64 bytes each = 8 palettes x 4 colours x 2 bytes)
-        this.cgbBgPal = new Uint8Array(64);
-        this.cgbObjPal = new Uint8Array(64);
-        this.bgpi = 0; // FF68
-        this.obpi = 0; // FF6A
-
-        // Framebuffer: ImageData in the browser, plain RGBA buffer elsewhere (Node tests)
-        if (typeof ImageData !== 'undefined') {
-            this.frameBuffer = new ImageData(160, 144);
-        } else {
-            this.frameBuffer = { width: 160, height: 144, data: new Uint8ClampedArray(160 * 144 * 4) };
-        }
-        this.pix32 = new Uint32Array(this.frameBuffer.data.buffer);
-        this.canvas = (typeof document !== 'undefined') ? document.getElementById('screen') : null;
-        this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
-
-        this.mode = 2;
-        this.cycles = 0;
-        this.halfT = 0;        // CGB double speed: a CPU T-cycle (half a dot) not yet run (see tick())
-        this.stallLock = 0;    // speed-switch stall: 0 none, 1 no VRAM/OAM access, 2 no OAM (see speedStall)
-        this.lineBlack = false; // current line's pixels are black (stallLock 1 when its mode 3 began)
-        this.frameComplete = false;
-        this.statLine = false; // STAT interrupt line (for rising-edge detection)
-        this.earlyOamIrq = false; // CGB: line-144 mode 2 request already raised (see step())
-        this.hblankExtra = 0;     // line 0: HBlank is LINE0_EARLY dots longer
-
-        // DMG shades -> RGB (single place to change the look)
-        this.colors = DEFAULT_DMG_COLORS.map(c => c.slice());
-
-        // Precomputed packed palettes
-        this.colors32 = new Uint32Array(4);
-        this.dmgBg32 = new Uint32Array(4);
-        this.dmgObj32 = new Uint32Array(8);   // [0..3]=OBP0, [4..7]=OBP1
-        this.cgbBg32 = new Uint32Array(32);
-        this.cgbObj32 = new Uint32Array(32);
-
-        // Per-line scratch (preallocated)
-        this.bgIdx = new Uint8Array(160);     // BG colour index 0..3
-        this.bgPrio = new Uint8Array(160);    // CGB BG-attribute priority
-        this.sprDone = new Uint8Array(160);   // pixel already claimed by a sprite
-        // Sprites selected by the OAM scan of the current line (OAM index order)
-        this.spCount = 0;
-        this.spO = new Uint8Array(10);        // OAM byte offset (index * 4)
-        this.spX = new Int16Array(10);        // screen X of leftmost pixel
-        this.spRow = new Uint8Array(10);      // unflipped row within the object (0..15)
-        this.spOrder = new Uint8Array(10);    // priority order, winner first
-        this.spH16 = false;                   // object height at scan time
-        this.penOrder = new Uint8Array(10);   // scratch for computeMode3Len
-        this.penSeen = new Int16Array(10);
-
-        // Line state
-        this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
-        this.selGlitch = 0;        // CGB TILE_SEL glitch data latch (see lmFetch)
-        this.hdmaDue = false;      // CGB: this HBlank's DMA block has not been started yet
-        this.lm = newLineModel();  // mode 3 dot model (lines with mid-mode-3 writes)
-        // CPU-CGB hardware revision modelled by the dot model: 'D' (default, also stands for E) or
-        // 'C'. Revision C re-reads SCY for each tile data fetch (see lmFetch), like the DMG.
-        // A hardware property: kept across reset(), saved in states (older states: 'D').
-        this.cgbRevision = 'D';
-        this.linePending = false;  // mode 3 over, line not completed yet (see LINE_TAIL)
-        this.mode3Len = MODE3_MIN; // length of the current line's mode 3
-        this.winTriggered = false; // window drawn on the current line
-        this.lyWrapped = false;    // line 153 after its first 4 dots (LY reads 0)
-        this.lcdOnLine = false;    // first line after LCD turn-on (pseudo mode 0)
-        // Renderer: 'accurate' (dot-stepped state machine for every line) or 'fast' (whole-line
-        // renderer, see the header). Host setting: saved in states for reference, not restored
-        // by load(). Change it between frames (a switch in mid-line may leave that one line with
-        // the other renderer's timing).
-        this.accuracy = 'accurate';
-        this.scanIdx = 0;          // accurate: next OAM entry the mode-2 scan looks at (40 = done)
-
-        // SGB State
-        this.sgbMask = 0; // 0=Cancel, 1=Freeze, 2=Black, 3=Color0
-        this.sgbFreezeFrames = 0;
-        this.sgbPalettes = new Uint16Array(2048); // 4KB system palette memory (PAL_TRN)
-        this.sgbPalettesLoaded = false;
-        this.sgbPal = new Uint16Array(16);        // 4 palettes x 4 colours, BGR555
-        this.sgbColorEnabled = false;
-        // SGB / colour (host-side, not saved): CGB colour LUT (see colorLut) and the SGB output
-        // hook. While sgbOut is set (an active SGB, see js/sgb.js) the line renderers write
-        // shade indices 0..3 into sgbOut.shades instead of RGBA, and sgbOut.frameDone() turns
-        // them into colours per 8x8 cell when the frame is finished.
-        this.lut = colorLut('raw');
-        this.sgbOut = null;
-
-        this.rebuildAllPalettes();
-    }
-
-    reset() {
-        this.lcdc = 0x91;
-        this.scy = 0;
-        this.scx = 0;
-        this.ly = 0;
-        this.lyc = 0;
-        this.bgp = 0xFC; // post-boot value
-        this.obp0 = 0xE4;
-        this.obp1 = 0xE4;
-        this.wy = 0;
-        this.wx = 0;
-        this.windowLine = 0;
-        this.windowEnableLatch = false;
-        this.frameComplete = false;
-
-        // CGB boot ROM in DMG-compatibility mode has already loaded 8 BG and 16 OBJ palette bytes
-        // (auto-increment on), leaving the index registers at 0x88 / 0x90.
-        const compat = !!this.mmu.cgbHardware && !this.mmu.cgbMode;
-        this.bgpi = compat ? 0x88 : 0;
-        this.obpi = compat ? 0x90 : 0;
-        this.mmu.opri = compat ? 1 : 0; // compat mode: DMG-style object priority
-
-        // CGB palettes start as a grayscale fallback (compat mode)
-        const grey = [0x7FFF, 0x56B5, 0x294A, 0x0000];
-        for (let i = 0; i < 8; i++) {
-            for (let c = 0; c < 4; c++) {
-                this.cgbBgPal[i * 8 + c * 2] = grey[c] & 0xFF;
-                this.cgbBgPal[i * 8 + c * 2 + 1] = grey[c] >> 8;
-                this.cgbObjPal[i * 8 + c * 2] = grey[c] & 0xFF;
-                this.cgbObjPal[i * 8 + c * 2 + 1] = grey[c] >> 8;
-            }
-        }
-
-        // SGB state
-        this.sgbMask = 0;
-        this.sgbFreezeFrames = 0;
-        this.sgbPalettes.fill(0);
-        this.sgbPalettesLoaded = false;
-        this.sgbPal.fill(0);
-        this.sgbColorEnabled = false;
-
-        this.cycles = 0;
-        this.halfT = 0;
-        this.stallLock = 0;
-        this.lineBlack = false;
-        this.mode = 2;
-        this.mode3Len = MODE3_MIN;
-        this.lineScx7 = 0;
-        this.selGlitch = 0;
-        this.hdmaDue = false;
-        this.lm.slow = false;
-        this.linePending = false;
-        this.winTriggered = false;
-        this.lyWrapped = false;
-        this.lcdOnLine = false;
-        this.spCount = 0;
-        this.scanIdx = 0;
-        this.stat = 0x80 | 2;       // writable bits clear, mode 2
-        this.statLine = false;
-        this.earlyOamIrq = false;
-        this.hblankExtra = 0;
-        this.updateLycFlag();
-        this.updateStatLine(false);
-
-        this.rebuildAllPalettes();
-        this.bootVram();
-
-        // Blank screen (light shade of the DMG palette)
-        this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
-        if (this.ctx) this.renderFrame();
-    }
-
-    // VRAM as the boot ROM leaves it (the boot ROM itself is not run): the ® tile ($8190,
-    // tile $19; on DMG and CGB) and, on DMG, the logo decompressed from the cartridge header
-    // into tiles 1-24 plus its tile map. Only done for a cartridge that carries the logo.
-    bootVram() {
-        const rom = this.mmu.rom, vram = this.mmu.vram;
-        if (!rom || rom.length < 0x150 || rom[0x104] !== 0xCE || rom[0x105] !== 0xED || !vram) return;
-        const reg = [0x3C, 0x42, 0xB9, 0xA5, 0xB9, 0xA5, 0x42, 0x3C];
-        for (let r = 0; r < 8; r++) { vram[0x190 + r * 2] = reg[r]; vram[0x191 + r * 2] = 0; }
-        if (this.mmu.cgbHardware) return;
-        const dbl = (n) => { let v = 0; for (let b = 0; b < 4; b++) if (n & (1 << b)) v |= 3 << (b * 2); return v; };
-        let a = 0x10;
-        for (let i = 0; i < 48; i++) {
-            const v = rom[0x104 + i];
-            for (const n of [v >> 4, v & 15]) {
-                for (let k = 0; k < 2; k++) { vram[a] = dbl(n); vram[a + 1] = 0; a += 2; }
-            }
-        }
-        for (let i = 0; i < 12; i++) { vram[0x1904 + i] = i + 1; vram[0x1924 + i] = i + 13; }
-        vram[0x1910] = 0x19;
-    }
-
-    // ---- Palette caches ------------------------------------------------
-
-    setDmgColors(colors) {
-        this.colors = colors.map(c => c.slice());
-        this.rebuildDmgPalettes();
-    }
-
-    // SGB / colour: CGB colour correction mode ('raw', 'cgb', 'gba'; see colorLut).
-    setColorCorrection(mode) {
-        this.lut = colorLut(mode);
-        this.rebuildAllPalettes();
-    }
-
-    // SGB / colour: attach (out = { shades: Uint32Array(160*144), frameDone() }) or detach (null)
-    // the SGB output stage. Only an active SGB attaches it; otherwise nothing changes.
-    setSgbOutput(out) {
-        if (out === this.sgbOut) return;
-        this.sgbOut = out || null;
-        this.pix32 = out ? out.shades : new Uint32Array(this.frameBuffer.data.buffer);
-        this.rebuildDmgPalettes();
-    }
-
-    rebuildAllPalettes() {
-        this.rebuildDmgPalettes();
-        const lut = this.lut;
-        for (let i = 0; i < 32; i++) {
-            this.cgbBg32[i] = lut[(this.cgbBgPal[i * 2] | (this.cgbBgPal[i * 2 + 1] << 8)) & 0x7FFF];
-            this.cgbObj32[i] = lut[(this.cgbObjPal[i * 2] | (this.cgbObjPal[i * 2 + 1] << 8)) & 0x7FFF];
-        }
-    }
-
-    rebuildDmgPalettes() {
-        for (let s = 0; s < 4; s++) {
-            if (this.sgbOut) {
-                this.colors32[s] = s; // SGB: shade index, coloured by sgbOut.frameDone()
-            } else if (this.sgbColorEnabled) {
-                this.colors32[s] = pack555(this.sgbPal[s]);
-            } else {
-                const c = this.colors[s];
-                this.colors32[s] = pack(c[0], c[1], c[2]);
-            }
-        }
-        this.updateDmgPalette(0);
-        this.updateDmgPalette(1);
-        this.updateDmgPalette(2);
-    }
-
-    // which: 0=BGP 1=OBP0 2=OBP1
-    updateDmgPalette(which) {
-        const reg = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
-        const dst = which === 0 ? this.dmgBg32 : this.dmgObj32;
-        const off = which === 2 ? 4 : 0;
-        for (let i = 0; i < 4; i++) dst[off + i] = this.colors32[(reg >> (i * 2)) & 3];
-    }
-
-    updateCgbEntry(isObj, byteIdx) {
-        const pal = isObj ? this.cgbObjPal : this.cgbBgPal;
-        const i = byteIdx >> 1;
-        (isObj ? this.cgbObj32 : this.cgbBg32)[i] = this.lut[(pal[i * 2] | (pal[i * 2 + 1] << 8)) & 0x7FFF];
-    }
-
-    // ---- Registers ------------------------------------------------------
-
-    readByte(addr) {
-        switch (addr) {
-            case 0xFF40: return this.lcdc;
-            case 0xFF41:
-                if (this.inLyEarly()) return (this.stat & ~0x04) | 0x80; // LY=LYC flag is 0 while LY changes
-                return this.stat | 0x80;
-            case 0xFF42: return this.scy;
-            case 0xFF43: return this.scx;
-            case 0xFF44: return this.inLyEarly() ? this.ly + 1 : this.ly;
-            case 0xFF45: return this.lyc;
-            case 0xFF47: return this.bgp;
-            case 0xFF48: return this.obp0;
-            case 0xFF49: return this.obp1;
-            case 0xFF4A: return this.wy;
-            case 0xFF4B: return this.wx;
-
-            case 0xFF68: return this.bgpi;
-            case 0xFF69: return this.cgbBgPal[this.bgpi & 0x3F];
-            case 0xFF6A: return this.obpi;
-            case 0xFF6B: return this.cgbObjPal[this.obpi & 0x3F];
-        }
-        return 0xFF;
-    }
-
-    // Last LY_EARLY_DOTS of HBlank: LY (and the LY=LYC flag) already show the next line.
-    inLyEarly() {
-        return this.mode === 0 && !this.lcdOnLine && (this.lcdc & 0x80) !== 0 &&
-            this.cycles >= LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra - LY_EARLY_DOTS;
-    }
-
-    // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
-    // moment LY changes at the end of HBlank (next line's OAM scan is about to start).
-    oamBlocked() {
-        if (!(this.lcdc & 0x80)) return false;
-        const m = this.mode;
-        if (m === 2 || m === 3) return true;
-        return m === 0 && this.ly < 143 && this.inLyEarly();
-    }
-
-    // CPU access to VRAM is blocked during pixel transfer, and in the last M-cycle of the
-    // OAM scan (not on the first line after LCD on, which has no OAM scan).
-    vramBlocked() {
-        if (!(this.lcdc & 0x80)) return false;
-        const m = this.mode;
-        if (m === 3) return true;
-        return m === 2 && this.cycles >= MODE2_DOTS - 4;
-    }
-
-    // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
-    // last M-cycle and during pixel transfer; VRAM writes during pixel transfer only.
-    oamWriteBlocked() {
-        if (!(this.lcdc & 0x80)) return false;
-        const m = this.mode;
-        return m === 3 || (m === 2 && this.cycles < MODE2_DOTS - 4);
-    }
-
-    vramWriteBlocked() {
-        return this.mode === 3 && (this.lcdc & 0x80) !== 0;
-    }
-
-    // ---- DMG OAM corruption bug (Pan Docs "OAM Corruption Bug") ----------
-    // Called by the CPU (at the end of the M-cycle) for an access to FE00-FEFF or a 16-bit
-    // INC/DEC of a value in that range. During the OAM scan the PPU reads one 8-byte row of
-    // OAM per M-cycle; a CPU access in the same M-cycle corrupts that row. OAM has a 16-bit
-    // data bus, but the patterns are bitwise, so each word is handled as two bytes.
-    // kind: 0 = write, 1 = read, 2 = read during increment/decrement.
-    oamBug(kind) {
-        if (this.mode !== 2 || !(this.lcdc & 0x80) || this.mmu.cgbMode || this.mmu.cgbHardware) return;
-        // (line 0: the scan keeps its timing relative to the STAT request, see LINE0_EARLY)
-        const row = ((this.cycles - this.hblankExtra) >> 2) + OAM_BUG_ROW_OFFSET;
-        if (row < 1 || row > 19) return; // row 0 (objects 0 and 1) is never corrupted
-        const oam = this.mmu.oam;
-        const r = row << 3, p = r - 8;
-        if (kind === 0) {
-            for (let i = 0; i < 2; i++) { // first word: ((a ^ c) & (b ^ c)) ^ c
-                const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
-                oam[r + i] = ((a ^ c) & (b ^ c)) ^ c;
-            }
-            for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
-            return;
-        }
-        if (kind === 2 && row >= 4 && row < 19) {
-            // The preceding row's first word is glitched, then that row is copied both to
-            // the accessed row and to the row two before it.
-            const pp = r - 16;
-            for (let i = 0; i < 2; i++) { // (b & (a | c | d)) | (a & c & d)
-                const a = oam[pp + i], b = oam[p + i], c = oam[r + i], d = oam[p + 4 + i];
-                oam[p + i] = (b & (a | c | d)) | (a & c & d);
-            }
-            for (let i = 0; i < 8; i++) oam[r + i] = oam[pp + i] = oam[p + i];
-        }
-        // Read corruption: first word b | (a & c) (also lands in the preceding row),
-        // last three words copied from the preceding row.
-        for (let i = 0; i < 2; i++) {
-            const a = oam[r + i], b = oam[p + i], c = oam[p + 4 + i];
-            oam[r + i] = oam[p + i] = b | (a & c);
-        }
-        for (let i = 2; i < 8; i++) oam[r + i] = oam[p + i];
-    }
-
-    // T-cycle at which the PPU sees a CPU write to `addr`, relative to the end of the writing
-    // M-cycle (the CPU's T_WRITE), in CPU T-cycles; the CPU brings the PPU to that T-cycle
-    // before calling writeByte() (CPU.syncPpu).
-    // LCD on/off (LCDC bit 7) is not moved: SameBoy changes the enable bit one T-cycle after
-    // the -2 of DMG_LCDC and then delays a DMG LCD start by one more dot (display state 23),
-    // CGB LCDC_CGB(_DOUBLE) change it at 0: in all cases the LCD switches at the end of the
-    // M-cycle. Likewise BG_EN in double speed (LCDC_CGB_DOUBLE keeps it for 2 T-cycles).
-    writePhase(addr, val) {
-        const i = addr - 0xFF40;
-        if (i < 0 || i >= 0x30) return 0;
-        const mmu = this.mmu;
-        let d;
-        if (!mmu.cgbHardware) d = WP_DMG[i];
-        else {
-            const io = mmu.ioHandler;
-            if (io && io.doubleSpeed) {
-                d = WP_CGB_2X[i];
-                if (i === 0 && ((val ^ this.lcdc) & 0x81)) d = 0;
-                return d;
-            }
-            d = WP_CGB[i];
-            if (d === -2 && this.cgbRevision === 'C') d = -1;
-        }
-        if (i === 0 && ((val ^ this.lcdc) & 0x80)) d = 0;
-        return d;
-    }
-
-    // Registers that affect pixels call m3Sync() (via inPx()) BEFORE the new value is applied
-    // during pixel transfer, so the dot model has drawn the line up to "now" with the old value.
-    //
-    // Timing: with the CPU bus attached (cpu.attachBus), the CPU advances the PPU before every
-    // VRAM/OAM/IO access - for a write to one of these registers to the T-cycle writePhase()
-    // gives - so `this.cycles` is the exact dot of the write. Without a bus (callers stepping
-    // the PPU per instruction, or writing directly), it is wherever the caller left the PPU.
-    writeByte(addr, val) {
-        switch (addr) {
-            case 0xFF40: {
-                const m3 = this.inPx() && val !== this.lcdc && (this.lcdc & 0x80) !== 0;
-                if (m3) {
-                    this.m3Sync();
-                    // DMG: switching objects off during an object fetch aborts it; pixel output
-                    // resumes at once and the object is not drawn (m3_lcdc_obj_en_change_variant).
-                    const m = this.lm;
-                    if (m.stall > 0 && !this.mmu.cgbHardware && (this.lcdc & 0x02) && !(val & 0x02)) {
-                        m.stall = 0;
-                        m.sprPend = -1;
-                    }
-                }
-                if (this.linePending && !(val & 0x80)) this.flushLine(); // LCD off: complete the line
-                const wasOn = (this.lcdc & 0x80) !== 0;
-                this.lcdc = val;
-                const isOn = (val & 0x80) !== 0;
-                if (m3 && isOn) this.m3Retime();
-                if (wasOn && !isOn) {
-                    this.lm.slow = false; // the partly drawn line stays as it is
-                    // LCD off: LY=0, mode 0. this.cycles now paces blank frames. The LY=LYC
-                    // flag keeps its last value (no comparisons while off; mooneye
-                    // stat_lyc_onoff), and so does the STAT line it drives (updateStatLine).
-                    this.ly = 0;
-                    this.cycles = 0;
-                    this.mode = 0;
-                    this.stat &= ~0x03;
-                    this.windowLine = 0;
-                    this.windowEnableLatch = false;
-                    this.updateStatLine(false);
-                    this.earlyOamIrq = false;
-                    this.hblankExtra = 0;
-                    this.lyWrapped = false;
-                    this.lcdOnLine = false;
-                } else if (!wasOn && isOn) {
-                    // LCD on: line 0 starts without OAM scan, reported as mode 0 (no mode-2 or
-                    // mode-0 STAT source on this pseudo mode 0), and is 4 dots shorter.
-                    this.cycles = this.mmu.cgbHardware && this.cgbMode0Early() === 0 ? CGB_2X_LCD_ON_DOTS : 0;
-                    this.hdmaDue = false;
-                    this.windowLine = 0;
-                    this.windowEnableLatch = (this.wy === 0);
-                    this.lyWrapped = false;
-                    this.lcdOnLine = true;
-                    this.mode3Len = MODE3_MIN;
-                    this.lm.slow = false;
-                    this.enter(0, 0);
-                }
-                break;
-            }
-            case 0xFF41:
-                this.stat = (this.stat & 0x07) | (val & 0x78);
-                this.updateStatLine(true);
-                break;
-            case 0xFF42: if (this.inPx() && val !== this.scy) this.m3Sync(); this.scy = val; break;
-            case 0xFF43:
-                if (this.inPx() && val !== this.scx) {
-                    this.m3Sync();
-                    this.scx = val;
-                    if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
-                }
-                this.scx = val;
-                break;
-            case 0xFF44: break;
-            case 0xFF45:
-                this.lyc = val;
-                if (this.lcdc & 0x80) {
-                    this.updateLycFlag();
-                    this.updateStatLine(true);
-                }
-                break;
-            case 0xFF47:
-                if (this.inPx() && val !== this.bgp) this.m3PalWrite(0, val);
-                this.bgp = val; this.updateDmgPalette(0); break;
-            case 0xFF48:
-                if (this.inPx() && val !== this.obp0) this.m3PalWrite(1, val);
-                this.obp0 = val; this.updateDmgPalette(1); break;
-            case 0xFF49:
-                if (this.inPx() && val !== this.obp1) this.m3PalWrite(2, val);
-                this.obp1 = val; this.updateDmgPalette(2); break;
-            case 0xFF4A: if (this.inPx() && val !== this.wy) this.m3Sync(); this.wy = val; break;
-            case 0xFF4B:
-                if (this.inPx() && val !== this.wx) {
-                    this.m3Sync();
-                    this.wx = val;
-                    this.lm.wxDot = this.lm.dot;
-                    this.m3Retime();
-                }
-                this.wx = val;
-                break;
-
-            case 0xFF68: this.bgpi = val; break;
-            case 0xFF69: {
-                if (this.inPx()) this.m3Sync();
-                const i = this.bgpi & 0x3F;
-                this.cgbBgPal[i] = val;
-                this.updateCgbEntry(false, i);
-                if (this.bgpi & 0x80) this.bgpi = (this.bgpi & 0x80) | ((this.bgpi + 1) & 0x3F);
-                break;
-            }
-            case 0xFF6A: this.obpi = val; break;
-            case 0xFF6B: {
-                if (this.inPx()) this.m3Sync();
-                const i = this.obpi & 0x3F;
-                this.cgbObjPal[i] = val;
-                this.updateCgbEntry(true, i);
-                if (this.obpi & 0x80) this.obpi = (this.obpi & 0x80) | ((this.obpi + 1) & 0x3F);
-                break;
-            }
-        }
-    }
-
-    // ---- STAT line ------------------------------------------------------
-
-    updateLycFlag() {
-        if (this.ly === this.lyc) this.stat |= 0x04; else this.stat &= ~0x04;
-    }
-
-    // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
-    updateStatLine(raise = true) {
-        let line = false;
-        if (!(this.lcdc & 0x80)) {
-            // LCD off: only the frozen LY=LYC flag can hold the line; no IRQ while off, but
-            // a line still high when the LCD is turned back on gives no new rising edge.
-            this.statLine = (this.stat & 0x44) === 0x44;
-            return;
-        }
-        const s = this.stat;
-        switch (this.mode) {
-            case 0: line = (s & 0x08) !== 0 && !this.lcdOnLine; break;
-            case 1: line = (s & 0x10) !== 0; break;
-            case 2: line = (s & 0x20) !== 0; break;
-        }
-        if (!line && (s & 0x40) && (s & 0x04)) line = true;
-        if (line && !this.statLine && raise) this.mmu.io[0x0F] |= 2;
-        this.statLine = line;
-    }
-
-    // Set LY and mode together, then evaluate the STAT line once.
-    enter(ly, mode) {
-        this.ly = ly;
-        this.mode = mode;
-        this.stat = (this.stat & 0xFC) | mode;
-        this.updateLycFlag();
-        this.updateStatLine(true);
-    }
-
-    setMode(mode) {
-        this.mode = mode;
-        this.stat = (this.stat & 0xFC) | mode;
-        this.updateStatLine(true);
-    }
-
-    checkLYC() {
-        if (!(this.lcdc & 0x80)) return;
-        this.updateLycFlag();
-        this.updateStatLine(true);
-    }
-
-    // ---- Timing ---------------------------------------------------------
-
-    // Advance by `t` CPU T-cycles (the CPU's clock: 4 per M-cycle in either speed). Single
-    // speed: one dot per T-cycle. CGB double speed: one dot per two T-cycles; an odd T-cycle
-    // is kept in halfT, so the CPU can bring the PPU to any T-cycle of an M-cycle (CPU.syncPpu).
-    tick(t) {
-        const io = this.mmu.ioHandler;
-        if (io && io.doubleSpeed) {
-            t += this.halfT;
-            this.halfT = t & 1;
-            t >>= 1;
-        }
-        if (t > 0) this.step(t);
-    }
-
-    // CGB speed switch: the CPU is stopped for 8200 T-cycles after STOP, and the PPU's VRAM/OAM
-    // access stays locked as it was when the stall began (Pan Docs FF4D "KEY1"): begun in mode 0
-    // or 1, the PPU can read no video memory and lines drawn meanwhile are black; in mode 2 it
-    // cannot read OAM, so no objects are found; in mode 3 nothing changes.
-    speedStall(on) {
-        if (!on || !(this.lcdc & 0x80)) { this.stallLock = 0; return; }
-        const m = this.mode;
-        this.stallLock = m === 3 ? 0 : (m === 2 ? 2 : 1);
-    }
-
-    // `this.cycles` counts dots since the start of the current mode (mode 1: of the current
-    // line). With the LCD off it counts dots towards the next blank frame.
-    // Accurate mode: one state machine; the OAM scan and the mode-3 model are brought up to the
-    // current dot on every call, and every event (mode change, HDMA, line completion) is taken
-    // at its own dot, so any split of `cycles` into calls gives the same result.
-    step(cycles) {
-        if (this.accuracy === 'fast') { this.stepFast(cycles); return; }
-        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
-            this.cycles += cycles;
-            while (this.cycles >= FRAME_DOTS) {
-                this.cycles -= FRAME_DOTS;
-                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
-                this.frameComplete = true;
-            }
-            return;
-        }
-
-        this.cycles += cycles;
-        const mmu = this.mmu;
-
-        for (;;) {
-            switch (this.mode) {
-                case 2: // OAM scan, one entry every 2 dots (line 0: timed from its STAT change, as oamBug)
-                    if (this.cycles < MODE2_DOTS) { this.scanTo(this.cycles - this.hblankExtra); return; }
-                    this.scanTo(MODE2_DOTS);
-                    this.cycles -= MODE2_DOTS;
-                    this.startMode3();
-                    break;
-                case 3: { // pixel transfer: ends when the fetcher/FIFO model has drawn the line
-                    const len = this.m3End();
-                    if (len < 0) return;
-                    this.mode3Len = len;
-                    this.cycles -= len;
-                    this.finishLine();
-                    this.setMode(0);
-                    if (mmu.cgbMode) this.hdmaDue = true;
-                    break;
-                }
-                case 0: { // HBlank (376 - mode3Len dots); the model still outputs its last pixels
-                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
-                        const at = 1 - this.cgbMode0Early();
-                        if (this.cycles < at) { this.lmCatchUp(this.cycles); return; }
-                        this.lmCatchUp(at);
-                        this.hdmaDue = false;
-                        mmu.stepHDMA();
-                    }
-                    if (this.linePending) {
-                        if (this.cycles < LINE_TAIL) { this.lmCatchUp(this.cycles); return; }
-                        this.flushLine();
-                    }
-                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
-                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
-                        this.cycles -= LCD_ON_MODE0_DOTS;
-                        this.lcdOnLine = false;
-                        // No OAM scan, so no objects on this line (SameBoy Core/display.c, first
-                        // line 0 after LCD on: n_visible_objs = 0 and no add_object_from_index).
-                        this.scanIdx = 40;
-                        this.spCount = 0;
-                        this.startMode3();
-                        break;
-                    }
-                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
-                    if (this.ly === 143 && mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
-                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
-                        this.earlyOamIrq = true;
-                        if ((this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
-                    }
-                    if (this.cycles < len) return;
-                    this.cycles -= len;
-                    this.hblankExtra = 0;
-                    const ly = this.ly + 1;
-                    if (ly >= 144) {
-                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
-                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) mmu.io[0x0F] |= 2;
-                        this.earlyOamIrq = false;
-                        this.enter(ly, 1);
-                        mmu.io[0x0F] |= 1; // VBlank IRQ
-                        this.frameComplete = true;
-                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
-                            this.sgbMask = 0;
-                            this.sgbFreezeFrames = 0;
-                        }
-                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
-                    } else {
-                        this.scanIdx = 0;
-                        this.spCount = 0;
-                        this.enter(ly, 2);
-                        if (ly === this.wy) this.windowEnableLatch = true;
-                    }
-                    break;
-                }
-                case 1: { // VBlank (10 lines x 456)
-                    if (this.ly === 153 && !this.lyWrapped) {
-                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
-                        if (this.cycles < LY153_DOTS) return;
-                        this.lyWrapped = true;
-                        this.ly = 0;
-                        this.updateLycFlag();
-                        this.updateStatLine(true);
-                    }
-                    if (this.cycles < LINE_DOTS) return;
-                    this.cycles -= LINE_DOTS;
-                    if (this.lyWrapped) {
-                        this.lyWrapped = false;
-                        this.windowLine = 0;
-                        this.windowEnableLatch = (this.wy === 0);
-                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
-                        // HBlank is longer by as much, so line 1 starts on time.
-                        this.cycles += LINE0_EARLY;
-                        this.hblankExtra = LINE0_EARLY;
-                        this.scanIdx = 0;
-                        this.spCount = 0;
-                        this.enter(0, 2);
-                    } else {
-                        this.enter(this.ly + 1, 1);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    // Accurate mode, mode 3: run the line model up to the current dot and return the mode 3
-    // length if mode 3 is over by now (STAT has shown mode 0 since dot len - CGB early), else -1.
-    // Mode 3 ends END_LAG (+ OBJ_END_EARLY) dots before the model pushes its last pixel; when
-    // that pixel is less than END_WINDOW dots ahead, a dry copy of the model is run that far
-    // to see where it lands. Nothing else is predicted: a register write changes the outcome
-    // at the next call.
-    m3End() {
-        const m = this.lmEnsure();
-        const c = this.cycles;
-        if (m.dot < c) this.runLine(c, false);
-        const lim = c + (this.mmu.cgbHardware ? this.cgbMode0Early() : 0);
-        let end = m.end, drawn = m.drawn;
-        if (m.lx < 160) {
-            if (m.pEnd >= 0) { // found by an earlier look-ahead, no write since
-                end = m.pEnd; drawn = m.pDrawn;
-            } else {
-                const until = lim + END_WINDOW;
-                if (m.dot + 160 - m.lx > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
-                this.lm = lmToDry(m);
-                this.runLine(until, true);
-                this.lm = m;
-                end = DRY.end; drawn = DRY.drawn;
-                if (end >= 0) { m.pEnd = end; m.pDrawn = drawn; }
-            }
-        }
-        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
-        if (len > MODE3_MAX) len = MODE3_MAX;
-        return len <= lim ? len : -1;
-    }
-
-    // Accurate mode, mode 3: the mode 3 length if no register changes from now on (a dry run of
-    // the model to its last pixel). For cyclesUntilNextEvent and savestates only.
-    predictMode3Len() {
-        const m = this.lmEnsure();
-        let end = m.end, drawn = m.drawn;
-        if (m.lx < 160) {
-            this.lm = lmToDry(m);
-            if (DRY.dot < this.cycles) this.runLine(this.cycles, true);
-            this.runLine(BIG, true);
-            this.lm = m;
-            end = DRY.end; drawn = DRY.drawn;
-        }
-        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
-        return len > MODE3_MAX ? MODE3_MAX : len;
-    }
-
-    // The line model of the current line (started now from dot 0 if this line was begun by the
-    // fast renderer, i.e. after a switch of `accuracy` or loading a state without one).
-    lmEnsure() {
-        const m = this.lm;
-        if (!m.slow) this.beginSlow();
-        return m;
-    }
-
-    // Accurate mode, start of mode 0: the model outputs its last pixels up to mode-0 dot c.
-    lmCatchUp(c) {
-        if (this.linePending && this.lm.slow) this.runLine(this.mode3Len + c, false);
-    }
-
-    // Accurate mode, mode 2: OAM scan up to `dot` dots into mode 2 (entry i is read at dot 2i;
-    // first 10 matches in OAM order, with the object height as of that dot).
-    scanTo(dot) {
-        let i = this.scanIdx;
-        const n = dot >= MODE2_DOTS ? 40 : (dot + 1) >> 1;
-        if (i >= n) return;
-        // OAM DMA in progress: every entry read now is off-screen (Pan Docs "OAM DMA Transfer").
-        // The CPU clocks the PPU M-cycle by M-cycle while a DMA runs, so it applies per entry.
-        // Likewise while a speed-switch stall keeps OAM locked (speedStall).
-        if ((this.mmu.dmaActive && this.mmu.dmaOamWord() >= 0) || this.stallLock !== 0) { this.scanIdx = n; return; }
-        const oam = this.mmu.oam, y = this.ly;
-        const spO = this.spO, spX = this.spX, spRow = this.spRow;
-        let count = this.spCount;
-        for (; i < n && count < 10; i++) {
-            const o = i << 2;
-            const sy = oam[o] - 16;
-            if (y < sy || y >= sy + ((this.lcdc & 0x04) ? 16 : 8)) continue;
-            spO[count] = o;
-            spX[count] = oam[o + 1] - 8;
-            spRow[count] = y - sy;
-            count++;
-        }
-        this.scanIdx = count < 10 ? i : 40;
-        this.spCount = count;
-    }
-
-    // Accurate mode: end of the OAM scan. Priority order and height as the fast renderer keeps
-    // them (only used if the line is handed to it; the model needs neither).
-    scanFinish() {
-        const count = this.spCount, spX = this.spX, order = this.spOrder;
-        this.spH16 = (this.lcdc & 0x04) !== 0;
-        for (let i = 0; i < count; i++) order[i] = i;
-        if (count > 1 && (!this.mmu.cgbMode || (this.mmu.opri & 1))) {
-            for (let i = 1; i < count; i++) {
-                const v = order[i], vx = spX[v];
-                let j = i - 1;
-                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
-                order[j + 1] = v;
-            }
-        }
-    }
-
-    // The fast renderer's step() (accuracy = 'fast'), unchanged.
-    stepFast(cycles) {
-        if (!(this.lcdc & 0x80)) { // LCD off: present a blank frame every 70224 dots
-            this.cycles += cycles;
-            while (this.cycles >= FRAME_DOTS) {
-                this.cycles -= FRAME_DOTS;
-                this.pix32.fill(this.mmu.cgbMode ? pack(255, 255, 255) : this.colors32[0]);
-                this.frameComplete = true;
-            }
-            return;
-        }
-
-        this.cycles += cycles;
-
-        for (;;) {
-            switch (this.mode) {
-                case 2: // OAM Search (80 cycles)
-                    if (this.cycles < MODE2_DOTS) return;
-                    this.cycles -= MODE2_DOTS;
-                    this.startMode3();
-                    break;
-                case 3: // Pixel Transfer (mode3Len cycles)
-                    // CGB: STAT reports mode 0 a little before the pixel pipeline is done; `cycles`
-                    // keeps counting from the end of mode3Len, so it starts negative in mode 0.
-                    if (this.cycles < this.mode3Len - (this.mmu.cgbHardware ? this.cgbMode0Early() : 0)) return;
-                    this.cycles -= this.mode3Len;
-                    this.finishLine();
-                    this.setMode(0);
-                    if (this.mmu.cgbMode) this.hdmaDue = true; // HBlank DMA, see below
-                    break;
-                case 0: { // HBlank (376 - mode3Len cycles)
-                    if (this.hdmaDue) { // CGB: the HBlank DMA block starts one dot after mode 0
-                        if (this.cycles < 1 - this.cgbMode0Early()) return;
-                        this.hdmaDue = false;
-                        this.mmu.stepHDMA();
-                    }
-                    if (this.linePending) {
-                        if (this.cycles < LINE_TAIL) return;
-                        this.flushLine();
-                    }
-                    if (this.lcdOnLine) { // first line after LCD on: no OAM scan
-                        if (this.cycles < LCD_ON_MODE0_DOTS) return;
-                        this.cycles -= LCD_ON_MODE0_DOTS;
-                        this.lcdOnLine = false;
-                        this.startMode3(true); // no OAM scan: no objects on this line
-                        break;
-                    }
-                    const len = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra;
-                    if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && this.cycles >= len - CGB_EARLY_OAM_DOTS) {
-                        // CGB: the line-144 mode 2 STAT request comes 4 dots before VBlank starts.
-                        this.earlyOamIrq = true;
-                        if ((this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
-                    }
-                    if (this.cycles < len) return;
-                    this.cycles -= len;
-                    this.hblankExtra = 0;
-                    const ly = this.ly + 1;
-                    if (ly >= 144) {
-                        // DMG/CGB quirk: the mode 2 (OAM) STAT source also fires when line 144 starts
-                        if (!this.earlyOamIrq && (this.stat & 0x20) && !this.statLine) this.mmu.io[0x0F] |= 2;
-                        this.earlyOamIrq = false;
-                        this.enter(ly, 1);
-                        this.mmu.io[0x0F] |= 1; // VBlank IRQ
-                        this.frameComplete = true;
-                        if (this.sgbMask === 1 && ++this.sgbFreezeFrames >= SGB_FREEZE_TIMEOUT_FRAMES) {
-                            this.sgbMask = 0;
-                            this.sgbFreezeFrames = 0;
-                        }
-                        if (this.sgbOut) this.sgbOut.frameDone(); // SGB / colour: colour the frame
-                    } else {
-                        this.enter(ly, 2);
-                        if (ly === this.wy) this.windowEnableLatch = true;
-                    }
-                    break;
-                }
-                case 1: { // VBlank (10 lines x 456)
-                    if (this.ly === 153 && !this.lyWrapped) {
-                        // LY=153 quirk: LY (and the LYC compare) switch to 0 after 4 dots
-                        if (this.cycles < LY153_DOTS) return;
-                        this.lyWrapped = true;
-                        this.ly = 0;
-                        this.updateLycFlag();
-                        this.updateStatLine(true);
-                    }
-                    if (this.cycles < LINE_DOTS) return;
-                    this.cycles -= LINE_DOTS;
-                    if (this.lyWrapped) {
-                        this.lyWrapped = false;
-                        this.windowLine = 0;
-                        this.windowEnableLatch = (this.wy === 0);
-                        // Line 0 runs LINE0_EARLY dots ahead of its mode 2 STAT request; its
-                        // HBlank is longer by as much, so line 1 starts on time.
-                        this.cycles += LINE0_EARLY;
-                        this.hblankExtra = LINE0_EARLY;
-                        this.enter(0, 2);
-                    } else {
-                        this.enter(this.ly + 1, 1);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    // T-cycles until the next mode change, LY change, STAT/VBlank request, frameComplete or
-    // HDMA step; step(n) with n <= this value triggers nothing before its final cycle, and
-    // exactly this value triggers the transition. LCD off: <= 456 (next blank-frame tick).
-    cyclesUntilNextEvent() {
-        let r;
-        if (!(this.lcdc & 0x80)) {
-            r = FRAME_DOTS - this.cycles;
-            return r >= LINE_DOTS ? LINE_DOTS : (r > 0 ? r : 1);
-        }
-        switch (this.mode) {
-            case 2: r = MODE2_DOTS - this.cycles; break;
-            case 3: r = (this.accuracy === 'fast' ? this.mode3Len : this.predictMode3Len()) -
-                (this.mmu.cgbHardware ? this.cgbMode0Early() : 0) - this.cycles; break;
-            case 0:
-                if (this.hdmaDue) { r = 1 - this.cgbMode0Early() - this.cycles; break; }
-                r = (this.lcdOnLine ? LCD_ON_MODE0_DOTS : LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hblankExtra) - this.cycles;
-                if (this.ly === 143 && this.mmu.cgbHardware && !this.earlyOamIrq && !this.lcdOnLine && r > CGB_EARLY_OAM_DOTS) r -= CGB_EARLY_OAM_DOTS;
-                break;
-            default: r = (this.ly === 153 && !this.lyWrapped ? LY153_DOTS : LINE_DOTS) - this.cycles; break;
-        }
-        return r > 0 ? r : 1;
-    }
-
-    // Mode 2 -> 3: latch per-line state, select sprites, size mode 3.
-    // Accurate mode: the OAM scan is already done (scanTo) and the line model starts at dot 0;
-    // mode3Len is only known when mode 3 ends (m3End).
-    // noScan: first line after LCD on, which has no OAM scan (no objects).
-    startMode3(noScan = false) {
-        this.setMode(3);
-        this.lm.slow = false;
-        this.lineScx7 = this.scx & 7;
-        this.winTriggered = false;
-        this.lineBlack = this.stallLock === 1;
-        if (this.accuracy !== 'fast') {
-            this.scanFinish();
-            this.mode3Len = MODE3_MIN; // placeholder until m3End
-            this.beginSlow();
-            return;
-        }
-        if (noScan || this.stallLock !== 0) { this.spCount = 0; this.spH16 = (this.lcdc & 0x04) !== 0; } else this.scanSprites();
-        this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
-    }
-
-    // CGB in single speed: STAT (and its interrupt, VRAM access) switch to mode 0 this many
-    // dots before the end of mode3Len; the HBlank DMA starts one dot after that (hdma_timing-C).
-    cgbMode0Early() {
-        const io = this.mmu.ioHandler;
-        return io && io.doubleSpeed ? 0 : CGB_MODE0_EARLY;
-    }
-
-    // End of mode 3: the line is completed LINE_TAIL dots later (flushLine).
-    finishLine() {
-        this.linePending = true;
-    }
-
-    // Draw the line (fast path) or the rest of it (dot model), advance the window line counter.
-    flushLine() {
-        this.linePending = false;
-        const m = this.lm;
-        if (m.slow) {
-            this.runLine(0x7FFFFFFF, false);
-            m.slow = false;
-            if (m.winCount) this.windowLine++;
-        } else {
-            this.renderRange(0, 160);
-            if (this.winTriggered) this.windowLine++;
-        }
-        // drawn during a speed-switch stall without access to video memory (speedStall)
-        if (this.lineBlack) {
-            this.lineBlack = false;
-            if (this.ly < 144) this.pix32.fill(pack(0, 0, 0), this.ly * 160, this.ly * 160 + 160);
-        }
-    }
-
-    // ---- Mode 3 dot model -------------------------------------------------
-
-    // Pixel transfer in progress: mode 3, or the start of mode 0 before the line is completed.
-    inPx() {
-        return this.mode === 3 || this.linePending;
-    }
-
-    // A pixel-affecting register is about to change during pixel transfer: switch the line to
-    // the dot model (the registers have not changed since mode 3 started, so it can start
-    // from dot 0) and run it up to now: the CPU has brought the PPU to the T-cycle at which
-    // this register is written (writePhase), so the new value is used from this dot on.
-    m3Sync() {
-        if (!(this.lcdc & 0x80)) return;
-        if (!this.lm.slow) this.beginSlow();
-        this.lm.pEnd = -1; // a register changes: m3End's look-ahead is void
-        this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
-    }
-
-    // BGP/OBP0/OBP1 write in mode 3. DMG: for the pixel output in the dot of the write the
-    // palette reads as old | new (SameBoy GB_CONFLICT_PALETTE_DMG).
-    m3PalWrite(which, val) {
-        this.m3Sync();
-        if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
-        const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
-        if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
-        this.updateDmgPalette(which);
-        this.runLine(this.lm.dot + 1, false);
-    }
-
-    // Fast mode, after an LCDC/WX change in mode 3: re-derive the mode 3 length from the model.
-    // (Accurate mode needs no prediction: m3End decides at every step.)
-    m3Retime() {
-        if (this.accuracy !== 'fast' || !this.lm.slow || this.mode !== 3) return;
-        const m = this.lm;
-        const snap = Object.assign({}, m);
-        this.runLine(0x7FFFFFFF, true);
-        const end = m.end, drawn = m.drawn;
-        Object.assign(m, snap);
-        let len = end - END_LAG - (drawn ? 3 : 0);
-        if (len > MODE3_MAX) len = MODE3_MAX;
-        this.mode3Len = len;
-    }
-
-    beginSlow() {
-        const m = this.lm;
-        m.slow = true;
-        m.dot = 0;
-        m.lx = -8 - this.lineScx7;
-        m.fifoN = 0;
-        m.p = PX0 - 8 - FETCH_DOTS; // dummy tile is pushed at PX0 - 8
-        m.stage = 3;
-        m.lo = m.hi = m.attr = 0;
-        m.fTile = m.fAttr = m.fLo = m.fHi = m.fRow = 0;
-        m.fWin = false;
-        m.stall = 0;
-        m.sprPend = -1;
-        m.sprIdx = 0;
-        m.tileUsed = m.x0Used = m.drawn = false;
-        m.outLcdc = m.prevLcdc = this.lcdc;
-        m.win = false;
-        m.winX = m.bgX = m.winCount = 0;
-        m.wxDot = -1;
-        m.win0 = (this.lcdc & 0x20) !== 0;
-        m.insZero = false;
-        m.end = -1;
-        m.pEnd = -1;
-        m.pDrawn = false;
-        m.scyNow = m.scyPrev = this.scy;
-        m.oCol.fill(0);
-        // objects in X order, ties by OAM index (spO is in OAM order)
-        const ord = m.ord, spX = this.spX, n = this.spCount;
-        for (let i = 0; i < n; i++) {
-            let j = i - 1;
-            while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
-            ord[j + 1] = i;
-        }
-    }
-
-    // Run the dot model of the current line for dots [m.dot, until). dry: timing only (no
-    // VRAM reads, no output, windowLine untouched); the caller restores the state.
-    runLine(until, dry) {
-        const m = this.lm;
-        const spX = this.spX, ord = m.ord, count = this.spCount;
-        const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
-        const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
-        const late = mixLag ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
-        // pixel output (registers and palettes cannot change during one call)
-        const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
-        const plain = (this.sgbOut ? 0 : this.sgbMask) === 0;
-        const pix = this.pix32, pixBase = this.ly * 160, oCol = m.oCol;
-        let d = m.dot;
-        for (; d < until && m.lx < 160; d++) {
-            m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
-            const lcdc = this.lcdc;
-            const outLcdc = mixLag ? m.outLcdc : lcdc;
-            m.prevLcdc = m.outLcdc; // LCDC in the previous dot
-            m.outLcdc = lcdc;
-            if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
-                if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
-                const st = --m.stall;
-                if (!dry) {
-                    if (st === objLoAt) m.oLo = this.lmObjByte(m.sprPend, 0);
-                    else if (st === OBJ_HI_AT) this.selGlitch = m.oHi = this.lmObjByte(m.sprPend, 1);
-                    if (st === 0) this.lmObject(m.sprPend);
-                }
-                continue;
-            }
-            // Window: starts when the next pixel is at WX - 7; the fetcher restarts. DMG: the
-            // enable bit must already have been set a dot earlier, and a window switched on
-            // just after that point still starts one pixel late (m3_lcdc_win_en_change_multiple_wx),
-            // except in the dot in which WX changes (m3_wx_6_change).
-            if (!m.win && (lcdc & outLcdc & 0x20) && this.windowEnableLatch &&
-                (m.lx === this.wx - 7 || (mixLag && m.lx === this.wx - 6 && d !== m.wxDot))) {
-                m.win = true;
-                if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
-                m.winLx = m.lx;
-                m.winX = 0;
-                m.fifoN = 0;
-                // WX = 0 with SCX % 8 != 0: the window starts a dot later (m3_window_timing_wx_0)
-                m.p = (this.wx === 0 && (this.scx & 7)) ? d + 1 : d;
-                m.stage = 0;
-            }
-            if (m.fifoN === 0 && m.stage === 3 && d >= m.p + FETCH_DOTS) {
-                let ins = false;
-                if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
-                    m.lx = -8 - (this.scx & 7);
-                    if (!dry) this.lineScx7 = this.scx & 7;
-                } else if (mixLag && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
-                    this.wx === (m.lx < -7 ? 0 : m.lx + 7)) {
-                    // DMG: window enabled at the start of the line but switched off before WX
-                    // matched; when it would have started at a BG tile, one pixel of colour 0
-                    // goes out ahead of that tile (Pan Docs "Window"; m3_lcdc_win_en_change_multiple_wx).
-                    ins = true;
-                }
-                m.lo = m.fLo; m.hi = m.fHi; m.attr = m.fAttr;
-                m.fifoN = 8;
-                m.p = ins ? d + 1 : d;
-                m.stage = 0;
-                m.tileUsed = false;
-                m.insZero = ins;
-            }
-            if (m.stage < 3 && d - m.p >= (m.stage === 0 ? F_MAP : (m.stage === 1 ? F_LO : F_HI) + late)) this.lmFetch(d, dry);
-            if (m.fifoN === 0) continue; // waiting for the fetcher
-            // WX matching again while the window is shown, at the start of a window tile:
-            // one pixel of colour 0 is inserted.
-            if (m.win && m.fifoN === 8 && m.lx === this.wx - 7 && m.lx !== m.winLx && (lcdc & 0x20)) {
-                const x = m.lx++;
-                if (!dry) this.lmPixel(x, -1, outLcdc);
-                if (m.lx === 160) m.end = d + 1;
-                continue;
-            }
-            // Objects starting at this pixel
-            while (m.sprIdx < count && spX[ord[m.sprIdx]] < m.lx) m.sprIdx++;
-            if (m.sprIdx < count && spX[ord[m.sprIdx]] === m.lx) {
-                const s = ord[m.sprIdx++];
-                if (lcdc & 0x02) {
-                    let st;
-                    if (m.lx === -8) { // OAM X = 0
-                        st = m.x0Used ? 6 : 11;
-                        m.x0Used = true;
-                    } else {
-                        const j = 8 - m.fifoN;
-                        st = (m.tileUsed || j >= 5) ? 6 : 11 - j;
-                        m.tileUsed = true;
-                    }
-                    m.stall = st - 1;
-                    m.sprPend = s;
-                    m.drawn = true;
-                    continue;
-                }
-            }
-            if (m.insZero) { // glitch pixel (see the tile push above)
-                m.insZero = false;
-                const x = m.lx++;
-                if (!dry) this.lmPixel(x, -1, outLcdc);
-                if (m.lx === 160) m.end = d + 1;
-                continue;
-            }
-            // Pop one pixel. The mixer sees LCDC one dot late, except that BG/OBJ being
-            // switched off already reaches the first visible pixel (DMG; mealybug
-            // m3_lcdc_bg_en_change / m3_lcdc_obj_en_change, objects at OAM X = 2).
-            const i = 8 - m.fifoN--;
-            const x = m.lx++;
-            if (!dry) {
-                if (plain && x >= 0 && oCol[x + 8] === 0) { // common case of lmPixel, inlined
-                    const bit = 7 - i;
-                    const col = ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
-                    pix[pixBase + x] = cgb ? bg32[((m.attr & 7) << 2) + col]
-                        : (((x === 0 ? outLcdc & lcdc : outLcdc) & 0x01) ? bg32[col] : this.colors32[0]);
-                } else this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
-            }
-            if (m.lx === 160) m.end = d + 1;
-        }
-        m.dot = d;
-    }
-
-    // BG/window fetcher steps due at dot d.
-    lmFetch(d, dry) {
-        const m = this.lm;
-        const j = d - m.p;
-        const lcdc = this.lcdc;
-        const mmu = this.mmu;
-        const vram = mmu.vram;
-        if (m.stage === 0) {
-            if (j < F_MAP) return;
-            m.stage = 1;
-            if (m.win && !(lcdc & 0x20)) m.win = false; // window switched off: back to BG
-            m.fWin = m.win;
-            if (dry) return;
-            let a;
-            if (m.win) {
-                const wl = this.windowLine;
-                a = ((lcdc & 0x40) ? 0x1C00 : 0x1800) + (((wl >> 3) & 0x1F) << 5) + (m.winX++ & 0x1F);
-                m.fRow = wl & 7;
-            } else {
-                const y = (this.ly + this.scy) & 0xFF;
-                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (((this.scx >> 3) + m.bgX++) & 0x1F);
-                m.fRow = y & 7;
-            }
-            m.fTile = vram[a];
-            m.fAttr = mmu.cgbMode ? vram[a + 0x2000] : 0;
-        }
-        if (m.stage === 1 || m.stage === 2) {
-            const hiStep = m.stage === 2;
-            if (j < (hiStep ? F_HI : F_LO) + (mmu.cgbHardware ? CGB_DATA_LATE : 0)) return;
-            m.stage++;
-            if (dry) return;
-            let row = m.fRow;
-            // DMG and CGB-C: SCY is read again for each bitplane; CGB-D/E use the row latched at the
-            // tile map read (SameBoy: fetcher_y for models > CGB_C). CGB-C takes SCY as of the dot
-            // before the data read, i.e. at the DMG read dot (mealybug m3_scy_change2 and
-            // m3_scy_change both match their cgb_c images with this rule).
-            if (!m.fWin) {
-                if (!mmu.cgbHardware) row = (this.ly + this.scy) & 7;
-                else if (this.cgbRevision === 'C') row = (this.ly + m.scyPrev) & 7;
-            }
-            const attr = m.fAttr;
-            if (attr & 0x40) row = 7 - row;
-            const t = m.fTile;
-            // CGB: TILE_SEL reaches the fetcher a dot after the other LCDC bits (m3_lcdc_tile_sel_change)
-            const sel = mmu.cgbHardware ? m.prevLcdc : lcdc;
-            let a = (sel & 0x10) ? (t << 4) : (0x1000 + (((t ^ 0x80) - 0x80) << 4));
-            a += (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0);
-            // CGB, TILE_SEL changed in the dot of the read (Mealybug PPU documentation, "TILE_SEL"):
-            // set: the byte last read through $8000 addressing (object or BG tile data) is used;
-            // cleared: the tile index is read as data, and the $8000-addressed byte is latched.
-            // (Only lines drawn by this model update the latch.)
-            let v;
-            if (!mmu.cgbHardware) v = vram[a];
-            else if (!((sel ^ lcdc) & 0x10)) {
-                v = vram[a];
-                if (sel & 0x10) this.selGlitch = v;
-            } else if (lcdc & 0x10) v = this.selGlitch;
-            else {
-                v = t;
-                this.selGlitch = vram[(t << 4) + (row << 1) + (hiStep ? 1 : 0) + ((attr & 0x08) ? 0x2000 : 0)];
-            }
-            if (attr & 0x20) v = REV8[v];
-            if (hiStep) m.fHi = v; else m.fLo = v;
-            if (hiStep) return;
-            if (j >= F_HI) this.lmFetch(d, dry);
-        }
-    }
-
-    // Object tile data read (hi: 0 = low bitplane, 1 = high), with the OBJ size as of now.
-    // OAM DMA in progress: tile number and attributes come from the 16-bit word the DMA is
-    // writing (Pan Docs "OAM DMA Transfer"; lmObjOam gives the offset to read them from).
-    lmObjOam(s) {
-        const mmu = this.mmu;
-        if (mmu.dmaActive) { const w = mmu.dmaOamWord(); if (w >= 0) return w - 2; }
-        return this.spO[s];
-    }
-
-    lmObjByte(s, hi) {
-        const mmu = this.mmu;
-        const o = this.lmObjOam(s);
-        const attr = mmu.oam[o + 3];
-        const h16 = (this.lcdc & 0x04) !== 0;
-        let t = mmu.oam[o + 2];
-        let py = this.spRow[s] & (h16 ? 15 : 7);
-        if (attr & 0x40) py ^= h16 ? 15 : 7;
-        if (h16) t &= 0xFE;
-        const v = mmu.vram[((mmu.cgbMode && (attr & 0x08)) ? 0x2000 : 0) + (t << 4) + (py << 1) + hi];
-        return (attr & 0x20) ? REV8[v] : v;
-    }
-
-    // Object fetch done: merge its row into the object pixels ahead of the beam.
-    lmObject(s) {
-        const m = this.lm;
-        const mmu = this.mmu;
-        const cgb = !!mmu.cgbMode;
-        const o = this.spO[s];
-        const attr = mmu.oam[this.lmObjOam(s) + 3];
-        const b1 = m.oLo, b2 = m.oHi;
-        const a = (cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0)) | (attr & 0x80);
-        const cgbPrio = cgb && !(mmu.opri & 1);
-        const oCol = m.oCol, oAttr = m.oAttr, oIdx = m.oIdx;
-        const min = m.lx + 8;
-        let pos = this.spX[s] + 8;
-        for (let bit = 7; bit >= 0; bit--, pos++) {
-            if (pos < min) continue;
-            const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
-            if (col === 0) continue;
-            if (oCol[pos] === 0 || (cgbPrio && o < oIdx[pos])) {
-                oCol[pos] = col; oAttr[pos] = a; oIdx[pos] = o;
-            }
-        }
-    }
-
-    // Output pixel x (< 0: discarded) from FIFO position i (-1: colour 0), mixing in the
-    // object pixel.
-    lmPixel(x, i, lcdc) {
-        const m = this.lm;
-        const oc = x >= -8 ? m.oCol[x + 8] : 0;
-        if (x < 0) { if (oc) m.oCol[x + 8] = 0; return; }
-        const cgb = !!this.mmu.cgbMode;
-        const bit = 7 - i;
-        let col = i < 0 ? 0 : ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
-        let color;
-        if (cgb) color = this.cgbBg32[((m.attr & 7) << 2) + col];
-        else if (lcdc & 0x01) color = this.dmgBg32[col];
-        else { col = 0; color = this.colors32[0]; }
-        if (oc) {
-            m.oCol[x + 8] = 0;
-            const oa = m.oAttr[x + 8];
-            if (!(lcdc & 0x02)) { /* objects switched off: fetched pixels are not shown */ }
-            else if ((cgb && !(lcdc & 0x01)) || col === 0 || !((cgb && (m.attr & 0x80)) || (oa & 0x80))) {
-                color = (cgb ? this.cgbObj32 : this.dmgObj32)[(oa & 0x7F) + oc];
-            }
-        }
-        const mask = this.sgbOut ? 0 : this.sgbMask; // SGB output: masked when the frame is coloured
-        if (mask === 1) return;
-        if (mask === 2 || mask === 3) color = mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255);
-        this.pix32[this.ly * 160 + x] = color;
-    }
-
-    // OAM scan: first 10 objects on this line in OAM order, plus priority order.
-    scanSprites() {
-        const oam = this.mmu.oam;
-        const y = this.ly;
-        const h16 = (this.lcdc & 0x04) !== 0;
-        const height = h16 ? 16 : 8;
-        const spO = this.spO, spX = this.spX, spRow = this.spRow, order = this.spOrder;
-        let count = 0;
-        for (let i = 0; i < 40 && count < 10; i++) {
-            const o = i << 2;
-            const sy = oam[o] - 16;
-            if (y < sy || y >= sy + height) continue;
-            spO[count] = o;
-            spX[count] = oam[o + 1] - 8;
-            spRow[count] = y - sy;
-            order[count] = count;
-            count++;
-        }
-        this.spCount = count;
-        this.spH16 = h16;
-        if (count === 0) return;
-        this.sprDone.fill(0);
-
-        // Priority order, winner first. Entries are already in OAM index order.
-        // CGB (OPRI bit0 = 0): OAM index. DMG / OPRI=1: smaller X, then OAM index.
-        if (!this.mmu.cgbMode || (this.mmu.opri & 1)) {
-            for (let i = 1; i < count; i++) {
-                const v = order[i];
-                const vx = spX[v];
-                let j = i - 1;
-                while (j >= 0 && spX[order[j]] > vx) { order[j + 1] = order[j]; j--; }
-                order[j + 1] = v;
-            }
-        }
-    }
-
-    // Pan Docs "Mode 3 length" approximation (registers as at the start of mode 3).
-    computeMode3Len() {
-        let len = MODE3_MIN + this.lineScx7;
-        const lcdc = this.lcdc;
-        const wx = this.wx;
-        let winStart = 999;
-        if ((lcdc & 0x20) && this.windowEnableLatch && wx <= 166) {
-            len += 6;
-            if (wx === 0 && this.lineScx7) len++; // see runLine
-            winStart = wx - 7; // < 0 for WX < 7: objects left of the screen see window tiles too
-        }
-        const count = this.spCount;
-        if (count && (lcdc & 0x02)) {
-            // objects in X order (insertion sort of <= 10 entries)
-            const spX = this.spX, ord = this.penOrder, seen = this.penSeen;
-            for (let i = 0; i < count; i++) {
-                let j = i - 1;
-                while (j >= 0 && spX[ord[j]] > spX[i]) { ord[j + 1] = ord[j]; j--; }
-                ord[j + 1] = i;
-            }
-            let nSeen = 0, drawn = false;
-            const scx = this.scx;
-            for (let k = 0; k < count; k++) {
-                const x = spX[ord[k]];       // screen X of the leftmost pixel (-8..247)
-                if (x >= 160) continue;      // OAM X >= 168: not drawn, no penalty
-                let key, rem;
-                if (x === -8) {
-                    // OAM X = 0: 11 dots regardless of SCX for the first such object; further
-                    // objects at X = 0 share its fetch like objects on the same tile (6 dots).
-                    key = 0x200;
-                    rem = 7;
-                } else if (x >= winStart) {
-                    const c = x - wx + 7;    // window coordinate
-                    key = 0x100 | ((c >> 3) & 0xFF);
-                    rem = 7 - (c & 7);
-                } else {
-                    const c = x + scx;       // background coordinate (may be < 0 near x=0)
-                    key = (c >> 3) & 0xFF;
-                    rem = 7 - (c & 7);
-                }
-                let dup = false;
-                for (let s = 0; s < nSeen; s++) if (seen[s] === key) { dup = true; break; }
-                if (!dup) {
-                    seen[nSeen++] = key;
-                    if (rem > 2) len += rem - 2;
-                }
-                len += 6;
-                drawn = true;
-            }
-            // The CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends
-            // (mooneye intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this
-            // model shows it at the end of an M-cycle: end 3 dots earlier to match.
-            if (drawn) len -= 3;
-        }
-        return len > MODE3_MAX ? MODE3_MAX : len;
-    }
-
-    // ---- SGB hooks ------------------------------------------------------
-
-    setSgbMask(mode) {
-        this.sgbMask = mode & 3;
-        this.sgbFreezeFrames = 0;
-    }
-
-    // PAL_TRN: capture 4KB of tile data currently in VRAM as system palette memory.
-    sgbPaletteTransfer() {
-        const vram = this.mmu.vram;
-        const base = (this.lcdc & 0x10) ? 0x0000 : 0x0800;
-        for (let i = 0; i < 2048; i++) {
-            this.sgbPalettes[i] = vram[base + i * 2] | (vram[base + i * 2 + 1] << 8);
-        }
-        this.sgbPalettesLoaded = true;
-    }
-
-    // Set SGB palette idx (0..3) to four BGR555 colours. Only palette 0 is used for display
-    // (no attribute files), applied to the whole DMG screen.
-    setSgbPalette(idx, colors) {
-        if (!colors || idx < 0 || idx > 3) return;
-        for (let i = 0; i < 4; i++) this.sgbPal[idx * 4 + i] = colors[i] & 0x7FFF;
-        this.sgbColorEnabled = true;
-        this.rebuildDmgPalettes();
-    }
-
-    // PAL_SET: pick four palettes out of the system palette memory
-    sgbPaletteSet(ids) {
-        if (!this.sgbPalettesLoaded) return;
-        for (let p = 0; p < 4; p++) {
-            const base = (ids[p] & 0x1FF) * 4;
-            this.setSgbPalette(p, [this.sgbPalettes[base], this.sgbPalettes[base + 1],
-                this.sgbPalettes[base + 2], this.sgbPalettes[base + 3]]);
-        }
-    }
-
-    // ---- Rendering ------------------------------------------------------
-
-    // Draw pixels [x0, x1) of the current line with the current register values.
-    renderRange(x0, x1) {
-        // Window state must advance even when the SGB mask hides the picture.
-        const winStart = this.windowStartIn(x0, x1);
-        const mask = this.sgbOut ? 0 : this.sgbMask; // SGB output: masked when the frame is coloured
-        if (mask === 1) return; // Freeze: keep previous frame
-        if (mask === 2 || mask === 3) {
-            const base = this.ly * 160;
-            this.pix32.fill(mask === 2 ? pack(0, 0, 0) : pack(255, 255, 255), base + x0, base + x1);
-            return;
-        }
-        this.renderBackground(x0, x1, winStart);
-        this.renderSprites(x0, x1);
-    }
-
-    // First pixel in [x0, x1) that shows the window (x1 if none). The window starts when the
-    // beam reaches WX-7 while it is enabled; once started on a line it may be switched off
-    // and on again (LCDC bit 5) and resumes at the same window coordinates.
-    windowStartIn(x0, x1) {
-        const wx = this.wx;
-        if (!(this.lcdc & 0x20) || wx > 166 || !this.windowEnableLatch) return x1;
-        const start = wx < 7 ? 0 : wx - 7;
-        if (start >= x1) return x1;
-        if (start < x0) {
-            if (!this.winTriggered) return x1; // enabled after WX was passed: not this line
-            return x0;
-        }
-        this.winTriggered = true;
-        return start;
-    }
-
-    renderBackground(x0 = 0, x1 = 160, winStart = this.windowStartIn(x0, x1)) {
-        const mmu = this.mmu;
-        const vram = mmu.vram;
-        const cgb = !!mmu.cgbMode;
-        const lcdc = this.lcdc;
-        const y = this.ly;
-        const out = this.pix32;
-        const lineBase = y * 160;
-        const bgIdx = this.bgIdx;
-        const bgPrio = this.bgPrio;
-        const wx = this.wx;
-        const winY = this.windowLine;
-
-        // DMG with BG/window disabled: blank of shade 0
-        if (!cgb && !(lcdc & 0x01)) {
-            out.fill(this.colors32[0], lineBase + x0, lineBase + x1);
-            bgIdx.fill(0, x0, x1);
-            bgPrio.fill(0, x0, x1);
-            return;
-        }
-
-        const pal32 = cgb ? this.cgbBg32 : this.dmgBg32;
-        const signed = !(lcdc & 0x10);
-
-        // Segment 1: background [x0, winStart); Segment 2: window [winStart, x1)
-        for (let seg = 0; seg < 2; seg++) {
-            let x, xe, coordX0, mapBase, rowOff, fineY;
-            if (seg === 0) {
-                x = x0; xe = winStart;
-                coordX0 = this.scx;
-                mapBase = (lcdc & 0x08) ? 0x1C00 : 0x1800;
-                const yy = y + this.scy;
-                rowOff = ((yy >> 3) & 0x1F) << 5;
-                fineY = yy & 7;
-            } else {
-                x = winStart; xe = x1;
-                coordX0 = 7 - wx;
-                mapBase = (lcdc & 0x40) ? 0x1C00 : 0x1800;
-                rowOff = ((winY >> 3) & 0x1F) << 5;
-                fineY = winY & 7;
-            }
-
-            while (x < xe) {
-                const cx = coordX0 + x;
-                const fx = cx & 7;
-                let n = 8 - fx;
-                if (n > xe - x) n = xe - x;
-                const mapOff = mapBase + rowOff + ((cx >> 3) & 0x1F);
-                let tileId = vram[mapOff];
-                let ty = fineY, bankOff = 0, palBase = 0, xFlip = false, prio = 0;
-                if (cgb) {
-                    const attr = vram[mapOff + 0x2000];
-                    palBase = (attr & 7) << 2;
-                    bankOff = (attr & 0x08) ? 0x2000 : 0;
-                    xFlip = (attr & 0x20) !== 0;
-                    if (attr & 0x40) ty = 7 - ty;
-                    prio = (attr & 0x80) ? 1 : 0;
-                }
-                if (signed && tileId > 127) tileId -= 256;
-                const tOff = (signed ? 0x1000 : 0) + tileId * 16 + ty * 2 + bankOff;
-                const b1 = vram[tOff];
-                const b2 = vram[tOff + 1];
-                for (let i = 0; i < n; i++) {
-                    const bit = xFlip ? (fx + i) : (7 - fx - i);
-                    const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
-                    bgIdx[x] = col;
-                    bgPrio[x] = prio;
-                    out[lineBase + x] = pal32[palBase + col];
-                    x++;
-                }
-            }
-        }
-    }
-
-    // Objects selected by scanSprites(), clipped to pixels [x0, x1). Tile number, attributes
-    // and tile data are read now (current OAM/VRAM/palettes); LCDC bit 1 is checked per range.
-    renderSprites(x0 = 0, x1 = 160) {
-        const lcdc = this.lcdc;
-        const count = this.spCount;
-        if (!(lcdc & 0x02) || count === 0) return;
-
-        const mmu = this.mmu;
-        const oam = mmu.oam;
-        const vram = mmu.vram;
-        const cgb = !!mmu.cgbMode;
-        const h16 = this.spH16;
-        const height = h16 ? 16 : 8;
-        const spO = this.spO, spX = this.spX, spRow = this.spRow, order = this.spOrder;
-
-        // Resolve per pixel: first sprite in priority order with an opaque pixel wins,
-        // then BG priority is applied to that winner only. sprDone is cleared per line.
-        const out = this.pix32;
-        const lineBase = this.ly * 160;
-        const bgIdx = this.bgIdx, bgPrio = this.bgPrio, done = this.sprDone;
-        const masterPrio = cgb && !(lcdc & 0x01); // CGB: BG loses all priority
-        const obj32 = cgb ? this.cgbObj32 : this.dmgObj32;
-
-        for (let k = 0; k < count; k++) {
-            const s = order[k];
-            const sx0 = spX[s];
-            if (sx0 >= x1 || sx0 + 8 <= x0) continue;
-            const o = spO[s];
-            const attr = oam[o + 3];
-            let py = spRow[s];
-            if (attr & 0x40) py = height - 1 - py;
-            let t = oam[o + 2];
-            if (h16) t &= 0xFE;
-            if (py >= 8) { py -= 8; t += 1; }
-            const addr = ((cgb && (attr & 0x08)) ? 0x2000 : 0) + t * 16 + py * 2;
-            const b1 = vram[addr], b2 = vram[addr + 1];
-            const xFlip = (attr & 0x20) !== 0;
-            const behind = (attr & 0x80) !== 0;
-            const palBase = cgb ? ((attr & 7) << 2) : ((attr & 0x10) ? 4 : 0);
-            const pe = x1 - sx0 < 8 ? x1 - sx0 : 8;
-            for (let px = x0 > sx0 ? x0 - sx0 : 0; px < pe; px++) {
-                const sx = sx0 + px;
-                if (done[sx]) continue;
-                const bit = xFlip ? px : (7 - px);
-                const col = ((b1 >> bit) & 1) | (((b2 >> bit) & 1) << 1);
-                if (col === 0) continue;
-                done[sx] = 1;
-                if (!masterPrio && bgIdx[sx] !== 0 && (bgPrio[sx] || behind)) continue;
-                out[lineBase + sx] = obj32[palBase + col];
-            }
-        }
-    }
-
-    renderFrame() {
-        if (!this.ctx) return;
-        // SGB / colour: with an SGB border the SGB draws the 256x224 picture itself
-        if (this.sgbOut && this.sgbOut.borderShown) this.sgbOut.present(this.ctx);
-        else this.ctx.putImageData(this.frameBuffer, 0, 0);
-    }
-
-    // ---- Save states ----------------------------------------------------
-
-    save() {
-        return {
-            lcdc: this.lcdc,
-            stat: this.stat,
-            scy: this.scy,
-            scx: this.scx,
-            ly: this.ly,
-            lyc: this.lyc,
-            bgp: this.bgp,
-            obp0: this.obp0,
-            obp1: this.obp1,
-            wy: this.wy,
-            wx: this.wx,
-            cgbBgPal: Array.from(this.cgbBgPal),
-            cgbObjPal: Array.from(this.cgbObjPal),
-            bgpi: this.bgpi,
-            obpi: this.obpi,
-            mode: this.mode,
-            cycles: this.cycles,
-            frameComplete: this.frameComplete,
-            statLine: this.statLine,
-            earlyOamIrq: this.earlyOamIrq,
-            hblankExtra: this.hblankExtra,
-            windowLine: this.windowLine,
-            windowEnableLatch: this.windowEnableLatch,
-            sgbMask: this.sgbMask,
-            sgbFreezeFrames: this.sgbFreezeFrames,
-            sgbColorEnabled: this.sgbColorEnabled,
-            sgbPal: Array.from(this.sgbPal),
-            sgbPalettesLoaded: this.sgbPalettesLoaded,
-            sgbPalettes: this.sgbPalettesLoaded ? Array.from(this.sgbPalettes) : null,
-            // incremental line state (absent in older states). Accurate mode in mode 3: the
-            // length the line will have if nothing changes, so a 'fast' PPU can resume it.
-            mode3Len: (this.accuracy !== 'fast' && this.mode === 3 && (this.lcdc & 0x80) && this.lm.slow)
-                ? this.predictMode3Len() : this.mode3Len,
-            accuracy: this.accuracy,
-            scanIdx: this.scanIdx,
-            lineScx7: this.lineScx7,
-            selGlitch: this.selGlitch,
-            hdmaDue: this.hdmaDue,
-            lm: this.lm.slow ? this.saveLineModel() : null,
-            linePending: this.linePending,
-            winTriggered: this.winTriggered,
-            lyWrapped: this.lyWrapped,
-            lcdOnLine: this.lcdOnLine,
-            cgbRevision: this.cgbRevision,
-            halfT: this.halfT,
-            stallLock: this.stallLock,
-            lineBlack: this.lineBlack,
-            spH16: this.spH16,
-            spO: Array.from(this.spO.subarray(0, this.spCount)),
-            spX: Array.from(this.spX.subarray(0, this.spCount)),
-            spRow: Array.from(this.spRow.subarray(0, this.spCount)),
-            spOrder: Array.from(this.spOrder.subarray(0, this.spCount)),
-            // pixels of a partly drawn line (not otherwise part of the state)
-            linePixels: (this.lm.slow && this.lm.lx > 0 && this.ly < 144)
-                ? Array.from(this.pix32.subarray(this.ly * 160, this.ly * 160 + Math.min(160, this.lm.lx))) : null
-        };
-    }
-
-    saveLineModel() {
-        const out = {};
-        for (const [k, v] of Object.entries(this.lm)) out[k] = ArrayBuffer.isView(v) ? Array.from(v) : v;
-        return out;
-    }
-
-    loadLineModel(data) {
-        const m = this.lm;
-        m.slow = false;
-        m.oCol.fill(0);
-        if (!data || typeof data !== 'object' || !this.inPx()) return;
-        for (const [k, v] of Object.entries(m)) {
-            if (!(k in data)) continue;
-            if (ArrayBuffer.isView(v)) { if (Array.isArray(data[k])) v.set(data[k].slice(0, v.length)); }
-            else if (typeof data[k] === typeof v) m[k] = data[k];
-        }
-    }
-
-    load(data) {
-        if (!data) return;
-        this.lcdc = data.lcdc ?? 0;
-        this.stat = data.stat ?? 0;
-        this.scy = data.scy ?? 0;
-        this.scx = data.scx ?? 0;
-        this.ly = data.ly ?? 0;
-        this.lyc = data.lyc ?? 0;
-        this.bgp = data.bgp ?? 0;
-        this.obp0 = data.obp0 ?? 0;
-        this.obp1 = data.obp1 ?? 0;
-        this.wy = data.wy ?? 0;
-        this.wx = data.wx ?? 0;
-        if (data.cgbBgPal) this.cgbBgPal.set(data.cgbBgPal.slice(0, 64));
-        if (data.cgbObjPal) this.cgbObjPal.set(data.cgbObjPal.slice(0, 64));
-        this.bgpi = data.bgpi ?? 0;
-        this.obpi = data.obpi ?? 0;
-        this.mode = data.mode ?? 2;
-        this.cycles = data.cycles ?? 0;
-        this.frameComplete = !!data.frameComplete;
-        this.earlyOamIrq = !!data.earlyOamIrq; // absent in older states
-        this.hblankExtra = data.hblankExtra === LINE0_EARLY ? LINE0_EARLY : 0; // absent in older states
-        this.windowLine = data.windowLine || 0;
-        this.windowEnableLatch = !!data.windowEnableLatch;
-        this.sgbMask = data.sgbMask || 0;
-        this.sgbFreezeFrames = data.sgbFreezeFrames || 0;
-        this.sgbColorEnabled = !!data.sgbColorEnabled;
-        this.sgbPal.fill(0);
-        if (data.sgbPal) this.sgbPal.set(data.sgbPal.slice(0, 16));
-        this.sgbPalettes.fill(0);
-        this.sgbPalettesLoaded = !!(data.sgbPalettesLoaded && data.sgbPalettes);
-        if (this.sgbPalettesLoaded) this.sgbPalettes.set(data.sgbPalettes.slice(0, 2048));
-
-        this.rebuildAllPalettes();
-
-        this.lyWrapped = !!data.lyWrapped;
-        this.lcdOnLine = !!data.lcdOnLine;
-        this.cgbRevision = data.cgbRevision === 'C' ? 'C' : 'D'; // absent in older states
-        this.halfT = data.halfT === 1 ? 1 : 0; // absent in older states
-        this.stallLock = data.stallLock === 1 || data.stallLock === 2 ? data.stallLock : 0;
-        this.lineBlack = !!data.lineBlack;
-        // absent in older states: their lines were completed when mode 3 ended
-        this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
-        this.selGlitch = 0;
-        this.hdmaDue = !!data.hdmaDue && this.mode === 0;
-        if (typeof data.mode3Len === 'number') {
-            this.mode3Len = data.mode3Len;
-            this.lineScx7 = data.lineScx7 || 0;
-            this.selGlitch = (data.selGlitch || 0) & 0xFF;
-            this.winTriggered = !!data.winTriggered;
-            this.spH16 = !!data.spH16;
-            const n = Math.min(10, (data.spO && data.spO.length) || 0);
-            this.spCount = n;
-            if (n) {
-                this.spO.set(data.spO.slice(0, n));
-                this.spX.set(data.spX.slice(0, n));
-                this.spRow.set(data.spRow.slice(0, n));
-                this.spOrder.set(data.spOrder.slice(0, n));
-            }
-            this.sprDone.fill(0);
-            // Line model of a line with mid-mode-3 writes (states without it - including
-            // older ones split by the previous renderer - redraw the line when mode 3 ends).
-            this.loadLineModel(data.lm);
-            const drawn = this.lm.slow ? Math.min(160, Math.max(0, this.lm.lx)) : 0;
-            if (drawn > 0 && Array.isArray(data.linePixels) && this.ly < 144) {
-                this.pix32.set(data.linePixels.slice(0, drawn), this.ly * 160);
-            }
-        } else {
-            // Old state: it was timed with the fixed 172/204 split; finish this line that way.
-            this.mode3Len = MODE3_MIN;
-            this.lm.slow = false;
-            this.lineScx7 = this.scx & 7;
-            this.winTriggered = false;
-            this.spCount = 0;
-            if (this.mode === 3 && this.ly < 144) this.scanSprites();
-        }
-        // Accurate mode's OAM scan position (absent in older and in fast-mode states: a scan
-        // in progress starts over; spO.. then hold the previous line's objects).
-        if (typeof data.scanIdx === 'number' && (data.accuracy !== 'fast' || this.accuracy === 'fast' || this.mode !== 2)) {
-            this.scanIdx = Math.max(0, Math.min(40, data.scanIdx | 0));
-        } else if (this.mode === 2) {
-            this.scanIdx = 0;
-            this.spCount = 0;
-        } else {
-            this.scanIdx = 40;
-        }
-        // Accurate mode: a line in pixel transfer without a line model (state made by the fast
-        // renderer) is replayed by the model from its first dot.
-        if (this.accuracy !== 'fast' && (this.lcdc & 0x80) && this.inPx() && !this.lm.slow && this.ly < 144) {
-            this.beginSlow();
-            this.runLine(this.mode === 3 ? this.cycles : this.mode3Len + this.cycles, false);
-        }
-
-        // Restore STAT line state without raising a spurious interrupt
-        if (typeof data.statLine === 'boolean') this.statLine = data.statLine;
-        else this.updateStatLine(false);
-    }
-}
-
-return { DEFAULT_DMG_COLORS, COLOR_CORRECTION_MODES, colorLut, VARIABLE_MODE3, PPU };
+return { MMU, MBC7, HuC1, HuC3, CAMERA_W, CAMERA_H, cameraTestPattern, cameraProcess, PocketCamera, MMM01, mmm01HeaderBase, MBC6, TAMA5, createMapper, MAPPER_MBC_TYPE };
 })();
 
 // ---- js/apu.js ----
@@ -5637,9 +6622,37 @@ const DUTY_TABLE = [
     [0, 1, 1, 1, 1, 1, 1, 0]
 ];
 
-// Extra T-cycles before the first duty step after a pulse trigger
-const PULSE_START_DELAY = 8;
-const PULSE_RESTART_DELAY = 4;
+// ---------------------------------------------------------------------------
+// Timing model (after SameBoy Core/apu.c, read-only reference).
+//
+// The APU runs on a 2 MHz clock: one APU tick = APU_TICK system cycles. `clk` counts system
+// cycles since the APU was powered on, so the tick count is clk >> 1. The pulse and noise
+// units and the channel-1 sweep run at 1 MHz, derived from the 2 MHz clock by a divider
+// whose phase SameBoy calls lf_div: 1 at power-on (GB_apu_init), toggled by every 2 MHz tick
+// (GB_apu_run: `lf_div ^= cycles & 1`), so lfDiv = 1 ^ ((clk >> 1) & 1). A 1 MHz edge (the
+// unit SameBoy counts as sweep_cycles) is a tick on which lf_div becomes 0: clk = 2 mod 4.
+// A CPU access sees the APU at the end of its M-cycle (cpu.js T_WRITE / T_READ), which is
+// what SameBoy's GB_apu_write / GB_apu_read see after GB_apu_run(force); in single speed an
+// M-cycle is 2 ticks (lfDiv is 1 at every access), in CGB double speed 1 tick (it alternates).
+//
+// Hardware revisions where SameBoy distinguishes them: DMG, CGB-C (also stands for CGB-0..B),
+// CGB-D and CGB-E. SameBoy's model enum orders them DMG < CGB-C < CGB-D < CGB-E, and its
+// `model <= GB_MODEL_CGB_C` tests include the DMG; the numbers below keep that order.
+// ---------------------------------------------------------------------------
+const APU_TICK = 2;               // system cycles per 2 MHz APU tick
+const CLK_MASK = 0x3FFFFFFF;      // clk wraps here (a multiple of every phase it is used for)
+const MODEL_DMG = 0;
+const MODEL_CGB_C = 3;
+const MODEL_CGB_D = 4;
+const MODEL_CGB_E = 5;
+const CGB_REVISIONS = { C: MODEL_CGB_C, D: MODEL_CGB_D, E: MODEL_CGB_E };
+// NR10 write while a sweep calculation's reload timer has just expired, CGB-C double speed
+// (SameBoy nr10_write_glitch: "Two of my CGB-Cs, CGB-A" instance table).
+const NR10_CORRUPTION = [7, 7, 5, 7, 3, 3, 5, 7];
+// NR43 write on the tick the noise counter reloaded: extra 2 MHz ticks before the next
+// increment, by alignment (SameBoy GB_apu_write NR43: {2,1,0,3} above CGB-C, {2,1,4,3} up to it).
+const NOISE_RELOAD_ALIGN = [2, 1, 0, 3];
+const NOISE_RELOAD_ALIGN_OLD = [2, 1, 4, 3];
 // NRx2 write while the channel is running (CGB-E behaviour, SameSuite channel_*_volume/nrx2_glitch):
 // the volume changes depending on the old and new register values (zombie mode).
 function envelopeWriteGlitch(ch, val) {
@@ -5661,42 +6674,10 @@ function envelopeWriteGlitch(ch, val) {
     }
 }
 
-// Cycles between a sweep update and the overflow check of the following calculation
-const SWEEP_CHECK_DELAY = 32;
-// Noise: minimum cycles from a trigger to the start of stage 1 (see NoiseChannel.trigger)
-const NOISE_START_LOOKAHEAD = 4;
-const NOISE_START_LOOKAHEAD_FAST = 8;
-const NOISE_RESTART_EXTRA = 8;
-// Stage 1 of the noise divider (divisor code > 0) only (re)starts on the ticks of an 8-cycle grid
-// anchored at the APU's power-on (APU clk = NOISE_GRID_PHASE mod NOISE_GRID). The same grid places
-// the first tick after a trigger and the restart after an NR43 write that lands on a counter tick
-// (this replaces the fitted table [2,1,0,3][(clk/2)&3]*2 = (4 - clk) & 7 for the even clk a CPU
-// access can have; SameBoy apu.c indexes the same table by its 2-MHz `alignment` counter).
-const NOISE_GRID = 8;
-const NOISE_GRID_PHASE = 4;
-const SWEEP_TRIGGER_CHECK_DELAY = 36;
-const SWEEP_OVERFLOW_DELAY = 4;
-const SWEEP_TRIGGER_LOCK = 12;
-// CGB: restarting a running channel right after a negate-mode sweep update (within the window)
-// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1).
-// FITTED (still): SameBoy explains this with channel_1_restart_hold (2 - lf_div [+2 on CGB
-// other than D] 2-MHz ticks) interacting with its 2-MHz sweep-calculation pipeline and the
-// 1-MHz phase (lf_div); this APU has neither, so the two numbers stand in for them.
-const SWEEP_NEG_RESTART_WINDOW = 8;
-const SWEEP_NEG_RESTART_EXTRA = 2;
-
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
 
-// DMG wave-channel quirks, in APU cycles as seen by readByte/writeByte (the APU is
-// stepped after each instruction, so an access sees the state at the start of its
-// instruction; trigger writes are shifted the same way, so relative timing holds).
-// Both are pinned down by blargg dmg_sound 09/10/12 (neighbouring values fail).
-// Exact only when the trigger and the access use instructions whose memory
-// access falls in the same M-cycle (the tests use LDH for both).
-const WAVE_DMG_ACCESS_WINDOW = 2; // wave RAM reachable only right after a sample read (age < 2)
-const WAVE_CORRUPT_MIN = 1;       // retrigger corrupts wave RAM if MIN < timer <= MAX,
-const WAVE_CORRUPT_MAX = 3;       // i.e. the next sample read is 2-3 cycles away
+const DMG_POWER_ON_WAVE = [0x84, 0x40, 0x43, 0xAA, 0x2D, 0x78, 0x92, 0x3C, 0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA];
 
 class APU {
     constructor() {
@@ -5710,6 +6691,9 @@ class APU {
         // DMG-only quirks).
         this.cgbMode = true;
         this.mmu = null;
+        // CGB revision for the quirks SameBoy models per revision ('C' stands for CGB-0..C,
+        // 'D', 'E'). Configuration, not machine state. SameSuite targets CGB-E.
+        this.cgbRevision = 'E';
 
         // Audio Registers
         this.nr10 = 0; this.nr11 = 0; this.nr12 = 0; this.nr13 = 0; this.nr14 = 0;
@@ -5734,7 +6718,23 @@ class APU {
         this.divStopped = false; // system counter halted (CGB speed switch): no DIV-APU events
         this.fsStep = 0;
         this.fsSkip = false;
-        this.clk = 0; // cycles since power-on (aligns the noise channel's divider)
+        this.fsPending = false; // DIV-APU event due before the next APU tick (see stepChunk)
+        this.mLen = 4;          // system cycles per CPU M-cycle (2 in CGB double speed), set by step()
+        this.clk = 0; // system cycles since power-on, mod CLK_MASK + 1 (lfDiv, noise alignment)
+        this.duringDivWrite = false; // a DIV write is clocking the frame sequencer (SameBoy during_div_write)
+
+        // Channel-1 sweep pipeline (SameBoy GB_apu_t fields in brackets). The new frequency is
+        // computed at a sweep tick from the addend of the previous calculation; the addend for the
+        // next one and its overflow check only complete sweepReload + sweepCalc 1 MHz edges later.
+        this.sweepCountdown = 0;     // [square_sweep_countdown] 3-bit, +1 per sweep tick, calculates at 7
+        this.sweepCalc = 0;          // [square_sweep_calculate_countdown] 1 MHz edges, starts at the shift
+        this.sweepReload = 0;        // [square_sweep_calculate_countdown_reload_timer] 1 MHz edges first
+        this.sweepAddend = 0;        // [sweep_length_addend]
+        this.sweepShadow = 0;        // [shadow_sweep_sample_length]
+        this.sweepUnshifted = false; // [unshifted_sweep] calculation started with shift 0
+        this.sweepInstant = false;   // [square_sweep_instant_calculation_done]
+        this.ch1RestartHold = 0;     // [channel_1_restart_hold] 2 MHz ticks after a trigger
+        this.ch1Completed = 0;       // [channel1_completed_addend]
 
         // Channels
         this.ch1 = new PulseChannel(1);
@@ -5968,7 +6968,38 @@ class APU {
         const m = this.mmu;
         if (m && typeof m.cgbHardware === 'boolean') this.cgbMode = m.cgbHardware;
         else if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
-        this.ch1.delayedSweepCheck = this.cgbMode;
+    }
+
+    // Hardware model number (MODEL_*), from cgbMode and cgbRevision.
+    get model() {
+        return this.cgbMode ? (CGB_REVISIONS[this.cgbRevision] ?? MODEL_CGB_E) : MODEL_DMG;
+    }
+
+    // CGB double speed: the APU then gets one 2 MHz tick per CPU M-cycle instead of two.
+    get doubleSpeed() {
+        const io = this.mmu && this.mmu.ioHandler;
+        return !!(io && io.doubleSpeed);
+    }
+
+    // SameBoy apu.lf_div: the 1 MHz phase, 1 at power-on, toggled every 2 MHz tick.
+    lfDiv() {
+        return ((this.clk >> 1) & 1) ^ 1;
+    }
+
+    // SameBoy apu.noise_channel.alignment & 3: 2 MHz ticks since power-on, mod 4.
+    alignment() {
+        return (this.clk >> 1) & 3;
+    }
+
+    // CPU write phase of an APU register: T-cycles relative to the CPU's T_WRITE at which the
+    // write reaches the APU (0 = at T_WRITE, the end of the M-cycle). SameBoy's cycle_write
+    // conflict maps (sm83_cpu.c) give no APU register a phase of its own: the one entry,
+    // NR10 in CGB double speed (GB_CONFLICT_NR10_CGB_DOUBLE), still commits the write after
+    // all pending cycles (pending - 1, then 1 more); in between it raises
+    // apu_output.square_sweep_disable_stepping for CGB-C and older, a flag apu.c never reads.
+    // So every APU register (FF10-FF3F, wave RAM included) is written at T_WRITE.
+    writePhase(addr) {
+        return 0;
     }
 
     // Zeroes all NRxx registers, channel state and output routing.
@@ -5990,6 +7021,11 @@ class APU {
         this.ch2.reset();
         this.ch3.reset();
         this.ch4.reset();
+
+        // Power on/off clears the whole sweep pipeline (SameBoy GB_apu_init / NR52 memset)
+        this.sweepCountdown = 0; this.sweepCalc = 0; this.sweepReload = 0;
+        this.sweepAddend = 0; this.sweepShadow = 0; this.sweepUnshifted = false; this.sweepInstant = false;
+        this.ch1RestartHold = 0; this.ch1Completed = 0;
     }
 
     resetLengths(pulse, wave) {
@@ -6007,6 +7043,7 @@ class APU {
         this.fsTimer = io && typeof io.divCounter === 'number' ? io.divCounter & 0x1FFF : 0;
         this.fsStep = 0;
         this.fsSkip = false;
+        this.fsPending = false;
         this.clk = 0;
         this.enabled = true;
 
@@ -6018,6 +7055,17 @@ class APU {
         this.prevLeft = 0;
         this.prevRight = 0;
 
+        if (this.mmu !== null && this.mmu.bootRomActive) {
+            // Power-on for a user-supplied boot ROM: APU off (NR52=0, all registers 0, set by
+            // clearRegisters), frame sequencer in step with DIV = 0, wave RAM as on power-up
+            // (Pan Docs "Audio details": DMG a fixed pattern, CGB alternating 00/FF).
+            this.enabled = false;
+            this.fsTimer = 0;
+            const w = this.ch3.waveRam;
+            if (this.cgbMode) for (let i = 0; i < 16; i++) w[i] = (i & 1) ? 0xFF : 0x00;
+            else w.set(DMG_POWER_ON_WAVE);
+            return;
+        }
         this.setPostBootState();
     }
 
@@ -6043,12 +7091,24 @@ class APU {
         // than one output sample at any realistic sample rate.
         // Chunks also end exactly at frame sequencer events, so every event happens
         // at its exact cycle relative to channel state (PCM12/PCM34 reads see it).
+        // While the sweep pipeline runs, chunks follow the CPU's M-cycles (mLen), which is
+        // how SameBoy batches GB_apu_run then (its force condition): within one batch the
+        // calculation is processed before the restart hold counts down.
+        const io = this.mmu !== null ? this.mmu.ioHandler : null;
+        const m = io && io.doubleSpeed ? 2 : 4;
+        this.mLen = m;
+        const fsAt = 8192 - m; // see stepChunk
         while (cycles > 0) {
             let n = cycles > 16 ? 16 : cycles;
-            const toFs = 8192 - this.fsTimer;
+            const ft = this.fsTimer;
+            const toFs = ft < fsAt ? fsAt - ft : 8192 - ft + fsAt;
             if (n > toFs) n = toFs;
-            const sc = this.ch1.sweepCheckTimer;
-            if (sc > 0 && n > sc) n = sc;
+            if (this.ch1RestartHold !== 0 || this.sweepReload !== 0 || (this.sweepCalc !== 0 && ((this.nr10 & 7) !== 0 || this.sweepUnshifted))) {
+                const toB = m - (this.clk & (m - 1));
+                if (n > toB) n = toB;
+            }
+            const ds4 = this.ch4.delayedStart;
+            if (ds4 > 0 && n > ds4) n = ds4;
             cycles -= n;
             this.stepChunk(n);
         }
@@ -6058,22 +7118,39 @@ class APU {
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
         // phase is preserved across power cycles.
-        if (!this.divStopped) this.fsTimer += cycles;
+        // The DIV bit falls inside the CPU M-cycle that ends at fsTimer = 8192, before that
+        // M-cycle's APU ticks (SameBoy timers_run: GB_apu_div_event runs from the DIV
+        // increment, then the step adds its 2 MHz ticks - 2, 1 in double speed). So the event
+        // is due when fsTimer reaches 8192 - mLen and runs first thing in the next chunk: an
+        // access at that point (the end of the previous M-cycle) does not see it yet.
+        if (this.fsPending) {
+            this.fsPending = false;
+            if (this.enabled) this.stepFrameSequencer();
+        }
+        if (!this.divStopped) {
+            const fsAt = 8192 - this.mLen;
+            const before = this.fsTimer;
+            let t = before + cycles;
+            if (before < fsAt ? t >= fsAt : t >= 8192 + fsAt) this.fsPending = true;
+            if (t >= 8192) t -= 8192;
+            this.fsTimer = t;
+        }
         if (this.enabled) {
-            this.clk += cycles;
+            const c0 = this.clk, c1 = c0 + cycles;
+            this.clk = c1 & CLK_MASK;
+            // SameBoy GB_apu_run order: sweep pipeline, restart hold, then the channels
+            if (this.ch1RestartHold !== 0 || this.sweepReload !== 0 || this.sweepCalc !== 0) this.runSweep(c0, c1);
             // Accumulate integrated samples (Band-limited Synthesis)
             this.accum1 += this.ch1.step(cycles);
             this.accum2 += this.ch2.step(cycles);
             this.accum3 += this.ch3.step(cycles);
             this.accum4 += this.ch4.step(cycles);
-            if (this.ch1.sweepCheckTimer > 0) this.ch1.tickSweepCheck(cycles);
-            if (this.fsTimer >= 8192) {
-                this.fsTimer -= 8192;
-                this.stepFrameSequencer();
+            if (this.ch4.delayedStart > 0 && (this.ch4.delayedStart -= cycles) <= 0) {
+                this.ch4.delayedStart = 0;
+                this.startNoise(this.nr44 | 0x80);
             }
         } else {
             // Powered off: no sequencer clocks or channel stepping, output silence
-            if (this.fsTimer >= 8192) this.fsTimer -= 8192;
             this.accum1 = 0; this.accum2 = 0; this.accum3 = 0; this.accum4 = 0;
         }
         this.accumCount += cycles;
@@ -6092,8 +7169,160 @@ class APU {
     // DIV was written (or STOP executed): the divider counter restarts at 0, which is a
     // falling edge of the DIV-APU bit if it was set (second half of the 8192-cycle period).
     divReset() {
-        if (this.enabled && this.fsTimer >= 4096) this.stepFrameSequencer();
+        if (this.enabled && this.fsTimer >= 4096) {
+            this.duringDivWrite = true; // SameBoy during_div_write (see sweepTick)
+            this.stepFrameSequencer();
+            this.duringDivWrite = false;
+        }
         this.fsTimer = 0;
+        this.fsPending = false; // the counter restarted: the edge that was due will not come
+    }
+
+    // ---- Channel-1 sweep pipeline (SameBoy apu.c) ----
+
+    // Advance the pipeline over the system cycles (c0, c1] (clk values, c1 unwrapped).
+    // SameBoy GB_apu_run: `cycles` 2 MHz ticks, `sweep_cycles` 1 MHz edges.
+    runSweep(c0, c1) {
+        const ticks = (c1 >> 1) - (c0 >> 1);
+        let sc = ((c1 + 2) >> 2) - ((c0 + 2) >> 2);
+        if (this.sweepReload > sc) {
+            this.sweepReload -= sc;
+            sc = 0;
+        } else {
+            if (this.sweepReload !== 0 && this.sweepCalc === 0 && this.sweepInstant) this.sweepDone();
+            this.sweepInstant = false;
+            sc -= this.sweepReload;
+            this.sweepReload = 0;
+        }
+        // The calculation is paused while the shift is 0 (unless it started with shift 0)
+        if (this.sweepCalc !== 0 && ((this.nr10 & 7) !== 0 || this.sweepUnshifted)) {
+            if (this.sweepCalc > sc) this.sweepCalc -= sc;
+            else { this.sweepCalc = 0; this.sweepDone(); }
+        }
+        if (this.ch1RestartHold !== 0) this.ch1RestartHold = this.ch1RestartHold > ticks ? this.ch1RestartHold - ticks : 0;
+    }
+
+    // SameBoy sweep_calculation_done: the addend for the next update is ready; overflow check
+    // ("APU bug: sweep frequency is checked after adding the sweep delta twice").
+    sweepDone() {
+        const ch1 = this.ch1;
+        if (this.ch1RestartHold === 0) this.sweepShadow = ch1.freq;
+        if (this.nr10 & 8) this.sweepAddend ^= 0x7FF;
+        if (this.sweepShadow + this.sweepAddend > 0x7FF && !(this.nr10 & 8)) ch1.enabled = false;
+        this.ch1Completed = this.sweepAddend;
+    }
+
+    // SameBoy trigger_sweep_calculation: at a sweep tick (and on NR10 writes) with the
+    // countdown at 7 and a non-zero period, the frequency takes the precomputed value and the
+    // next calculation starts. Its overflow check comes `1 + lf_div + shift` 1 MHz edges later.
+    sweepTick() {
+        const nr10 = this.nr10;
+        if ((nr10 & 0x70) === 0 || this.sweepCountdown !== 7) return;
+        const shift = nr10 & 7;
+        const ch1 = this.ch1;
+        if (shift !== 0) ch1.freq = (this.sweepAddend + this.sweepShadow + ((nr10 >> 3) & 1)) & 0x7FF;
+        if (this.ch1RestartHold === 0) this.sweepAddend = ch1.freq >> shift;
+        this.sweepCalc = shift;
+        const ds = this.doubleSpeed;
+        // (SameBoy: "a hack because DIV write timing is inaccurate")
+        this.sweepReload = !ds && this.duringDivWrite ? 1 : 1 + this.lfDiv();
+        this.sweepUnshifted = shift === 0;
+        this.sweepCountdown = ((nr10 >> 4) & 7) ^ 7;
+        if (shift === 0) this.sweepInstant = true;
+    }
+
+    // Channel-1 trigger (SameBoy GB_apu_write NR14): reloads the sweep unit. With a non-zero
+    // shift the overflow check of the current frequency runs after 2 (3 on CGB-C and older in
+    // one 1 MHz phase) + 1 if the channel was off + shift 1 MHz edges; for restart_hold 2 MHz
+    // ticks the sweep neither updates the shadow register nor the addend from the frequency.
+    sweepTrigger(wasActive) {
+        const nr10 = this.nr10;
+        const shift = nr10 & 7;
+        const lf = this.lfDiv(), ds = this.doubleSpeed, model = this.model;
+        this.sweepInstant = false;
+        this.sweepShadow = 0;
+        this.ch1Completed = 0;
+        if (shift !== 0) {
+            this.sweepCalc = shift;
+            this.sweepReload = ((lf ^ (ds ? 0 : 1)) !== 0 && model <= MODEL_CGB_C) ? 3 : 2;
+            this.sweepUnshifted = false;
+            if (!wasActive) this.sweepReload++;
+            this.sweepAddend = this.ch1.freq >> shift;
+        } else {
+            this.sweepAddend = 0;
+        }
+        this.ch1RestartHold = 2 - lf + (this.cgbMode && model !== MODEL_CGB_D ? 2 : 0);
+        this.sweepCountdown = ((nr10 >> 4) & 7) ^ 7;
+    }
+
+    // NR10 write (SameBoy GB_apu_write NR10 + nr10_write_glitch).
+    writeNr10(value) {
+        if (this.sweepCalc !== 0 || this.sweepReload !== 0) this.nr10WriteGlitch(value);
+        let oldNegate = (this.nr10 & 8) !== 0;
+        this.nr10 = value;
+        if (this.model <= MODEL_CGB_C) oldNegate = true;
+        // Leaving negate mode after a negate calculation disables the channel (the completed
+        // addend is the negated delta, so the sum overflows)
+        if (this.sweepShadow + this.ch1Completed + (oldNegate ? 1 : 0) > 0x7FF && !(value & 8)) this.ch1.enabled = false;
+        this.sweepTick();
+    }
+
+    // SameBoy nr10_write_glitch: an NR10 write while a calculation is pending. Called before
+    // this.nr10 takes the new value.
+    nr10WriteGlitch(value) {
+        const lf = this.lfDiv(), ds = this.doubleSpeed;
+        if (this.model <= MODEL_CGB_C) {
+            if (this.sweepReload === 1 && !lf) {
+                if (ds) this.sweepCalc = NR10_CORRUPTION[this.sweepCalc & 7];
+            } else if (this.sweepReload > 1) {
+                if (ds) this.sweepCalc = value & 7;
+            } else if (this.sweepCalc !== 0) {
+                let zombieStep = false;
+                if (!(this.nr10 & 7)) zombieStep = (lf ^ (ds ? 1 : 0)) !== 0;
+                else if (ds && this.sweepCalc === 1) zombieStep = true;
+                if (zombieStep) {
+                    this.sweepCalc--;
+                    if (this.sweepCalc <= 1) { this.sweepCalc = 0; this.sweepDone(); }
+                }
+            }
+        } else {
+            if (this.sweepReload === 2) {
+                // Countdown just reloaded: it reloads again from the new shift
+                this.sweepCalc = value & 7;
+                if (this.sweepCalc === 0) this.sweepReload = 0;
+            }
+            if ((value & 7) && !(this.nr10 & 7) && !lf && this.sweepCalc > 1) {
+                this.sweepCalc--;
+                if (this.sweepCalc === 0) this.sweepDone();
+            }
+        }
+    }
+
+    // First duty step of a pulse trigger, in 2 MHz ticks (SameBoy GB_apu_write NRx4:
+    // sample_countdown = (length ^ 0x7FF) * 2 + delay, the step comes after countdown + 1 ticks;
+    // delay = 6 - lf_div from off (6 + lf_div on CGB-C and older in double speed), and
+    // 4 - lf_div for a running channel: "if already active, sound starts 2 (2MHz) ticks earlier").
+    pulseStartTicks(ch, wasActive) {
+        const lf = this.lfDiv();
+        const delay = wasActive ? 4 - lf
+            : 6 + (this.model < MODEL_CGB_D && this.doubleSpeed ? lf : -lf);
+        return (ch.freq ^ 0x7FF) * 2 + delay + 1;
+    }
+
+    // Noise trigger (SameBoy GB_apu_write NR44). On the DMG a trigger off the 1 MHz grid
+    // (alignment & 3 != 0) only takes effect 6 ticks later (dmg_delayed_start), as a rewrite
+    // of NR44 with the trigger bit.
+    triggerNoise(val) {
+        if (!this.cgbMode && this.alignment() !== 0) {
+            this.writeLenTrigger(this.ch4, val, 64, false);
+            this.ch4.delayedStart = 6 * APU_TICK;
+            return;
+        }
+        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.alignment(), this.model, this.doubleSpeed);
+    }
+
+    startNoise(val) {
+        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.alignment(), this.model, this.doubleSpeed);
     }
 
     stepFrameSequencer() {
@@ -6119,8 +7348,9 @@ class APU {
             this.ch4.tickLength();
         }
 
-        if (step === 2 || step === 6) { // 2, 6 -> Sweep
-            this.ch1.tickSweep();
+        if (step === 2 || step === 6) { // 2, 6 -> Sweep (SameBoy GB_apu_div_event: div_divider & 3 == 3)
+            this.sweepCountdown = (this.sweepCountdown + 1) & 7;
+            this.sweepTick();
         }
 
         if (step === 7) { // 7 -> Envelope
@@ -6343,7 +7573,9 @@ class APU {
     // Extra length clocking: if the next frame sequencer step doesn't clock
     // length, enabling length (0 -> 1) clocks it once now, and a trigger that
     // reloads an expired counter with length enabled loads max - 1.
-    writeLenTrigger(ch, val, maxLen) {
+    // reload = false: a trigger whose start is deferred (DMG noise, see triggerNoise) only
+    // gets the length-enable clocking now.
+    writeLenTrigger(ch, val, maxLen, reload = true) {
         const extra = (this.fsStep & 1) !== 0 || this.fsSkip;
         const wasEnabled = ch.lenEnabled;
         ch.lenEnabled = (val & 0x40) !== 0;
@@ -6351,7 +7583,7 @@ class APU {
             ch.len--;
             if (ch.len === 0 && !(val & 0x80)) ch.enabled = false;
         }
-        if (!(val & 0x80)) return false;
+        if (!(val & 0x80) || !reload) return false;
         if (ch.len === 0) {
             ch.len = maxLen;
             if (extra && ch.lenEnabled) ch.len--;
@@ -6374,24 +7606,33 @@ class APU {
         }
 
         switch (addr) {
-            case 0xFF10: this.nr10 = val; this.ch1.updateSweep(val); break;
+            case 0xFF10: this.writeNr10(val); break;
             case 0xFF11: this.nr11 = val; this.ch1.len = 64 - (val & 0x3F); this.ch1.duty = (val >> 6) & 3; break;
             case 0xFF12: this.nr12 = val; this.ch1.updateEnvelope(val); break;
             case 0xFF13: this.nr13 = val; this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
-            case 0xFF14:
+            case 0xFF14: {
                 this.nr14 = val;
-                this.ch1.setFreq((this.ch1.freq & 0x0FF) | ((val & 7) << 8));
-                if (this.writeLenTrigger(this.ch1, val, 64)) this.ch1.trigger(this.fsStep);
+                const ch1 = this.ch1;
+                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8));
+                const wasActive = ch1.enabled;
+                if (this.writeLenTrigger(ch1, val, 64)) {
+                    ch1.trigger(this.fsStep, this.pulseStartTicks(ch1, wasActive));
+                    this.sweepTrigger(wasActive);
+                }
                 break;
+            }
 
             case 0xFF16: this.nr21 = val; this.ch2.len = 64 - (val & 0x3F); this.ch2.duty = (val >> 6) & 3; break;
             case 0xFF17: this.nr22 = val; this.ch2.updateEnvelope(val); break;
             case 0xFF18: this.nr23 = val; this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
-            case 0xFF19:
+            case 0xFF19: {
                 this.nr24 = val;
-                this.ch2.setFreq((this.ch2.freq & 0x0FF) | ((val & 7) << 8));
-                if (this.writeLenTrigger(this.ch2, val, 64)) this.ch2.trigger(this.fsStep);
+                const ch2 = this.ch2;
+                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8));
+                const wasActive = ch2.enabled;
+                if (this.writeLenTrigger(ch2, val, 64)) ch2.trigger(this.fsStep, this.pulseStartTicks(ch2, wasActive));
                 break;
+            }
 
             case 0xFF1A: this.nr30 = val; this.ch3.dacEnabled = (val & 0x80) !== 0; if (!this.ch3.dacEnabled) this.ch3.enabled = false; break;
             case 0xFF1B: this.nr31 = val; this.ch3.len = 256 - val; break;
@@ -6401,16 +7642,21 @@ class APU {
                 this.nr34 = val;
                 this.ch3.freq = (this.ch3.freq & 0x0FF) | ((val & 7) << 8);
                 const wasPlaying = this.ch3.enabled;
-                if (this.writeLenTrigger(this.ch3, val, 256)) this.ch3.trigger(wasPlaying && !this.cgbMode);
+                if (this.writeLenTrigger(this.ch3, val, 256)) this.ch3.trigger(wasPlaying, this.cgbMode);
                 break;
             }
 
             case 0xFF20: this.nr41 = val; this.ch4.len = 64 - (val & 0x3F); break;
-            case 0xFF21: this.nr42 = val; this.ch4.updateEnvelope(val); break;
-            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val, this.clk); break;
+            case 0xFF21:
+                this.nr42 = val;
+                if (!(val & 0xF8)) this.ch4.dacOff(this.cgbMode);
+                this.ch4.updateEnvelope(val);
+                break;
+            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val, this.alignment(), this.model); break;
             case 0xFF23:
                 this.nr44 = val;
-                if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.clk);
+                if (val & 0x80) this.triggerNoise(val);
+                else this.writeLenTrigger(this.ch4, val, 64);
                 break;
 
             case 0xFF24: this.nr50 = val; break;
@@ -6463,7 +7709,14 @@ class APU {
             fsTimer: this.fsTimer,
             fsStep: this.fsStep,
             fsSkip: this.fsSkip,
+            fsPending: this.fsPending,
             clk: this.clk,
+            sweep: {
+                countdown: this.sweepCountdown, calc: this.sweepCalc, reload: this.sweepReload,
+                addend: this.sweepAddend, shadow: this.sweepShadow, unshifted: this.sweepUnshifted,
+                instant: this.sweepInstant, hold: this.ch1RestartHold,
+                completed: this.ch1Completed,
+            },
             ch1: this.ch1.save(),
             ch2: this.ch2.save(),
             ch3: this.ch3.save(),
@@ -6494,12 +7747,33 @@ class APU {
         this.fsTimer = data.fsTimer;
         this.fsStep = data.fsStep;
         this.fsSkip = !!data.fsSkip;
-        this.clk = data.clk | 0;
+        // (Older savestates clocked the event at fsTimer = 8192: one within the last M-cycle is due.)
+        this.fsPending = 'fsPending' in data ? !!data.fsPending : this.fsTimer >= 8192 - 4;
+        this.clk = (data.clk | 0) & CLK_MASK;
         this.flush();
         if (data.ch1) this.ch1.load(data.ch1);
         if (data.ch2) this.ch2.load(data.ch2);
         if (data.ch3) this.ch3.load(data.ch3);
         if (data.ch4) this.ch4.load(data.ch4);
+        const s = data.sweep;
+        if (s) {
+            this.sweepCountdown = s.countdown & 7; this.sweepCalc = s.calc | 0; this.sweepReload = s.reload | 0;
+            this.sweepAddend = s.addend & 0x7FF; this.sweepShadow = s.shadow & 0x7FF;
+            this.sweepUnshifted = !!s.unshifted; this.sweepInstant = !!s.instant;
+            this.ch1RestartHold = s.hold | 0; this.ch1Completed = s.completed & 0x7FF;
+        } else {
+            // Older savestates (shadowFreq / sweepTimer model): the pipeline is idle, the next
+            // update adds the delta of the shadow frequency, the countdown reaches 7 when the
+            // old timer would have reached 0.
+            const c = data.ch1 || {};
+            const shift = this.nr10 & 7;
+            this.sweepShadow = (c.shadowFreq | 0) & 0x7FF;
+            this.sweepAddend = this.sweepShadow >> shift;
+            if ((this.nr10 & 8) && shift) this.sweepAddend ^= 0x7FF;
+            this.sweepCountdown = (7 - ((c.sweepTimer | 0) || 8)) & 7;
+            this.sweepCalc = 0; this.sweepReload = 0; this.sweepUnshifted = false; this.sweepInstant = false;
+            this.ch1RestartHold = 0; this.ch1Completed = c.sweepNegUsed ? this.sweepAddend : 0;
+        }
     }
 }
 
@@ -6532,19 +7806,7 @@ class PulseChannel {
         this.envRunning = false; // stops once the volume hits 0 or 15
         this.envExtra = false;   // extra envelope tick pending (see envelopeWriteGlitch)
 
-        this.sweepPeriod = 0;
-        this.sweepDir = 0;
-        this.sweepShift = 0;
-        this.sweepTimer = 0;
-        this.shadowFreq = 0;
-        this.sweepEnabled = false;
-        this.sweepNegUsed = false; // a negate-mode calculation happened since the last trigger
-        this.delayedSweepCheck = true; // CGB: the overflow checks come a few cycles after the update/trigger
-        this.sweepForce = false;   // the pending check is an overflow stop, not a recalculation
-        this.trigAge = 1000;       // cycles since the last trigger (capped)
-        this.sweepCheckTimer = 0;  // cycles until the overflow check that follows a sweep update (0 = none)
-        this.sweepUpdAge = 1000;   // cycles since the last sweep frequency update (capped)
-        this.sweepUpdNeg = false;  // ... and whether that update was in negate mode
+        // (Channel 1's frequency sweep lives in the APU: SameBoy keeps it in gb->apu too.)
 
         this.muted = false;
         this.dacEnabled = false;
@@ -6558,10 +7820,6 @@ class PulseChannel {
         this.timer = 0; this.dutyPos = 0; this.suppressed = false; this.dutyLatch = 0;
         this.vol = 0; this.envTimer = 0; this.envRunning = false;
         this.updateEnvelope(0);
-        this.updateSweep(0);
-        this.sweepTimer = 0; this.shadowFreq = 0;
-        this.sweepEnabled = false; this.sweepNegUsed = false; this.sweepCheckTimer = 0; this.sweepForce = false; this.trigAge = 1000;
-        this.sweepUpdAge = 1000; this.sweepUpdNeg = false;
     }
 
     updateEnvelope(val) {
@@ -6573,14 +7831,6 @@ class PulseChannel {
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    updateSweep(val) {
-        // Leaving negate mode after a negate calculation disables the channel
-        if (this.sweepEnabled && this.sweepNegUsed && !(val & 8)) this.enabled = false;
-        this.sweepPeriod = (val >> 4) & 7;
-        this.sweepDir = (val & 8) ? -1 : 1;
-        this.sweepShift = val & 7;
-    }
-
     // Frequency write. The reload at a timer expiry samples the frequency a few
     // cycles late: a write within 3 cycles after the expiry still applies to it.
     setFreq(f) {
@@ -6588,8 +7838,10 @@ class PulseChannel {
         this.freq = f;
     }
 
-    // fsStep: the frame sequencer step that will run next.
-    trigger(fsStep) {
+    // fsStep: the frame sequencer step that will run next. startTicks: 2 MHz ticks to the
+    // first duty step (APU.pulseStartTicks: it depends on the 1 MHz phase and on whether the
+    // channel was running, which is what keeps every duty step on the 1 MHz grid).
+    trigger(fsStep, startTicks) {
         const wasEnabled = this.enabled;
         this.enabled = true;
         this.vol = this.envVol;
@@ -6597,66 +7849,15 @@ class PulseChannel {
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
         this.envExtra = false;
-        // The frequency timer counts in 1 MHz ticks aligned to the APU's power-on; its
-        // low two bits are that phase and are not modified. The first duty step comes
-        // a little later than a plain period (shorter when restarting a running channel).
         this.dutyLatch = this.duty;
         this.since = 1000;
         if (!wasEnabled) this.suppressed = true;
-        this.timer = (this.timer & 3) + (2048 - this.freq) * 4 + (wasEnabled ? PULSE_RESTART_DELAY : PULSE_START_DELAY);
-        if (this.id === 1 && wasEnabled && this.delayedSweepCheck && this.sweepUpdNeg && this.sweepUpdAge < SWEEP_NEG_RESTART_WINDOW) {
-            this.timer += SWEEP_NEG_RESTART_EXTRA;
-        }
-
-        if (this.id === 1) {
-            this.shadowFreq = this.freq;
-            this.sweepNegUsed = false;
-            this.sweepCheckTimer = 0;
-            this.sweepForce = false;
-            this.trigAge = 0;
-            this.sweepTimer = this.sweepPeriod || 8;
-            this.sweepEnabled = (this.sweepPeriod > 0 || this.sweepShift > 0);
-            if (this.sweepShift > 0) { // overflow check only
-                if (this.delayedSweepCheck) this.sweepCheckTimer = SWEEP_TRIGGER_CHECK_DELAY;
-                else this.calcSweep(false);
-            }
-        }
+        this.timer = startTicks * APU_TICK;
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    // New frequency from the shadow register; disables the channel on overflow.
-    // With update, writes it back (shadow + channel frequency) when shift > 0.
-    calcSweep(update) {
-        let delta = this.shadowFreq >> this.sweepShift;
-        if (this.sweepDir === -1) {
-            delta = -delta;
-            this.sweepNegUsed = true;
-        }
-        const newFreq = this.shadowFreq + delta;
-        if (newFreq > 2047) {
-            if (update && this.delayedSweepCheck) {
-                // CGB: the channel stops a few cycles after the overflowing update
-                this.sweepCheckTimer = SWEEP_OVERFLOW_DELAY;
-                this.sweepForce = true;
-            } else {
-                this.enabled = false;
-            }
-        } else if (update && this.sweepShift > 0) {
-            this.shadowFreq = newFreq;
-            this.freq = newFreq;
-            this.sweepUpdAge = 0;
-            this.sweepUpdNeg = this.sweepDir === -1;
-        }
-    }
-
     step(cycles) {
-        if (this.trigAge < 1000) this.trigAge += cycles;
-        if (this.sweepUpdAge < 1000) this.sweepUpdAge += cycles;
-        if (!this.enabled) {
-            // Duty position and countdown stay frozen, but the 1 MHz phase keeps running
-            this.timer = (this.timer - cycles) & 3;
-            return 0;
-        }
+        if (!this.enabled) return 0; // duty position and countdown stay frozen (CGB; SameBoy GB_apu_run)
 
         // Quick exit if output is silence (optimization)
         if (this.muted || this.vol === 0) {
@@ -6727,33 +7928,6 @@ class PulseChannel {
         else this.envRunning = false;
     }
 
-    // Period 0 counts as 8 for the timer; calculations need period > 0.
-    tickSweep() {
-        // A trigger just before the tick is still reloading the sweep unit: the tick is lost
-        if (this.delayedSweepCheck && this.trigAge < SWEEP_TRIGGER_LOCK) return;
-        if (--this.sweepTimer > 0) return;
-        this.sweepTimer = this.sweepPeriod || 8;
-        if (this.sweepEnabled && this.sweepPeriod > 0) {
-            this.calcSweep(true);
-            // The overflow check for the next update comes a little later (hardware quirk);
-            // a retrigger, or clearing the shift, cancels it.
-            if (this.enabled && this.sweepShift > 0) {
-                if (this.delayedSweepCheck) this.sweepCheckTimer = SWEEP_CHECK_DELAY;
-                else this.calcSweep(false);
-            }
-        }
-    }
-
-    // Advance the delayed overflow check bycycles (the APU never steps past its expiry).
-    tickSweepCheck(cycles) {
-        this.sweepCheckTimer -= cycles;
-        if (this.sweepCheckTimer <= 0) {
-            this.sweepCheckTimer = 0;
-            if (this.sweepForce) { this.sweepForce = false; this.enabled = false; }
-            else if (this.enabled && this.sweepShift > 0) this.calcSweep(false);
-        }
-    }
-
     getOutput() {
         if (!this.enabled || this.muted || !this.dacEnabled) return 0;
 
@@ -6780,18 +7954,6 @@ class PulseChannel {
             envTimer: this.envTimer,
             envRunning: this.envRunning,
             envExtra: this.envExtra,
-            sweepPeriod: this.sweepPeriod,
-            sweepDir: this.sweepDir,
-            sweepShift: this.sweepShift,
-            sweepTimer: this.sweepTimer,
-            shadowFreq: this.shadowFreq,
-            sweepEnabled: this.sweepEnabled,
-            sweepNegUsed: this.sweepNegUsed,
-            sweepCheckTimer: this.sweepCheckTimer,
-            sweepForce: this.sweepForce,
-            trigAge: this.trigAge,
-            sweepUpdAge: this.sweepUpdAge,
-            sweepUpdNeg: this.sweepUpdNeg,
             dacEnabled: this.dacEnabled
         };
     }
@@ -6814,18 +7976,6 @@ class PulseChannel {
         this.envTimer = data.envTimer;
         this.envRunning = data.envRunning ?? true;
         this.envExtra = !!data.envExtra;
-        this.sweepPeriod = data.sweepPeriod;
-        this.sweepDir = data.sweepDir;
-        this.sweepShift = data.sweepShift;
-        this.sweepTimer = data.sweepTimer;
-        this.shadowFreq = data.shadowFreq;
-        this.sweepEnabled = data.sweepEnabled;
-        this.sweepNegUsed = !!data.sweepNegUsed;
-        this.sweepCheckTimer = data.sweepCheckTimer | 0;
-        this.sweepForce = !!data.sweepForce;
-        this.trigAge = data.trigAge ?? 1000;
-        this.sweepUpdAge = data.sweepUpdAge ?? 1000;
-        this.sweepUpdNeg = !!data.sweepUpdNeg;
         this.dacEnabled = data.dacEnabled;
     }
 }
@@ -6854,32 +8004,42 @@ class WaveChannel {
         this.timer = 0; this.pos = 0; this.sampleBuf = 0; this.readAge = -1;
     }
 
-    // corruptDmg: DMG retrigger while playing; if the channel is about to read a
-    // byte, the first bytes of wave RAM get overwritten.
-    trigger(corruptDmg) {
-        if (corruptDmg && this.dacEnabled && this.timer > WAVE_CORRUPT_MIN && this.timer <= WAVE_CORRUPT_MAX) {
-            const pos = ((this.pos + 1) & 31) >> 1; // byte about to be read
+    // NR34 trigger (SameBoy GB_apu_write NR34). wasActive: the channel was playing.
+    // A retrigger on the tick right before a sample read (SameBoy sample_countdown == 0: the
+    // read is the next 2 MHz tick) refills the sample buffer from byte 0, and on the DMG first
+    // corrupts wave RAM: the byte about to be read is copied to byte 0 if it is one of bytes
+    // 0-3; otherwise the first byte of its 4-byte block becomes the bitwise majority of
+    // bytes 0, block start and the byte itself, and that block is copied to bytes 0-3.
+    trigger(wasActive, cgb) {
+        if (wasActive && this.timer > 0 && this.timer <= APU_TICK) {
             const ram = this.waveRam;
-            if (pos < 4) {
-                ram[0] = ram[pos];
-            } else {
-                const base = pos & ~3;
-                ram[0] = ram[base]; ram[1] = ram[base + 1]; ram[2] = ram[base + 2]; ram[3] = ram[base + 3];
+            if (!cgb) {
+                const offset = ((this.pos + 1) >> 1) & 0xF; // byte about to be read
+                if (offset < 4) {
+                    ram[0] = ram[offset];
+                } else {
+                    const base = offset & ~3;
+                    const a = ram[0], b = ram[base], c = ram[offset];
+                    ram[base] = (a & b) | (a & c) | (b & c);
+                    ram.copyWithin(0, base, base + 4);
+                }
             }
+            this.sampleBuf = ram[0];
         }
         this.enabled = this.dacEnabled;
-        // Position resets but the sample buffer is not refilled: the buffered
-        // sample plays first, the next read is index 1. Reload has a 6-cycle delay.
+        // Position resets; otherwise the buffered sample plays first and the next read is
+        // index 1. SameBoy: sample_countdown = (length ^ 0x7FF) + 3, read after countdown + 1 ticks.
         this.pos = 0;
-        this.timer = (2048 - this.freq) * 2 + 6;
+        this.timer = ((this.freq ^ 0x7FF) + 4) * APU_TICK;
         this.readAge = -1;
     }
 
-    // Wave RAM index the CPU reaches while the channel plays, or -1 (DMG: only
-    // right when the channel reads wave RAM; CGB: always the byte being played).
+    // Wave RAM index the CPU reaches while the channel plays, or -1. CGB: always the byte being
+    // played. DMG: only if the 2 MHz tick that ended at the access read wave RAM (SameBoy
+    // wave_form_just_read: a read on the last tick of the run before the access).
     accessIndex(cgb) {
         if (cgb) return this.pos >> 1;
-        return (this.readAge >= 0 && this.readAge < WAVE_DMG_ACCESS_WINDOW) ? (this.pos >> 1) : -1;
+        return (this.readAge >= 0 && this.readAge < APU_TICK) ? (this.pos >> 1) : -1;
     }
 
     step(cycles) {
@@ -6995,15 +8155,21 @@ class NoiseChannel {
         this.lfsrWidth = 0;
         this.divisorCode = 0;
 
-        // The LFSR is clocked by a free-running 14-bit counter: stage 1 increments it every
-        // 8*divisor cycles (4 for divisor 0), the LFSR steps on a rising edge of counter bit
-        // clockShift. A trigger clears the counter, and starts stage 1 on a grid.
-        this.running = false; // stage 1 started (the trigger's start delay elapsed)
-        this.armTimer = 0;    // cycles until stage 1 starts
-        this.timer = 0;       // cycles until the next counter increment
-        this.counter = 0;
-        this.prevBit = 0;     // selected counter bit after the last increment
-        this.lfsr = 0x7FFF;
+        // The LFSR is clocked by a 14-bit counter that increments every `period()` system
+        // cycles (SameBoy: every (NR43 & 7) * 4 2 MHz ticks, 2 for code 0); the LFSR steps on a
+        // rising edge of counter bit clockShift. As in SameBoy (apu.c GB_apu_run /
+        // prepare_noise_start) the counter is never cleared by a trigger: it keeps counting in
+        // the background after the channel stops (until its DAC is turned off or the APU powered
+        // off), and a trigger only reloads the countdown to the next increment.
+        this.timer = 0;            // [counter_countdown * 2] system cycles to the next increment, 0 = unset
+        this.counter = 0;          // [counter]
+        this.lfsr = 0x7FFF;        // complement of SameBoy's lfsr (output = bit 0 inverted)
+        this.counterActive = false; // [noise_counter_active] DAC was on at the trigger
+        this.bgActive = false;      // [noise_background_counter_active] counting after the channel stopped
+        this.startedDacOff = false; // [noise_started_with_dac_disabled]
+        this.didStep = false;       // [did_step_counter]
+        this.reloaded = false;      // [countdown_reloaded] the counter incremented at the end of the last step
+        this.delayedStart = 0;      // DMG: system cycles until a deferred trigger takes effect (APU.triggerNoise)
     }
 
     reset() {
@@ -7011,9 +8177,10 @@ class NoiseChannel {
         this.lenEnabled = false;
         this.vol = 0; this.envTimer = 0; this.envRunning = false;
         this.updateEnvelope(0);
-        this.updateFreq(0);
-        this.running = false; this.armTimer = 0; this.timer = 0; this.counter = 0; this.prevBit = 0;
-        this.lfsr = 0x7FFF;
+        this.clockShift = 0; this.lfsrWidth = 0; this.divisorCode = 0;
+        this.timer = 0; this.counter = 0; this.lfsr = 0x7FFF;
+        this.counterActive = false; this.bgActive = false; this.startedDacOff = false;
+        this.didStep = false; this.reloaded = false; this.delayedStart = 0;
     }
 
     updateEnvelope(val) {
@@ -7025,32 +8192,36 @@ class NoiseChannel {
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    updateFreq(val, clk = 0) {
+    // NR42 write that turns the DAC off (SameBoy GB_apu_write NR42), before updateEnvelope.
+    dacOff(cgb) {
+        if (this.enabled && this.divisorCode !== 0) {
+            if (this.timer <= 2 * APU_TICK) this.counter = (this.counter + 1) & 0x3FFF;
+            this.bgActive = false;
+        }
+        if (!cgb) this.bgActive = false; // DMG: stops counting, even after length expiry
+        this.counterActive = false;
+    }
+
+    // NR43 write. a: alignment (2 MHz ticks since power-on, mod 4).
+    updateFreq(val, a = 0, model = MODEL_CGB_E) {
         this.clockShift = (val >> 4) & 0xF;
         this.lfsrWidth = (val & 8) ? 1 : 0; // 0=15, 1=7
-        const reloaded = this.running && this.timer === this.getStage1();
         this.divisorCode = val & 7;
-        // A write on the very cycle the counter ticked restarts the divider with the new period plus
-        // an offset that depends on the alignment (CGB-E); otherwise the running countdown finishes
-        // first and the new period applies from the next tick.
-        if (reloaded) {
-            this.timer = this.getStage1() + (this.divisorCode ? (NOISE_GRID_PHASE - clk) & (NOISE_GRID - 1) : 0);
+        // A write on the very tick the counter reloaded restarts the countdown with the new period
+        // plus an alignment-dependent offset (SameBoy GB_apu_write NR43, countdown_reloaded);
+        // otherwise the running countdown finishes first and the new period applies after it.
+        if (this.reloaded) {
+            const div = this.divisorCode ? this.divisorCode * 4 : 2; // 2 MHz ticks
+            const extra = div === 2 ? 0 : (model > MODEL_CGB_C ? NOISE_RELOAD_ALIGN : NOISE_RELOAD_ALIGN_OLD)[a & 3];
+            this.timer = (div + extra) * APU_TICK;
         }
-        // Selecting a different counter bit never steps the LFSR at once (CGB-E): the edge detector
-        // just re-latches the newly selected bit.
-        if (this.running) this.prevBit = (this.counter >> this.clockShift) & 1;
+        // Selecting a different counter bit never steps the LFSR at once here: the edge is
+        // detected between consecutive counter values (SameBoy's NR43 glitch steps are not modelled).
     }
 
-    // Cycles between counter increments
-    getStage1() {
-        return this.divisorCode === 0 ? 4 : this.divisorCode * 8;
-    }
-
-    // Clock the LFSR on a rising edge of the selected counter bit.
-    checkEdge() {
-        const bit = (this.counter >> this.clockShift) & 1;
-        if (bit && !this.prevBit) this.clockLfsr();
-        this.prevBit = bit;
+    // System cycles between counter increments
+    period() {
+        return this.divisorCode === 0 ? 2 * APU_TICK : this.divisorCode * 4 * APU_TICK;
     }
 
     clockLfsr() {
@@ -7063,57 +8234,144 @@ class NoiseChannel {
         }
     }
 
-    // clk: APU cycles since power-on (stage 1 starts on a grid anchored there).
-    trigger(fsStep, clk) {
-        const wasRunning = this.enabled && this.running;
-        this.enabled = this.dacEnabled;
+    // NR44 trigger. a: alignment (2 MHz ticks since power-on, mod 4).
+    trigger(fsStep, a, model, ds) {
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
         this.envExtra = false;
-        this.lfsr = 0x7FFF;
-        this.counter = 0;
-        this.prevBit = 0;
-        this.running = false;
-        // Stage 1 starts at the first tick of an 8-cycle grid (4-cycle for divisor 0)
-        // at least NOISE_START_LOOKAHEAD cycles after the trigger.
-        const q = this.getStage1();
-        const grid = q === 4 ? 4 : NOISE_GRID, phase = q === 4 ? 0 : NOISE_GRID_PHASE;
-        const target = clk + (q <= 8 ? NOISE_START_LOOKAHEAD_FAST : NOISE_START_LOOKAHEAD) + (wasRunning ? NOISE_RESTART_EXTRA : 0);
-        const tick = phase + Math.ceil((target - phase) / grid) * grid;
-        this.armTimer = tick - clk;
+        this.prepareStart(a, model, ds);
+        this.didStep = (a & 3) === 2;
+        this.enabled = this.dacEnabled;
+    }
+
+    // SameBoy prepare_noise_start: the countdown to the first counter increment after a
+    // trigger, in 2 MHz ticks, from the divisor, the alignment, the model and whether the
+    // channel / the background counter were running. Called before `enabled` is updated.
+    prepareStart(a, model, ds) {
+        const active = this.enabled;
+        this.counterActive = this.dacEnabled;
+        const wasStartedDacOff = this.startedDacOff;
+        this.startedDacOff = !this.counterActive;
+        let divisor = this.divisorCode;
+        const wasBg = this.bgActive;
+        this.bgActive = true;
+        let instantStep = false, div1Glitch = false;
+        const cd = this.timer / APU_TICK; // previous countdown in ticks
+
+        if (divisor > 1 && cd === 1) {
+            this.counter = (this.counter + 1) & 0x3FFF;
+        } else if (divisor > 1 && cd === 2 && active && model <= MODEL_CGB_C && ds) {
+            this.counter = (this.counter + 1) & 0x3FFF;
+        } else if (cd === 2 && (a & 3) === 0 && active) {
+            if (divisor === 0) {
+                divisor = 8;
+            } else if (divisor === 1) {
+                if (!this.didStep) div1Glitch = true;
+                const oldBit = (this.counter >> this.clockShift) & 1;
+                this.counter = (this.counter + 1) & 0x3FFF;
+                const newBit = (this.counter >> this.clockShift) & 1;
+                if (newBit && !oldBit) instantStep = true;
+            }
+        }
+        let t = divisor === 0 ? 6 : divisor * 4 + 6;
+        if (a & 1) {
+            if (!divisor) {
+                if (model <= MODEL_CGB_C) t++;
+                else if (wasBg) t--;
+                else t++;
+            } else if (a & 2) {
+                if (divisor === 1 && !active) t++;
+                else t -= 3;
+            } else {
+                t--;
+                if (divisor === 1 && active) t -= 4;
+            }
+        } else if (divisor) {
+            if (a & 2) {
+                if (ds && model <= MODEL_CGB_C && divisor === 1) t += 2;
+                else t -= 2;
+            } else if (divisor > 1 && (!ds || model > MODEL_CGB_C)) {
+                t -= 4;
+            } else if (divisor === 1 && active && this.clockShift === 0) {
+                t -= 4;
+            }
+        } else if (ds && model <= MODEL_CGB_C) {
+            t += 2;
+        }
+        // Background counting glitches
+        if (divisor > 1) {
+            if (!this.counterActive && !(a & 3)) t += 4;
+        } else if (wasBg && !active && !(a & 3)) {
+            if (divisor === 0) { if (wasStartedDacOff) t += 28; }
+            else t -= 4;
+        }
+        if (!divisor && model <= MODEL_CGB_C && wasBg && !active && ds) t--;
+        if (div1Glitch) t -= 4;
+        this.timer = t * APU_TICK;
+
+        // SameBoy: lfsr = 0x0055 in this edge case ("confirmed ... despite being seemingly
+        // arbitrary"), else 0; complemented here.
+        this.lfsr = (!divisor && active && (a & 3) === 3) ? (0x7FFF & ~0x0055) : 0x7FFF;
+        if (instantStep) this.clockLfsr();
     }
 
     step(cycles) {
-        if (!this.enabled) return 0;
+        if (!this.enabled) {
+            // Background counting: the counter keeps running, the LFSR does not step
+            if (this.bgActive || this.counterActive) this.countSilently(cycles);
+            return 0;
+        }
 
         let total = 0;
         let remaining = cycles;
         const audible = !this.muted && this.vol !== 0;
+        const p = this.period();
+        if (this.timer === 0) this.timer = p;
+        let out = audible ? ((this.lfsr & 1) ^ 1) * this.vol : 0; // Bit 0 inverted
 
-        while (remaining > 0) {
-            const next = this.running ? this.timer : this.armTimer;
-            const out = audible ? ((this.lfsr & 1) ^ 1) * this.vol : 0; // Bit 0 inverted
-
-            if (remaining < next) {
-                total += out * remaining;
-                if (this.running) this.timer -= remaining; else this.armTimer -= remaining;
-                remaining = 0;
-            } else {
-                total += out * next;
-                remaining -= next;
-                if (!this.running) {
-                    this.running = true;
-                    this.timer = this.getStage1();
-                } else {
-                    this.timer = this.getStage1();
-                    this.counter = (this.counter + 1) & 0x3FFF;
-                    this.checkEdge();
-                }
+        while (remaining >= this.timer) {
+            const run = this.timer;
+            total += out * run;
+            remaining -= run;
+            this.timer = p;
+            const old = this.counter;
+            const c = (old + 1) & 0x3FFF;
+            this.counter = c;
+            this.didStep = true;
+            // Clock the LFSR on a rising edge of the selected counter bit
+            if (((c & ~old) >> this.clockShift) & 1) {
+                this.clockLfsr();
+                if (audible) out = ((this.lfsr & 1) ^ 1) * this.vol;
             }
         }
+        if (remaining > 0) {
+            total += out * remaining;
+            this.timer -= remaining;
+            this.reloaded = false;
+        } else {
+            this.reloaded = true;
+        }
         return total;
+    }
+
+    // Counter increments without LFSR steps (channel stopped, background counter running).
+    countSilently(cycles) {
+        const p = this.period();
+        if (this.timer === 0) this.timer = p;
+        if (cycles < this.timer) {
+            this.timer -= cycles;
+            this.reloaded = false;
+            return;
+        }
+        const rest = cycles - this.timer;
+        const n = 1 + Math.floor(rest / p);
+        const r = rest - (n - 1) * p;
+        this.counter = (this.counter + n) & 0x3FFF;
+        this.didStep = true;
+        this.timer = r === 0 ? p : p - r;
+        this.reloaded = r === 0;
     }
 
     tickLength() {
@@ -7163,12 +8421,15 @@ class NoiseChannel {
             lfsrWidth: this.lfsrWidth,
             divisorCode: this.divisorCode,
             timer: this.timer,
-            running: this.running,
-            armTimer: this.armTimer,
             counter: this.counter,
-            prevBit: this.prevBit,
             lfsr: this.lfsr,
-            dacEnabled: this.dacEnabled
+            dacEnabled: this.dacEnabled,
+            counterActive: this.counterActive,
+            bgActive: this.bgActive,
+            startedDacOff: this.startedDacOff,
+            didStep: this.didStep,
+            reloaded: this.reloaded,
+            delayedStart: this.delayedStart
         };
     }
 
@@ -7186,17 +8447,33 @@ class NoiseChannel {
         this.clockShift = data.clockShift;
         this.lfsrWidth = data.lfsrWidth;
         this.divisorCode = data.divisorCode;
-        this.timer = data.timer;
-        this.running = data.running ?? this.enabled;
-        this.armTimer = data.armTimer | 0;
-        this.counter = data.counter | 0;
-        this.prevBit = data.prevBit | 0;
+        this.counter = (data.counter | 0) & 0x3FFF;
         this.lfsr = data.lfsr;
         this.dacEnabled = data.dacEnabled;
+        if (typeof data.counterActive === 'boolean') {
+            this.timer = data.timer | 0;
+            this.counterActive = data.counterActive;
+            this.bgActive = !!data.bgActive;
+            this.startedDacOff = !!data.startedDacOff;
+            this.didStep = !!data.didStep;
+            this.reloaded = !!data.reloaded;
+            this.delayedStart = data.delayedStart | 0;
+        } else {
+            // Older savestates (stage-1 start model): a channel still waiting for its start
+            // delay (running === false) has armTimer cycles to go, then a full period.
+            const running = data.running ?? this.enabled;
+            this.timer = running ? (data.timer | 0) : (data.armTimer | 0) + this.period();
+            this.counterActive = !!this.enabled;
+            this.bgActive = !!this.enabled;
+            this.startedDacOff = false;
+            this.didStep = false;
+            this.reloaded = false;
+            this.delayedStart = 0;
+        }
     }
 }
 
-return { APU };
+return { MODEL_DMG, MODEL_CGB_C, MODEL_CGB_D, MODEL_CGB_E, APU };
 })();
 
 // ---- js/io.js ----
@@ -7466,7 +8743,36 @@ class IO {
         }
     }
 
+    // KEY0 (FF4C) as written by a boot ROM, latched when it unmaps itself by writing FF50: the
+    // cartridge-compatibility choice. Bit 2 = DMG compatibility mode; otherwise a value with
+    // bit 7 set (the header's CGB flag) = CGB mode. Only meaningful on CGB hardware. Called by
+    // MMU.writeIO on the first non-zero FF50 write while the boot ROM is mapped:
+    //     if (val !== 0) { this.bootRomActive = false; if (this.ioHandler) this.ioHandler.bootLocked(this.io[0x4C]); }
+    // (cpu.reset() already picks the mode from the header, so this only matters for a boot ROM
+    // that decides differently.)
+    bootLocked(key0) {
+        if (!this.mmu.cgbHardware) return;
+        if (key0 & 0x04) this.mmu.cgbMode = false;
+        else if (key0 & 0x80) this.mmu.cgbMode = true;
+    }
+
     reset() {
+        if (this.mmu.bootRomActive) {
+            // Power-on: system counter, timer and IF clear, P1 reads CF, serial idle
+            this.joypadState = 0xCF;
+            this.divCounter = 0;
+            if (this.mmu.apu) this.mmu.apu.fsTimer = 0;
+            this.tima = 0; this.tma = 0; this.tac = 0;
+            this.reloadDelay = 0; this.reloadedAgo = -1;
+            this.sb = 0; this.sc = 0;
+            this.serialCycles = 0; this.serialRx = -1; this.serialStall = 0;
+            this.mmu.io[0x0F] = 0;
+            if (this.link !== null) this.link.resync();
+            this.prepareSpeedSwitch = false;
+            this.doubleSpeed = false;
+            if (this.sgb) this.sgb.reset();
+            return;
+        }
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
@@ -7582,6 +8888,16 @@ class IO {
         // The APU frame sequencer is clocked by a falling edge of a DIV bit
         const cpu = this.cpu;
         if (cpu && cpu.apu) { cpu.flushApu(); cpu.apu.divReset(); }
+    }
+
+    // CPU write phase of a timer register: T-cycles relative to the CPU's T_WRITE at which the
+    // write reaches the timer (0 = at T_WRITE, the end of the M-cycle). SameBoy's cycle_write
+    // conflict maps (sm83_cpu.c: dmg / sgb / cgb / cgb_double_conflict_map) have no entry for
+    // DIV, TIMA, TMA or TAC, i.e. GB_CONFLICT_READ_OLD: the write lands after all pending
+    // cycles. The write races of these registers are modelled by the timer itself (TIMA
+    // reload cycles A/B, DIV/TAC falling edges), so every timer register returns 0.
+    writePhase(addr) {
+        return 0;
     }
 
     writeTac(val) {
@@ -7813,6 +9129,74 @@ class IO {
 return { IO };
 })();
 
+// ---- js/sgb-border.js ----
+__modules["sgb-border"] = (function () {
+// Original, procedurally generated 256x224 frame for the "default SGB border" option.
+// Nothing here is taken from Nintendo's built-in borders: a dark blue gradient with a faint
+// diagonal weave, a bevelled window around the 160x144 game area (at 48,40), a thin inset rule
+// and a diamond in each corner. Deterministic: the same pixels on every call.
+
+const W = 256, H = 224, GX = 48, GY = 40, GW = 160, GH = 144;
+
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function pack(r, g, b) {
+    r = r < 0 ? 0 : r > 255 ? 255 : r | 0;
+    g = g < 0 ? 0 : g > 255 ? 255 : g | 0;
+    b = b < 0 ? 0 : b > 255 ? 255 : b | 0;
+    return LITTLE_ENDIAN
+        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
+        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
+}
+
+// Returns a Uint32Array(256*224) of packed RGBA pixels (alpha 255); the pixels of the game
+// window (x 48..207, y 40..183) are 0 = transparent.
+function buildDefaultBorder() {
+    const out = new Uint32Array(W * H);
+    for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+            const inWin = x >= GX && x < GX + GW && y >= GY && y < GY + GH;
+            if (inWin) continue;
+            // base: vertical gradient, darker towards the corners
+            const t = y / (H - 1);
+            let r = 26 - 18 * t, g = 34 - 22 * t, b = 78 - 44 * t;
+            const cx = (x - W / 2) / (W / 2), cy = (y - H / 2) / (H / 2);
+            const vig = 1 - 0.22 * (cx * cx + cy * cy);
+            r *= vig; g *= vig; b *= vig;
+            // faint diagonal weave
+            if ((((x + y) >> 2) & 1) === 0) { r += 5; g += 6; b += 9; }
+            // inset rule 8 px from the screen edge
+            const ex = Math.min(x, W - 1 - x), ey = Math.min(y, H - 1 - y), e = Math.min(ex, ey);
+            if (e === 8) { r = 70; g = 120; b = 170; }
+            else if (e === 9) { r = 14; g = 22; b = 48; }
+            // corner diamonds (Manhattan distance to a point 20 px in from each corner)
+            const dxc = ex - 20, dyc = ey - 20;
+            const man = Math.abs(dxc) + Math.abs(dyc);
+            if (man <= 9) { r = 200; g = 170; b = 90; if (man >= 8) { r = 120; g = 96; b = 40; } else if (man <= 3) { r = 250; g = 232; b = 160; } }
+            // bevel around the game window
+            const dx = x < GX ? GX - x : (x >= GX + GW ? x - (GX + GW - 1) : 0);
+            const dy = y < GY ? GY - y : (y >= GY + GH ? y - (GY + GH - 1) : 0);
+            const d = Math.max(dx, dy);
+            if (d >= 1 && d <= 6) {
+                if (d === 1) { r = 2; g = 3; b = 8; }
+                else if (d <= 5) {
+                    const topLeft = dy >= dx ? y < GY : x < GX;
+                    const k = 6 - d; // 4..1, strongest next to the window
+                    if (topLeft) { r = 90 + 30 * k; g = 105 + 28 * k; b = 140 + 25 * k; }
+                    else { r = 30 - 4 * k; g = 36 - 5 * k; b = 62 - 8 * k; }
+                }
+            }
+            out[y * W + x] = pack(r, g, b);
+        }
+    }
+    return out;
+}
+
+const DEFAULT_BORDER_W = W;
+const DEFAULT_BORDER_H = H;
+
+return { buildDefaultBorder, DEFAULT_BORDER_W, DEFAULT_BORDER_H };
+})();
+
 // ---- js/sgb.js ----
 __modules["sgb"] = (function () {
 // Super Game Boy: command packets, colours, attributes, border and multiplayer joypad IDs.
@@ -7829,9 +9213,14 @@ __modules["sgb"] = (function () {
 // for CGB carts) and the host has not switched the SGB features off (`enabled`).
 //
 // Implemented: PAL01/23/03/12, PAL_SET, PAL_TRN, PAL_PRI (flag only), ATTR_BLK/LIN/DIV/CHR,
-// ATTR_TRN, ATTR_SET, MASK_EN, MLT_REQ (joypad IDs; players 2-4 have no buttons pressed),
-// CHR_TRN, PCT_TRN (border). Accepted and ignored: SOUND, SOU_TRN, DATA_SND, DATA_TRN, JUMP,
-// ATRC_EN, TEST_EN, ICON_EN, OBJ_TRN and unknown codes.
+// ATTR_TRN, ATTR_SET, MASK_EN, MLT_REQ (joypad IDs, per-player input via setPlayerInput),
+// CHR_TRN, PCT_TRN (border), ICON_EN bit 2 (suppresses further commands), SOUND (decoded and
+// reported through onSound/onMute; no SNES audio is played). Parsed and stored, no effect:
+// ATRC_EN, TEST_EN, OBJ_TRN, SOU_TRN, PAL_PRI. Accepted and ignored: DATA_SND, DATA_TRN, JUMP
+// (they need a SNES CPU) and unknown codes (>= $1A are stubs on real hardware).
+//
+// Default border (setDefaultBorder): an original generated 256x224 frame (js/sgb-border.js),
+// shown while no game border has been transferred. Game borders always win.
 //
 // Display: the first display-related command attaches this object as the PPU's SGB output
 // (ppu.setSgbOutput): the line renderers then write shade indices 0..3 (after BGP/OBPx) into
@@ -7843,6 +9232,7 @@ __modules["sgb"] = (function () {
 // With a border (PCT_TRN received) and `showBorder`, `borderShown` is true and present()
 // draws a 256x224 picture (border, game picture at 48,40) to the canvas instead.
 const { Utils } = __modules["utils"];
+const { buildDefaultBorder } = __modules["sgb-border"];
 
 const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 function pack(r, g, b) {
@@ -7873,6 +9263,15 @@ class SGB {
         this.showBorder = true;     // "Show SGB border"
         this.onDisplayChange = null; // (borderShown) => void, called when borderShown changes
         this.borderShown = false;
+        this.defaultBorder = 'off';  // 'off' | 'sgb-games' | 'always'
+        this.hostPlayers = 4;        // pads the host provides (players above it press nothing)
+        this.pads = [null, {}, {}, {}]; // buttons of players 2-4 (player 1 is the IO's own pad)
+        this._soundCbs = [];
+        this._muteCbs = [];
+        this._playerCbs = [];
+        this._lastPlayers = 1;
+        this._pt = new Uint32Array(4); // plain DMG colours while only the default border is shown
+        this._defaultLayer = null;
 
         // Packet receiver
         this.packet = new Uint8Array(16);
@@ -7896,6 +9295,11 @@ class SGB {
         this.mlt = 0;           // MLT_REQ: players - 1 (0, 1 or 3)
         this.player = 0;        // current joypad (0..3)
         this.palPri = false;
+        this.muted = false;         // SOUND: mute on (volume A = 3)
+        this.iconBits = 0;          // ICON_EN disable bits (bit 2: no further commands)
+        this.attractDisable = false;// ATRC_EN
+        this.testEn = false;        // TEST_EN
+        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] }; // OBJ_TRN
         this.pendCmd = -1;      // *_TRN command waiting for its frame
         this.pendArg = 0;
         this.pendWait = 0;
@@ -7932,6 +9336,10 @@ class SGB {
         this.mlt = 0;
         this.player = 0;
         this.palPri = false;
+        this.iconBits = 0;
+        this.attractDisable = false;
+        this.testEn = false;
+        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] };
         this.pendCmd = -1;
         this.pendArg = 0;
         this.pendWait = 0;
@@ -7939,6 +9347,8 @@ class SGB {
         this._b64 = {};
         this.updatePal32();
         this.syncOutput();
+        this.setMuted(false);
+        this.emitPlayers();
     }
 
     isSgbRom() {
@@ -7962,22 +9372,85 @@ class SGB {
 
     setShowBorder(on) {
         this.showBorder = !!on;
-        this.updateDisplay();
+        this.syncOutput();
     }
 
-    // Attaches / detaches the PPU output stage and updates borderShown.
+    // 'off': only game borders. 'sgb-games': also the generated frame for SGB-capable carts that
+    // have not sent a border. 'always': also for every DMG cart (never for CGB carts/hardware).
+    setDefaultBorder(mode) {
+        if (mode !== 'off' && mode !== 'sgb-games' && mode !== 'always') mode = 'off';
+        this.defaultBorder = mode;
+        this.syncOutput();
+    }
+
+    // Call after a ROM has been loaded if reset() has not run since (reset() does it too).
+    refresh() { this.syncOutput(); }
+
+    get colouring() { return this.enabled && this.colour; }
+    get gameBorder() { return this.enabled && this.colour && this.hasBorder; }
+
+    defaultBorderApplies() {
+        if (this.defaultBorder === 'off' || this.gameBorder) return false;
+        const mmu = this.ppu && this.ppu.mmu;
+        if (!mmu || mmu.cgbHardware || mmu.cgbMode) return false;
+        return this.defaultBorder === 'always' ? true : this.isSgbRom();
+    }
+
+    // Attaches / detaches the PPU output stage and updates borderShown. The output stage is also
+    // attached (plain DMG colours) when only the default border is shown, so present() is used.
     syncOutput() {
         const ppu = this.ppu;
-        if (ppu && typeof ppu.setSgbOutput === 'function') ppu.setSgbOutput(this.enabled && this.colour ? this : null);
+        const attach = this.showBorder ? (this.colouring || this.defaultBorderApplies()) : this.colouring;
+        if (ppu && typeof ppu.setSgbOutput === 'function') ppu.setSgbOutput(attach ? this : null);
         this.borderDirty = true;
         this.updateDisplay();
     }
 
     updateDisplay() {
-        const shown = this.enabled && this.colour && this.hasBorder && this.showBorder;
+        const shown = this.showBorder && (this.gameBorder || this.defaultBorderApplies());
         if (shown === this.borderShown) return;
         this.borderShown = shown;
         if (this.onDisplayChange) this.onDisplayChange(shown);
+    }
+
+    // ---- Host callbacks ---------------------------------------------------------
+
+    // cb(request) for every SOUND command; returns an unsubscribe function.
+    onSound(cb) { return this.addCb(this._soundCbs, cb); }
+    // cb(muted, { fade: true }) when the SGB mute state changes (SOUND volume A = 3 -> mute on).
+    onMute(cb) { return this.addCb(this._muteCbs, cb); }
+    // cb(players) when MLT_REQ changes the number of players (1, 2 or 4).
+    onPlayersChange(cb) { return this.addCb(this._playerCbs, cb); }
+    addCb(list, cb) {
+        if (typeof cb !== 'function') return () => {};
+        list.push(cb);
+        return () => { const i = list.indexOf(cb); if (i >= 0) list.splice(i, 1); };
+    }
+    setMuted(on, notify = true) {
+        on = !!on;
+        if (on === this.muted) return;
+        this.muted = on;
+        if (notify) for (const cb of this._muteCbs.slice()) cb(on, { fade: true });
+    }
+    emitPlayers() {
+        const n = this.players;
+        if (n === this._lastPlayers) return;
+        this._lastPlayers = n;
+        for (const cb of this._playerCbs.slice()) cb(n);
+    }
+
+    // ---- Multiplayer host API ---------------------------------------------------
+
+    // Number of active players requested by MLT_REQ: 1, 2 or 4.
+    get players() { return this.mlt === 0 ? 1 : this.mlt + 1; }
+    // Pads the host provides (1-4). Players above it read as "no buttons pressed".
+    setPlayers(n) { n = n | 0; this.hostPlayers = n < 1 ? 1 : n > 4 ? 4 : n; }
+    // Buttons of player 2-4 (index 1..3): { a, b, select, start, right, left, up, down }.
+    // Player 1 (index 0) is the normal joypad of the IO.
+    setPlayerInput(player, buttons) {
+        player |= 0;
+        if (player < 1 || player > 3) return;
+        this.pads[player] = buttons && typeof buttons === 'object' ? buttons : {};
     }
 
     // ---- Joypad ------------------------------------------------------------------
@@ -8001,9 +9474,11 @@ class SGB {
         }
 
         if (!this.receiving || state === 3) return;
-        // A bit is a pulse: only count it when preceded by idle (or the reset pulse)
+        // A bit is a pulse: only count it when preceded by idle (or the reset pulse). Repeated
+        // writes of the same level (wide pulses) are one pulse. A direct change between the two
+        // data levels ($10 <-> $20) is a falling edge on the other line: a new bit as well.
         if (prev === state) return;
-        if (prev !== 3 && prev !== 0) return;
+        if (prev !== 3 && prev !== 0 && !(prev === 1 && state === 2) && !(prev === 2 && state === 1)) return;
 
         const bit = state === 1 ? 1 : 0; // $10 -> 1, $20 -> 0
         if (bit) this.packet[this.bitIndex >> 3] |= 1 << (this.bitIndex & 7);
@@ -8022,7 +9497,23 @@ class SGB {
         if (!this.mlt || !this.enabled) return -1;
         const sel = joypadState & 0x30;
         if (sel === 0x30) return 0xC0 | 0x30 | (0x0F - this.player);
-        if (this.player !== 0) return 0xC0 | sel | 0x0F;
+        if (this.player !== 0) {
+            const b = this.player < this.hostPlayers ? this.pads[this.player] || {} : {};
+            let out = 0x0F;
+            if (!(sel & 0x20)) {
+                if (b.a) out &= ~1;
+                if (b.b) out &= ~2;
+                if (b.select) out &= ~4;
+                if (b.start) out &= ~8;
+            }
+            if (!(sel & 0x10)) {
+                if (b.right) out &= ~1;
+                if (b.left) out &= ~2;
+                if (b.up) out &= ~4;
+                if (b.down) out &= ~8;
+            }
+            return 0xC0 | sel | out;
+        }
         return -1;
     }
 
@@ -8045,6 +9536,7 @@ class SGB {
 
     processCommand(cmd, d) {
         const w = (i) => d[i] | (d[i + 1] << 8);
+        if ((this.iconBits & 4) && cmd !== 0x0E) return; // ICON_EN: "register file transfer" off
         switch (cmd) {
             case 0x00: this.setPals(0, 1, d); break;   // PAL01
             case 0x01: this.setPals(2, 3, d); break;   // PAL23
@@ -8070,9 +9562,21 @@ class SGB {
                 break;
             }
             case 0x0B: this.requestTransfer(cmd, 0); break;      // PAL_TRN
+            case 0x08: this.doSound(d); break;                    // SOUND
+            case 0x09: break;                                     // SOU_TRN: APU data, not played
+            case 0x0C: this.attractDisable = (d[1] & 1) !== 0; break; // ATRC_EN
+            case 0x0D: this.testEn = (d[1] & 1) !== 0; break;     // TEST_EN
+            case 0x0E: this.iconBits = d[1] & 7; break;           // ICON_EN
+            case 0x0F: case 0x10: case 0x12: break;               // DATA_SND, DATA_TRN, JUMP: SNES only
+            case 0x18:                                            // OBJ_TRN: stored, not drawn
+                this.obj = { enable: (d[1] & 1) !== 0, changeColour: (d[1] & 2) !== 0,
+                    palettes: [w(2) & 0x1FF, w(4) & 0x1FF, w(6) & 0x1FF, w(8) & 0x1FF] };
+                break;
             case 0x11: {                                          // MLT_REQ
+                const was = this.mlt;
                 this.mlt = [0, 1, 0, 3][d[1] & 3];
-                this.player &= this.mlt;
+                this.player = was === 0 ? 0 : this.player & this.mlt; // 1 -> 2/4 players: player 1
+                this.emitPlayers();
                 break;
             }
             case 0x13: this.requestTransfer(cmd, d[1]); break;   // CHR_TRN
@@ -8091,6 +9595,21 @@ class SGB {
             default:
                 break; // sound / SNES data / unknown commands are accepted and ignored
         }
+    }
+
+    // SOUND: decode per Pan Docs. Volume A = 3 (bits 2-3 both set) is "mute on"; any other
+    // volume turns the mute off again. The SNES sound engine itself is not emulated.
+    doSound(d) {
+        const attr = d[3];
+        const pitchA = attr & 3, volumeA = (attr >> 2) & 3, pitchB = (attr >> 4) & 3, volumeB = (attr >> 6) & 3;
+        const req = {
+            effectA: d[1], effectB: d[2], attributes: attr,
+            pitch: { a: pitchA, b: pitchB }, volume: { a: volumeA, b: volumeB },
+            pitchA, pitchB, volumeA, volumeB,
+            musicScore: d[4], mute: volumeA === 3,
+        };
+        for (const cb of this._soundCbs.slice()) cb(req);
+        this.setMuted(req.mute);
     }
 
     // The first display command switches the PPU to SGB output. Until the game sets palettes,
@@ -8207,7 +9726,10 @@ class SGB {
         this.startColour(); // the transfer is read from the SGB's copy of the picture
         this.pendCmd = cmd;
         this.pendArg = arg;
-        this.pendWait = TRANSFER_WAIT;
+        // The transfer reads the first picture drawn completely after the command. Sent during
+        // active display that is the frame after the current one (two VBlanks away); sent during
+        // VBlank (this frame was already handed over) it is the next VBlank.
+        this.pendWait = this.ppu && this.ppu.ly >= 144 ? 1 : TRANSFER_WAIT;
     }
 
     // The 4 KiB a transfer receives: the displayed tiles 0..255 (20 per row) as 2bpp data.
@@ -8256,7 +9778,7 @@ class SGB {
     // Called by the PPU when a frame is complete (VBlank) while attached.
     frameDone() {
         if (this.pendCmd >= 0 && --this.pendWait <= 0) this.finishTransfer();
-        const mask = this.ppu.sgbMask;
+        const mask = this.colouring ? this.ppu.sgbMask : 0;
         if (mask !== 1) this.shown.set(this.shades); // 1 = freeze: keep the old picture
         this.composeGame(mask);
     }
@@ -8264,6 +9786,13 @@ class SGB {
     composeGame(mask) {
         if (!this.out32) this.out32 = new Uint32Array(this.ppu.frameBuffer.data.buffer);
         const out = this.out32, pal32 = this.pal32;
+        if (!this.colouring) { // default border only: the plain DMG colours of the host
+            const cols = this.ppu.colors, pt = this._pt;
+            for (let c = 0; c < 4; c++) pt[c] = pack(cols[c][0], cols[c][1], cols[c][2]);
+            const sh = this.shades;
+            for (let i = 0; i < 160 * 144; i++) out[i] = pt[sh[i] & 3];
+            return;
+        }
         if (mask === 2) { out.fill(BLACK); return; }
         if (mask === 3) { out.fill(pal32[0]); return; }
         const src = this.shown, attr = this.attr;
@@ -8307,6 +9836,12 @@ class SGB {
         this.borderDirty = false;
         const layer = this.borderLayer, pct = this.pct, chr = this.chr;
         if (!layer) return;
+        if (!this.gameBorder) { // generated default frame (window area transparent)
+            if (!this._defaultLayer) this._defaultLayer = buildDefaultBorder();
+            layer.set(this._defaultLayer);
+            this.border32.set(this._defaultLayer);
+            return;
+        }
         const bp = new Uint32Array(64);
         for (let i = 0; i < 64; i++) bp[i] = rgb555(pct[0x800 + i * 2] | (pct[0x801 + i * 2] << 8));
         for (let ty = 0; ty < 28; ty++) {
@@ -8351,6 +9886,11 @@ class SGB {
             mlt: this.mlt,
             player: this.player,
             palPri: this.palPri,
+            muted: this.muted,
+            iconBits: this.iconBits,
+            attractDisable: this.attractDisable,
+            testEn: this.testEn,
+            obj: { enable: this.obj.enable, changeColour: this.obj.changeColour, palettes: this.obj.palettes.slice() },
             pendCmd: this.pendCmd,
             pendArg: this.pendArg,
             pendWait: this.pendWait,
@@ -8388,6 +9928,15 @@ class SGB {
         this.mlt = [0, 1, 3].includes(data.mlt) ? data.mlt : 0;
         this.player = num(data.player, 0, 3, 0) & this.mlt;
         this.palPri = !!data.palPri;
+        this.iconBits = num(data.iconBits, 0, 7, 0);
+        this.attractDisable = !!data.attractDisable;
+        this.testEn = !!data.testEn;
+        if (data.obj && typeof data.obj === 'object') {
+            const p = Array.isArray(data.obj.palettes) ? data.obj.palettes : [];
+            this.obj = { enable: !!data.obj.enable, changeColour: !!data.obj.changeColour,
+                palettes: [0, 1, 2, 3].map((i) => num(p[i], 0, 511, 0)) };
+        }
+        this.setMuted(!!data.muted);
         this.pendCmd = [0x0B, 0x13, 0x14, 0x15].includes(data.pendCmd) ? data.pendCmd : -1;
         this.pendArg = num(data.pendArg, 0, 255, 0);
         this.pendWait = num(data.pendWait, 0, TRANSFER_WAIT, 0);
@@ -8401,6 +9950,7 @@ class SGB {
         if (this.cmdGot >= Math.max(1, this.cmdPackets)) this.cmdGot = 0;
         this.updatePal32();
         this.syncOutput();
+        this.emitPlayers();
     }
 }
 
@@ -8469,7 +10019,41 @@ const LINK_VERSION = 1;
 const LINK_TIMEOUT_CYCLES = 1 << 22; // ~1 s: master's bit clock stall before it gives up (0xFF)
 const LINK_HOLD_CYCLES = 1 << 18;    // ~62 ms: slave waits this long for its game to arm SC=$80
 const LINK_MAX_AGE_MS = 250;         // wall time after which a held request is stale
+const LINK_FAST_SLICE = 1024;         // ~0.24 ms: slice length (CPU cycles) while a transfer is hot, see sliceCycles()
+const LINK_HOT_CYCLES = 1 << 19;        // ~125 ms of emulated time after the last serial activity
 const DEFAULT_STUN_URL = 'stun:stun.l.google.com:19302';
+
+const AUX_MAX_JSON = 512;
+
+const validAuxType = (t) => typeof t === 'string' && /^[a-z0-9_.-]{1,32}$/.test(t);
+
+const ICE_URL = /^(stun|stuns|turn|turns):[A-Za-z0-9._~%\[\]:-]{1,200}(\?transport=(udp|tcp))?$/i;
+
+// Validates and normalises a list of RTCIceServer entries supplied by the user. TURN(S) entries need
+// a username and a credential. Unknown fields are dropped.
+function validateIceServers(list) {
+    if (list === undefined || list === null) return [];
+    if (!Array.isArray(list)) throw new Error('ICE servers must be a list');
+    if (list.length > 8) throw new Error('At most 8 ICE servers are supported');
+    return list.map((e, i) => {
+        if (!e || typeof e !== 'object') throw new Error('ICE server #' + (i + 1) + ' is not an object');
+        const urls = Array.isArray(e.urls) ? e.urls : [e.urls];
+        if (urls.length === 0 || urls.length > 4) throw new Error('ICE server #' + (i + 1) + ' needs 1-4 URLs');
+        let needsAuth = false;
+        for (const u of urls) {
+            if (typeof u !== 'string' || !ICE_URL.test(u.trim())) throw new Error('ICE server #' + (i + 1) + ': "' + String(u).slice(0, 60) + '" is not a stun:/stuns:/turn:/turns: URL');
+            if (/^turns?:/i.test(u.trim())) needsAuth = true;
+        }
+        const out = { urls: Array.isArray(e.urls) ? urls.map((u) => u.trim()) : urls[0].trim() };
+        const okStr = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512;
+        if (e.username !== undefined && !okStr(e.username)) throw new Error('ICE server #' + (i + 1) + ': invalid username');
+        if (e.credential !== undefined && !okStr(e.credential)) throw new Error('ICE server #' + (i + 1) + ': invalid credential');
+        if (needsAuth && (e.username === undefined || e.credential === undefined)) throw new Error('ICE server #' + (i + 1) + ': TURN needs a username and a credential');
+        if (e.username !== undefined) out.username = e.username;
+        if (e.credential !== undefined) out.credential = e.credential;
+        return out;
+    });
+}
 
 const SERIAL_NORMAL = 4096; // CPU cycles per byte, see io.js
 const SERIAL_FAST = 128;
@@ -8488,7 +10072,7 @@ const defaultNow = () => (globalThis.performance && typeof performance.now === '
 const byteOf = (v) => (Number.isInteger(v) ? v & 0xFF : 0xFF);
 
 class LinkPort {
-    constructor({ now = defaultNow, id = randomId() } = {}) {
+    constructor({ now = defaultNow, id = randomId(), iceServers = [] } = {}) {
         this.io = null;
         this.transport = null;
         this.id = id;
@@ -8500,6 +10084,9 @@ class LinkPort {
         this.timeoutCycles = LINK_TIMEOUT_CYCLES;
         this.holdCycles = LINK_HOLD_CYCLES;
         this.maxAgeMs = LINK_MAX_AGE_MS;
+        this.hot = 0;           // emulated cycles left in which messages should be polled promptly
+        this.auxHandlers = new Map();
+        this.iceServers = validateIceServers(iceServers);
         this.onstatus = null;   // (state) => void, for the UI
         this.stats = { sent: 0, received: 0, timeouts: 0 };
     }
@@ -8599,12 +10186,66 @@ class LinkPort {
         switch (msg.t) {
             case 'x': if (Number.isInteger(s)) this.onRequest(s, byteOf(msg.b), !!msg.f, !!msg.d); break;
             case 'r': if (Number.isInteger(s)) this.onReply(s, byteOf(msg.b)); break;
+            case 'aux': this.onAuxMessage(msg.k, msg.d); break;
             case 'bye':
                 this.peerLost();
                 this.post({ t: 'h' }); // look for a new partner (the other tab may be reloading)
                 this.emit();
                 break;
         }
+    }
+
+    // ---- side channel (e.g. infrared state between the two front ends) ----
+    // Small JSON-able payloads (up to AUX_MAX_JSON characters) tagged with a type string; delivered
+    // to the paired peer only, in order, outside the byte-exchange protocol and never saved.
+
+    sendAux(type, payload = null) {
+        if (!validAuxType(type)) throw new TypeError('Aux type must be 1-32 characters of a-z 0-9 _ . -');
+        const json = JSON.stringify(payload === undefined ? null : payload);
+        if (json === undefined || json.length > AUX_MAX_JSON) throw new RangeError('Aux payload is not JSON or is larger than ' + AUX_MAX_JSON + ' characters');
+        if (!this.connected) return false;
+        this.post({ t: 'aux', k: type, d: payload === undefined ? null : payload });
+        return true;
+    }
+
+    // cb(payload) for aux messages of this type; returns a function that removes it.
+    onAux(type, cb) {
+        if (!validAuxType(type)) throw new TypeError('Aux type must be 1-32 characters of a-z 0-9 _ . -');
+        if (typeof cb !== 'function') throw new TypeError('onAux needs a function');
+        let set = this.auxHandlers.get(type);
+        if (!set) this.auxHandlers.set(type, set = new Set());
+        set.add(cb);
+        return () => { set.delete(cb); };
+    }
+
+    onAuxMessage(type, payload) {
+        if (!validAuxType(type)) return;
+        const set = this.auxHandlers.get(type);
+        if (!set || set.size === 0) return;
+        let json;
+        try { json = JSON.stringify(payload === undefined ? null : payload); } catch (e) { return; }
+        if (json === undefined || json.length > AUX_MAX_JSON) return;
+        for (const cb of [...set]) {
+            try { cb(payload === undefined ? null : payload); } catch (e) { console.error(e); }
+        }
+    }
+
+    // ---- ICE servers for the WebRTC path (API only; nothing is contacted unless configured) ----
+
+    // list: [{ urls: 'stun:host:3478' | [...], username?, credential? }, ...]; throws on invalid input
+    // and then keeps the previous list. [] clears it.
+    setIceServers(list) {
+        this.iceServers = validateIceServers(list);
+        return this.getIceServers();
+    }
+
+    getIceServers() {
+        return this.iceServers.map((e) => ({ ...e, urls: Array.isArray(e.urls) ? [...e.urls] : e.urls }));
+    }
+
+    // Options for createRtcHost / createRtcGuest: { ...extra, iceServers }.
+    rtcOptions(extra = {}) {
+        return { ...extra, iceServers: this.getIceServers() };
     }
 
     peerLost() {
@@ -8625,6 +10266,7 @@ class LinkPort {
 
     // The game started an internal-clock transfer of `sb`.
     masterStart(sb, fast) {
+        this.hot = LINK_HOT_CYCLES;
         if (this.held) { this.post({ t: 'r', s: this.held.s, b: 0xFF, m: 1 }); this.held = null; }
         if (!this.connected) { this.pending = 0; return; }
         this.seq = (this.seq % 0x3FFFFFFF) + 1;
@@ -8637,6 +10279,16 @@ class LinkPort {
         return this.pending !== 0 && this.connected;
     }
 
+    // Front end: how many CPU cycles it may emulate before it should return to the event loop so
+    // that incoming link messages are delivered (JS only receives them between tasks). Infinity
+    // when the cable is idle (use the normal frame length); LINK_FAST_SLICE while a transfer is
+    // hot, so a byte exchange costs about one network round trip instead of one or two display
+    // frames. Both sides should use it; a side that does not still works, just slower.
+    sliceCycles() {
+        if (!this.connected) return Infinity;
+        return this.hot > 0 || this.pending !== 0 || this.held !== null ? LINK_FAST_SLICE : Infinity;
+    }
+
     // io.js: the running transfer completed (timedOut: the master gave up waiting).
     transferDone(timedOut) {
         this.pending = 0;
@@ -8644,6 +10296,7 @@ class LinkPort {
     }
 
     onReply(s, b) {
+        this.hot = LINK_HOT_CYCLES;
         if (s !== this.pending) return; // late reply to a transfer that timed out / was restarted
         this.pending = 0;
         const io = this.io;
@@ -8656,6 +10309,7 @@ class LinkPort {
 
     onRequest(s, b, fast, ds) {
         const io = this.io;
+        this.hot = LINK_HOT_CYCLES;
         if (!io || this.masterBusy()) { this.post({ t: 'r', s, b: 0xFF, m: 1 }); return; } // both masters
         // one byte time of the master's clock, in this side's CPU cycles
         let cycles = fast ? SERIAL_FAST : SERIAL_NORMAL;
@@ -8680,12 +10334,14 @@ class LinkPort {
 
     // io.js: SC was written with the internal clock off (armed as slave, or aborted).
     scChanged() {
+        this.hot = LINK_HOT_CYCLES;
         if (this.pending !== 0 && !this.masterBusy()) this.pending = 0;
         this.serve();
     }
 
     // io.js: `cycles` CPU cycles passed (the hold window runs in emulated time).
     advance(cycles) {
+        if (this.hot > 0) this.hot -= cycles;
         const h = this.held;
         if (h === null) return;
         h.left -= cycles;
@@ -8787,12 +10443,13 @@ class RtcTransport {
     }
 }
 
-// ICE configuration: no servers at all unless the user opted into one STUN server.
-function rtcConfig(stunUrl) {
+// ICE configuration: no servers at all unless the user opted into a STUN server or supplied their own list.
+function rtcConfig(stunUrl, iceServers = []) {
+    const servers = validateIceServers(iceServers);
     const url = typeof stunUrl === 'string' ? stunUrl.trim() : '';
-    if (!url) return { iceServers: [] };
+    if (!url) return { iceServers: servers };
     if (!/^stuns?:[^\s/?#]+$/i.test(url)) throw new Error('The STUN address must look like stun:host:port');
-    return { iceServers: [{ urls: url }] };
+    return { iceServers: [...servers, { urls: url }] };
 }
 
 // ---- Offer / answer codes ----
@@ -8875,7 +10532,7 @@ function rtcClass(opts) {
 // Host: returns { transport, offer, acceptAnswer(code) }.
 const createRtcHost = async (opts = {}) => {
     const RTC = rtcClass(opts);
-    const pc = new RTC(rtcConfig(opts.stunUrl));
+    const pc = new RTC(rtcConfig(opts.stunUrl, opts.iceServers));
     const transport = new RtcTransport(pc);
     try {
         transport.bindChannel(pc.createDataChannel('gbc-link', { ordered: true }));
@@ -8897,7 +10554,7 @@ const createRtcHost = async (opts = {}) => {
 const createRtcGuest = async (offerCode, opts = {}) => {
     const RTC = rtcClass(opts);
     const desc = await unpackSignal(offerCode, 'offer');
-    const pc = new RTC(rtcConfig(opts.stunUrl));
+    const pc = new RTC(rtcConfig(opts.stunUrl, opts.iceServers));
     const transport = new RtcTransport(pc);
     try {
         pc.ondatachannel = (e) => transport.bindChannel(e.channel);
@@ -8912,7 +10569,348 @@ const createRtcGuest = async (offerCode, opts = {}) => {
     }
 }
 
-return { LINK_VERSION, LINK_TIMEOUT_CYCLES, LINK_HOLD_CYCLES, LINK_MAX_AGE_MS, DEFAULT_STUN_URL, LinkPort, BroadcastTransport, RtcTransport, rtcConfig, packSignal, unpackSignal, createRtcHost, createRtcGuest };
+return { LINK_VERSION, LINK_TIMEOUT_CYCLES, LINK_HOLD_CYCLES, LINK_MAX_AGE_MS, LINK_FAST_SLICE, LINK_HOT_CYCLES, DEFAULT_STUN_URL, AUX_MAX_JSON, validateIceServers, LinkPort, BroadcastTransport, RtcTransport, rtcConfig, packSignal, unpackSignal, createRtcHost, createRtcGuest };
+})();
+
+// ---- js/printer.js ----
+__modules["printer"] = (function () {
+// Game Boy Printer: a serial peer that answers every byte the emulated Game Boy shifts out
+// (the printer is the external-clock slave; the Game Boy is the master and drives the clock).
+//
+// Protocol (Pan Docs "Game Boy Printer"): packets of
+//   88 33 | cmd | compression flag | length lo, hi | data[length] | checksum lo, hi | 00 | 00
+// where the printer answers 00 to everything, then 81 ("alive") to the first trailing byte and
+// its status to the second. Commands: 01 INIT, 02 PRINT, 04 DATA, 08 BREAK, 0F STATUS.
+// The checksum is the 16-bit sum of command, flag, length and data bytes. Compressed data
+// (flag 1) is RLE: control byte with bit 7 clear = copy the next (n+1) bytes, bit 7 set = repeat
+// the next byte (n+2) times (n = low 7 bits).
+//
+// The status byte reports the state *before* the command of the packet it acknowledges takes
+// effect (INIT/DATA answer 00, STATUS after data answers 08, PRINT still answers 08, then 06
+// while printing and 04 when done), except for a checksum error, which is reported at once.
+//
+// Use:
+//   const printer = new GBPrinter();
+//   printer.onPage((page) => ...);   // page = { width: 160, height, pixels: Uint8Array (0 white .. 3 black),
+//                                    //          strip, final, copies, exposure, palette }
+//   printer.attachIO(io);            // io.link = printer (a LinkPort set earlier is restored by detachIO)
+//   const rgba = pageToRGBA(page);   // Uint8ClampedArray, width*height*4, for ImageData
+//
+// A print with a zero "margin after" does not feed the paper out: the next print continues the
+// same strip (as on real hardware). onPage is called after every print with the whole strip so
+// far (same `strip` number, growing `height`, `final: false`) and, once a print has a non-zero
+// margin after, with `final: true`; the next print starts a new strip. printer.flush() hands out
+// a pending (non-final) strip as final (e.g. when the user asks to tear the paper off).
+// Nothing here touches the DOM, the network or savestates.
+
+const PRINTER_WIDTH = 160;
+const PRINTER_BUFFER_SIZE = 0x2000;       // 8 KiB image RAM = 160 x 200 pixels
+const PRINTER_PACKET_TIMEOUT_CYCLES = 419430; // ~100 ms without a byte inside a packet: the receiver resyncs
+const PRINT_CYCLES_PER_LINE = 41943;      // ~10 ms per pixel line of burn time (144 lines: ~1.5 s)
+const PRINT_FEED_CYCLES_PER_LINE = 8389;  // ~2 ms per blank line
+
+const STATUS = {
+    CHECKSUM: 0x01, PRINTING: 0x02, FULL: 0x04, UNPROCESSED: 0x08,
+    PACKET_ERROR: 0x10, PAPER_JAM: 0x20, OTHER_ERROR: 0x40, LOW_BATTERY: 0x80,
+};
+
+const CMD_INIT = 0x01, CMD_PRINT = 0x02, CMD_DATA = 0x04, CMD_BREAK = 0x08, CMD_STATUS = 0x0F;
+
+// states of the packet receiver
+const S_SYNC1 = 0, S_SYNC2 = 1, S_CMD = 2, S_COMP = 3, S_LEN_LO = 4, S_LEN_HI = 5, S_DATA = 6,
+      S_SUM_LO = 7, S_SUM_HI = 8, S_ALIVE = 9, S_STATUS = 10;
+
+const DEFAULT_PRINTER_PALETTE = [[255, 255, 255], [170, 170, 170], [85, 85, 85], [0, 0, 0]];
+
+// RLE decoder; returns { bytes: Uint8Array, ok } (ok = false when the data ends mid-run).
+function decompressRle(src) {
+    const out = [];
+    let i = 0, ok = true;
+    while (i < src.length) {
+        const c = src[i++];
+        if (c & 0x80) {
+            if (i >= src.length) { ok = false; break; }
+            const v = src[i++];
+            for (let n = (c & 0x7F) + 2; n > 0; n--) out.push(v);
+        } else {
+            const n = (c & 0x7F) + 1;
+            if (i + n > src.length) { ok = false; for (; i < src.length; i++) out.push(src[i]); break; }
+            for (let k = 0; k < n; k++) out.push(src[i++]);
+        }
+    }
+    return { bytes: Uint8Array.from(out), ok };
+}
+
+// 2bpp tile data (20 tiles per row, tiles in tilemap order) -> shades through the palette byte.
+function decodeTiles(buf, len, palette) {
+    const tileRows = Math.ceil(len / 320);
+    const height = tileRows * 8;
+    const pixels = new Uint8Array(PRINTER_WIDTH * height);
+    for (let t = 0; t * 16 < len; t++) {
+        const tx = t % 20, ty = (t / 20) | 0;
+        for (let y = 0; y < 8; y++) {
+            const o = t * 16 + y * 2;
+            const lo = o < len ? buf[o] : 0, hi = o + 1 < len ? buf[o + 1] : 0;
+            const row = (ty * 8 + y) * PRINTER_WIDTH + tx * 8;
+            for (let x = 0; x < 8; x++) {
+                const c = ((lo >> (7 - x)) & 1) | (((hi >> (7 - x)) & 1) << 1);
+                pixels[row + x] = (palette >> (c * 2)) & 3;
+            }
+        }
+    }
+    return { height, pixels };
+}
+
+// Page -> RGBA bytes. `palette`: 4 colours as [r, g, b] (shade 0 = paper .. 3 = darkest).
+function pageToRGBA(page, palette = DEFAULT_PRINTER_PALETTE) {
+    const { width, height, pixels } = page;
+    const out = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0, n = width * height; i < n; i++) {
+        const c = palette[pixels[i] & 3];
+        out[i * 4] = c[0]; out[i * 4 + 1] = c[1]; out[i * 4 + 2] = c[2]; out[i * 4 + 3] = 255;
+    }
+    return out;
+}
+
+class GBPrinter {
+    constructor({ cyclesPerLine = PRINT_CYCLES_PER_LINE } = {}) {
+        this.cyclesPerLine = cyclesPerLine;
+        this.callbacks = [];
+        this.io = null;
+        this.prevLink = null;
+        this.timeoutCycles = 0;      // (LinkPort interface: the printer never makes a master wait)
+        this.stripCount = 0;
+        this.pages = 0;              // prints done so far
+        this.resetAll();
+    }
+
+    resetAll() {
+        this.state = S_SYNC1;
+        this.buf = new Uint8Array(PRINTER_BUFFER_SIZE);
+        this.len = 0;                // bytes in the image buffer
+        this.terminated = false;     // an empty DATA packet was received (print allowed)
+        this.err = 0;                // sticky error bits (checksum, packet, ...)
+        this.full = false;
+        this.printing = false;
+        this.printDone = false;
+        this.busyLeft = 0;
+        this.idle = 0;               // cycles since the last byte inside a packet
+        this.ack = 0;
+        this.strip = null;           // { id, width, pixels: [], height } continuing strip
+        this.packet = null;
+    }
+
+    // ---- DOM-free public API ----
+
+    onPage(cb) {
+        if (typeof cb !== 'function') throw new TypeError('onPage needs a function');
+        this.callbacks.push(cb);
+        return () => { const i = this.callbacks.indexOf(cb); if (i >= 0) this.callbacks.splice(i, 1); };
+    }
+
+    get status() {
+        return this.err
+            | (this.printing ? STATUS.PRINTING : 0)
+            | (this.full || this.printing || this.printDone ? STATUS.FULL : 0)
+            | (this.len > 0 && !this.printing ? STATUS.UNPROCESSED : 0);
+    }
+
+    // Hand out a strip that is waiting for more prints (no feed after the last print).
+    flush() {
+        const s = this.strip;
+        if (!s) return null;
+        this.strip = null;
+        const page = this.makePage(s, true);
+        this.emit(page);
+        return page;
+    }
+
+    attachIO(io) {
+        if (this.io) this.detachIO();
+        this.io = io;
+        this.prevLink = io.link || null;
+        io.link = this;
+    }
+
+    detachIO() {
+        const io = this.io;
+        if (io && io.link === this) io.link = this.prevLink;
+        this.io = null;
+        this.prevLink = null;
+    }
+
+    // ---- the byte exchange: returns the byte the printer shifts back for `b` ----
+
+    exchange(b) {
+        b &= 0xFF;
+        this.idle = 0;
+        const p = this.packet;
+        switch (this.state) {
+            case S_SYNC1:
+                if (b === 0x88) this.state = S_SYNC2;
+                return 0x00;
+            case S_SYNC2:
+                if (b === 0x33) {
+                    this.state = S_CMD;
+                    this.packet = { cmd: 0, comp: 0, len: 0, data: [], sum: 0, got: 0 };
+                } else if (b !== 0x88) this.state = S_SYNC1;
+                return 0x00;
+            case S_CMD: p.cmd = b; p.sum += b; this.state = S_COMP; return 0x00;
+            case S_COMP: p.comp = b; p.sum += b; this.state = S_LEN_LO; return 0x00;
+            case S_LEN_LO: p.len = b; p.sum += b; this.state = S_LEN_HI; return 0x00;
+            case S_LEN_HI:
+                p.len |= b << 8; p.sum += b;
+                this.state = p.len > 0 ? S_DATA : S_SUM_LO;
+                return 0x00;
+            case S_DATA:
+                p.data.push(b); p.sum += b;
+                if (p.data.length >= p.len) this.state = S_SUM_LO;
+                return 0x00;
+            case S_SUM_LO: p.got = b; this.state = S_SUM_HI; return 0x00;
+            case S_SUM_HI:
+                p.got |= b << 8;
+                this.finishPacket(p);
+                this.state = S_ALIVE;
+                return 0x00;
+            case S_ALIVE: this.state = S_STATUS; return 0x81;
+            default: // S_STATUS
+                this.state = S_SYNC1;
+                this.packet = null;
+                return this.ack;
+        }
+    }
+
+    finishPacket(p) {
+        if ((p.sum & 0xFFFF) !== p.got) {
+            this.ack = this.status | STATUS.CHECKSUM; // reported once; the command is dropped
+            this.err &= ~STATUS.PACKET_ERROR;
+            return;
+        }
+        this.ack = this.status;     // reported before the command takes effect
+        this.err &= ~STATUS.PACKET_ERROR;
+        switch (p.cmd) {
+            case CMD_INIT:
+                this.len = 0; this.terminated = false; this.full = false; this.printDone = false;
+                this.err = 0;
+                break;
+            case CMD_DATA: this.cmdData(p); break;
+            case CMD_PRINT: this.cmdPrint(p); break;
+            case CMD_BREAK: // stops feeding / cancels a print in progress
+                if (this.printing) { this.printing = false; this.busyLeft = 0; this.printDone = true; }
+                break;
+            case CMD_STATUS: break;
+            default: this.err |= STATUS.PACKET_ERROR; break;
+        }
+    }
+
+    cmdData(p) {
+        this.printDone = false;
+        if (p.len === 0) { this.terminated = true; return; }
+        let bytes = p.data;
+        if (p.comp & 1) {
+            const r = decompressRle(bytes);
+            bytes = r.bytes;
+            if (!r.ok) this.err |= STATUS.PACKET_ERROR;
+        }
+        this.terminated = false;
+        for (let i = 0; i < bytes.length; i++) {
+            if (this.len >= PRINTER_BUFFER_SIZE) { this.full = true; break; }
+            this.buf[this.len++] = bytes[i];
+        }
+        if (this.len >= PRINTER_BUFFER_SIZE) this.full = true;
+    }
+
+    cmdPrint(p) {
+        if (p.len !== 4) { this.err |= STATUS.PACKET_ERROR; return; }
+        const sheets = p.data[0], margins = p.data[1], palette = p.data[2], exposure = p.data[3] & 0x7F;
+        const before = margins >> 4, after = margins & 0x0F;
+        if (this.printing) return;
+        if (this.len === 0) {   // line feed only
+            if (before + after > 0) this.feed(before + after, after);
+            return;
+        }
+        if (!this.terminated || sheets === 0) { if (sheets === 0 && before + after > 0) this.feed(before + after, after); return; }
+        const dec = decodeTiles(this.buf, this.len, palette);
+        const lines = dec.height;
+        // join the continuing strip, or start a new one
+        let s = this.strip;
+        if (!s) { s = this.strip = { id: ++this.stripCount, rows: [], height: 0 }; }
+        if (before) { s.rows.push(new Uint8Array(PRINTER_WIDTH * before)); s.height += before; }
+        s.rows.push(dec.pixels); s.height += lines;
+        if (after) { s.rows.push(new Uint8Array(PRINTER_WIDTH * after)); s.height += after; }
+        s.copies = sheets; s.exposure = exposure; s.palette = palette;
+        const final = after > 0;
+        const page = this.makePage(s, final);
+        if (final) this.strip = null;
+        this.pages++;
+        this.len = 0; this.terminated = false; this.full = false; this.printDone = false;
+        this.printing = true;
+        this.busyLeft = Math.max(1, (lines + before + after) * this.cyclesPerLine) * sheets;
+        this.emit(page);
+    }
+
+    feed(lines, after) {
+        this.printing = true;
+        this.busyLeft = Math.max(1, lines * PRINT_FEED_CYCLES_PER_LINE);
+        const s = this.strip;
+        if (s) {                // paper feed on a continuing strip
+            s.rows.push(new Uint8Array(PRINTER_WIDTH * lines)); s.height += lines;
+            if (after > 0) this.flush();
+        }
+    }
+
+    makePage(s, final) {
+        const pixels = new Uint8Array(PRINTER_WIDTH * s.height);
+        let o = 0;
+        for (const r of s.rows) { pixels.set(r, o); o += r.length; }
+        return {
+            width: PRINTER_WIDTH, height: s.height, pixels, strip: s.id, final,
+            copies: s.copies || 1, exposure: s.exposure ?? 0x40, palette: s.palette ?? 0xE4,
+        };
+    }
+
+    emit(page) {
+        for (const cb of this.callbacks.slice()) {
+            try { cb(page); } catch (e) { console.error(e); }
+        }
+    }
+
+    // ---- LinkPort interface used by io.js (serial port master side) ----
+
+    masterBusy() {
+        const io = this.io;
+        return !!io && (io.sc & 0x81) === 0x81 && io.serialCycles > 0;
+    }
+
+    masterStart(sb) {
+        const io = this.io;
+        if (!io) return;
+        io.serialRx = this.exchange(sb);  // io completes the transfer on time with this byte
+    }
+
+    awaitingReply() { return false; }
+    transferDone() {}
+    scChanged() {}
+    onSerialBytes() {}
+
+    advance(cycles) {
+        if (this.busyLeft > 0) {
+            this.busyLeft -= cycles;
+            if (this.busyLeft <= 0) { this.busyLeft = 0; this.printing = false; this.printDone = true; }
+        }
+        if (this.state !== S_SYNC1 && this.state !== S_ALIVE && this.state !== S_STATUS) {
+            this.idle += cycles;
+            if (this.idle > PRINTER_PACKET_TIMEOUT_CYCLES) { this.state = S_SYNC1; this.packet = null; this.idle = 0; }
+        }
+    }
+
+    resync() {
+        const io = this.io;
+        if (io && this.masterBusy() && io.serialRx < 0) io.serialRx = 0x00;
+    }
+}
+
+return { PRINTER_WIDTH, PRINTER_BUFFER_SIZE, PRINTER_PACKET_TIMEOUT_CYCLES, PRINT_CYCLES_PER_LINE, PRINT_FEED_CYCLES_PER_LINE, STATUS, DEFAULT_PRINTER_PALETTE, decompressRle, decodeTiles, pageToRGBA, GBPrinter };
 })();
 
 // ---- js/debugger.js ----
@@ -10348,6 +12346,10 @@ const { DMG_PALETTES, COLOR_CORRECTION_LABELS } = __modules["settings"];
 const { Debugger, DebuggerUI } = __modules["debugger"];
 // LINK
 const { LinkPort, BroadcastTransport, createRtcHost, createRtcGuest, DEFAULT_STUN_URL } = __modules["link"];
+// PRINTER
+const { GBPrinter, pageToRGBA } = __modules["printer"];
+// Hardware options (PPU accuracy, SGB default border)
+const { PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES } = __modules["settings"];
 
 const SLOT_COUNT = 4;
 const THUMB_W = 80;
@@ -10357,7 +12359,12 @@ const REWIND_MAX_SNAPSHOTS = 600; // ~40 s of history
 const REWIND_EVERY = 2;          // one snapshot restored per 2 display frames: ~2x real time backwards
 const FRAME_SECONDS = 70224 / 4194304;
 const CHEAT_ROWS = 10;           // rows in the CHEATS list (index.html)
-const IGNORED_BIND_KEYS = new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
+const ICE_ROWS = 4;              // rows in the ICE server list (index.html)
+const BOOT_ROM_KEY = 'bootrom:user'; // IndexedDB key of the user's boot ROM (never shipped, never fetched)
+const PRINTER_STRIPS = 8;        // strips kept on the printer paper
+const PRINTER_GAP = 8;           // blank pixels between two strips on the paper
+const RUMBLE_PULSE_MS = 250;     // length of one vibration effect; renewed while the motor stays on
+const IGNORED_BIND_KEYS =new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
 
 const $ = (id) => document.getElementById(id);
 
@@ -10393,7 +12400,14 @@ class Gameboy {
         // Genie patch is enabled, so a game without them reads ROM exactly as before.
         this.cheats = new CheatSet();
         this.cheatRam = false;  // an enabled GameShark code exists: written once per frame
-        this.cheatWrite = (a, v) => this.mmu.writeByte(a, v);
+        this.cheatWrite = (a, v, b) => this.mmu.cheatWrite(a, v, b); // b: the code's RAM bank
+
+        // The SGB mutes the Game Boy sound (SOUND command); the user's own mute is separate
+        this.sgbMuted = false;
+        this.sgb.onMute((muted) => { this.sgbMuted = !!muted; this.applyVolume(); });
+        // Rumble cartridges and the infrared port (js/mmu.js host hooks; set once, kept across ROMs)
+        this.mmu.onRumble((on) => this.rumbleChanged(on));
+        this.mmu.irOut((on) => this.irOutChanged(on));
 
         // Persisted preferences and input bindings (shared with the IO key / gamepad mapping)
         this.settings = new Settings();
@@ -10425,12 +12439,24 @@ class Gameboy {
         this.frameCount = 0;
         this.lastFpsTime = 0;
 
+        // Frame loop slicing (see loop()): a pending continuation is identified by runToken
+        this.runToken = 0;
+        this.job = null;
+        this.yieldChan = null;
+        this.yieldFn = null;
+        this.accuracyDirty = true; // the PPU accuracy setting is applied between frames
+        this.rumbleActive = false;
+        this.rumbleLast = 0;
+        this.padCount = 1;
+
         this.bindUI();
         this.bindExtraUI();
         this.bindVideoUI(); // SGB / colour
+        this.hardwareInit(); // boot ROM, rumble, extra gamepads (before applySettings: it syncs their UI)
         this.applySettings();
         this.dbgInit(); // DEBUGGER
         this.linkInit(); // LINK
+        this.printerInit(); // PRINTER
     }
 
     bindUI() {
@@ -10555,6 +12581,8 @@ class Gameboy {
     // Starts the frame loop. Cancels any pending frame first so there is never more than one loop.
     start() {
         if (this.frameId !== null) cancelAnimationFrame(this.frameId);
+        this.runToken++;          // drops a frame continuation still waiting for its slice
+        this.job = null;
         this.running = true;
         this.lastTime = 0;
         this.cycleDebt = 0;
@@ -10564,11 +12592,15 @@ class Gameboy {
         const btnPause = document.getElementById('btn-pause');
         if (btnPause) btnPause.textContent = "PAUSE";
         this.frameId = requestAnimationFrame((t) => this.loop(t));
+        if (this.mmu.rumbleOn) this.rumbleChanged(true); // the motor was on when we paused
     }
 
     // Stops the frame loop and saves battery RAM.
     stop() {
         this.running = false;
+        this.runToken++;
+        this.job = null;
+        this.rumbleSilence();
         this.flushBatteryRam();
         if (typeof this.apu.flush === 'function') this.apu.flush();
         if (this.frameId !== null) cancelAnimationFrame(this.frameId);
@@ -10806,6 +12838,7 @@ class Gameboy {
             const arrayBuffer = await response.arrayBuffer();
             const romData = new Uint8Array(arrayBuffer);
 
+            await this.bootRomReady; // the stored boot ROM (if any) is installed before the game starts
             this.bootRom(romData, url.split('/').pop() || "unknown_rom");
             console.log("Loaded ROM from URL:", url);
         } catch (e) {
@@ -10822,6 +12855,7 @@ class Gameboy {
         try {
             const arrayBuffer = await file.arrayBuffer();
             const romData = new Uint8Array(arrayBuffer);
+            await this.bootRomReady;
             this.bootRom(romData, file.name);
             this.rememberRom(file.name, romData); // only files the user picked / dropped
         } catch (e) {
@@ -10866,10 +12900,15 @@ class Gameboy {
         this.cancelRewind();
         this.rewindBuf.clear();
         this.rewindFrames = 0;
-        this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode);
-        this.ppu.reset();
-        this.apu.reset();
-        this.io.reset();
+        // A boot ROM the user supplied: map it and put the MMU in power-on state, then the machine
+        // starts at PC=0 instead of the post-boot hand-over (cold = true). The flag goes along as the
+        // third argument of cpu.reset and the first of the others (they ignore it until they use it).
+        const cold = this.romLoaded && !!this.mmu.startBoot();
+        this.cpu.gbaMode = !!this.settings.get('gbaMode');
+        this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode, cold);
+        this.ppu.reset(cold);
+        this.apu.reset(cold);
+        this.io.reset(cold);
         if (this.romLoaded) this.start();
     }
 
@@ -11073,6 +13112,7 @@ class Gameboy {
 
     restoreState(state) {
         this.cpu.load(state.cpu);
+        this.cpu.gbaMode = !!this.settings.get('gbaMode'); // a hardware choice of the user, not of the state
         this.mmu.load(state.mmu);
         // SGB / colour: before the PPU (it decides where the PPU's line pixels go); absent in
         // older states -> SGB defaults
@@ -11414,24 +13454,26 @@ class Gameboy {
         if (el) el.textContent = text;
     }
 
-    // Cartridge RAM as a raw .sav (what other emulators use). The clock of MBC3 carts is not
-    // included: the stored layout (js/mmu.js exportBatteryRam trailer) is not the common one.
+    // Battery save as a .sav in the layout other emulators share (mmu.exportSave): cartridge RAM,
+    // plus the clock of MBC3 carts (48 byte trailer) and the extra data of MBC6 / TAMA5 / HuC-3.
     exportSav() {
         const mmu = this.mmu;
         if (!this.romLoaded) { this.savMessage('No game loaded'); return false; }
-        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        const data = mmu.hasBattery ? mmu.exportSave() : null;
+        if (!data) { this.savMessage('This game has no battery save'); return false; }
         const name = String(this.romName).replace(/\.[^.]*$/, '') + '.sav';
-        this.downloadBlob(new Blob([mmu.eram.slice()], { type: 'application/octet-stream' }), name);
-        this.savMessage('Saved ' + name + ' (' + mmu.eram.length + ' bytes' + (mmu.hasRtc ? ', no clock' : '') + ')');
+        this.downloadBlob(new Blob([data], { type: 'application/octet-stream' }), name);
+        this.savMessage('Saved ' + name + ' (' + data.length + ' bytes' + (mmu.hasRtc ? ', with clock' : '') + ')');
         return true;
     }
 
-    // Loads a .sav into the running game: size check, store like battery RAM, reset the game.
+    // Loads a .sav into the running game (mmu.importSave checks the size and the clock trailer),
+    // stores it like battery RAM and resets the game.
     async importSav(file) {
         if (!file) return false;
         const mmu = this.mmu;
         if (!this.romLoaded) { this.savMessage('Load a game first'); return false; }
-        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        if (!mmu.hasBattery) { this.savMessage('This game has no battery save'); return false; }
         let bytes;
         try {
             bytes = new Uint8Array(await file.arrayBuffer());
@@ -11439,16 +13481,8 @@ class Gameboy {
             this.savMessage('Could not read ' + file.name);
             return false;
         }
-        const size = mmu.eram.length;
-        // exactly the RAM; MBC3 saves may carry a clock block (ignored, except our own 13 bytes)
-        const extra = bytes.length - size;
-        const ok = extra === 0 || (mmu.hasRtc && (extra === 13 || extra === 44 || extra === 48));
-        if (!ok) {
-            this.savMessage('Wrong save size: ' + bytes.length + ' bytes, expected ' + size);
-            return false;
-        }
-        mmu.importBatteryRam(extra === 13 ? bytes : bytes.subarray(0, size));
-        mmu.ramDirty = true;
+        const r = mmu.importSave(bytes);
+        if (!r || !r.ok) { this.savMessage((r && r.reason) || 'Not a valid save file'); return false; }
         this.flushBatteryRam();  // persist like battery RAM today
         this.reset();            // the game starts from its boot code and reads the new save
         if (this.menuOpen) { // keep the menu's pause
@@ -11457,7 +13491,7 @@ class Gameboy {
             const bp = $('btn-pause');
             if (bp) bp.textContent = 'RESUME';
         }
-        this.savMessage('Save loaded: ' + file.name);
+        this.savMessage('Save loaded: ' + file.name + (r.rtc ? ' (with clock)' : ''));
         return true;
     }
 
@@ -11532,7 +13566,8 @@ class Gameboy {
 
     applyVolume() {
         const s = this.settings;
-        const v = (s.get('muted') || this.rewinding) ? 0 : s.get('volume'); // silent while going backwards
+        // silent while going backwards, and while the SGB asks for silence (its SOUND command)
+        const v = (s.get('muted') || this.sgbMuted || this.rewinding) ? 0 : s.get('volume');
         // the APU's own master gain is 0.5 at full volume
         if (typeof this.apu.setMasterVolume === 'function') this.apu.setMasterVolume(v * 0.5);
     }
@@ -11623,6 +13658,30 @@ class Gameboy {
             if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, v)) this.settings.set('dmgPalette', v);
             this.applyVideoSettings();
         });
+        on('opt-sgb-default-border', 'change', () => {
+            const v = $('opt-sgb-default-border').value;
+            if (SGB_DEFAULT_BORDER_MODES.includes(v)) this.settings.set('sgbDefaultBorder', v);
+            this.applyVideoSettings();
+        });
+        on('opt-ppu-accuracy', 'change', () => {
+            const v = $('opt-ppu-accuracy').value;
+            if (PPU_ACCURACY_MODES.includes(v)) this.settings.set('ppuAccuracy', v);
+            this.applyVideoSettings();
+        });
+        on('opt-gba-mode', 'change', () => {
+            this.settings.set('gbaMode', !!$('opt-gba-mode').checked);
+            this.applyVideoSettings();
+        });
+    }
+
+    // The PPU renderer is switched between frames: at the top of loop() while the game runs (a
+    // frame never changes renderer half way), at once while it is paused or not started.
+    applyAccuracy(fromLoop) {
+        const want = this.settings.get('ppuAccuracy');
+        if (want === this.ppu.accuracy) { this.accuracyDirty = false; return; }
+        if (!fromLoop && this.running) { this.accuracyDirty = true; return; }
+        this.ppu.accuracy = want;
+        this.accuracyDirty = false;
     }
 
     // Pushes the video settings into the PPU / SGB and redraws the current picture.
@@ -11633,6 +13692,9 @@ class Gameboy {
         this.ppu.setDmgColors(pal.colors);
         this.sgb.setEnabled(s.get('sgb'));
         this.sgb.setShowBorder(s.get('sgbBorder'));
+        this.sgb.setDefaultBorder(s.get('sgbDefaultBorder'));
+        this.cpu.gbaMode = !!s.get('gbaMode'); // read by the next reset
+        this.applyAccuracy(false);
         this.updateScreenSize();
         this.syncVideoUI();
         if (this.romLoaded && !this.running) this.ppu.renderFrame(); // paused: show the change
@@ -11660,6 +13722,10 @@ class Gameboy {
         chk('opt-sgb-border', s.get('sgbBorder'));
         val('opt-color-correction', s.get('colorCorrection'));
         val('opt-dmg-palette', s.get('dmgPalette'));
+        val('opt-sgb-default-border', s.get('sgbDefaultBorder'));
+        val('opt-ppu-accuracy', s.get('ppuAccuracy'));
+        chk('opt-gba-mode', s.get('gbaMode'));
+        chk('opt-rumble', s.get('rumble'));
     }
     // ---- end SGB / colour ---------------------------------------------------------
 
@@ -11852,6 +13918,7 @@ class Gameboy {
         try { bytes = await this.recents.get(entry.name); } catch (e) { bytes = null; }
         if (!bytes) { this.setStatus('Could not read ' + entry.name); await this.renderRecents(); return false; }
         this.closeMenu();
+        await this.bootRomReady;
         this.bootRom(bytes, entry.name);
         this.recents.touch(entry.name).catch(() => {});
         return true;
@@ -12006,8 +14073,12 @@ class Gameboy {
         this.linkBusy = false;
         this.linkWasConnected = false;
         this.linkPrefs = this.linkLoadPrefs();
+        // Infrared: the partner's LED state is our sensor input while the cable is connected
+        this.link.onAux('ir', (v) => this.mmu.irIn(v === 1 || v === true));
+        this.iceLoad();
         this.linkBindUI();
         this.linkSyncUI();
+        this.iceRender();
         this.linkStatusChanged(this.link.state);
         if (typeof window !== 'undefined' && window.addEventListener) {
             window.addEventListener('pagehide', () => this.link.disconnect());
@@ -12079,13 +14150,94 @@ class Gameboy {
         on('link-offer-copy', 'click', () => this.linkCopy('link-offer-out', 'link-offer-copy'));
         on('link-answer-copy', 'click', () => this.linkCopy('link-answer-out', 'link-answer-copy'));
         on('link-disconnect', 'click', () => this.linkDisconnect());
+        on('link-ice-add', 'click', () => this.iceAdd());
+        for (const id of ['link-ice-url', 'link-ice-user', 'link-ice-cred']) {
+            on(id, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.iceAdd(); } });
+        }
+        for (let i = 1; i <= ICE_ROWS; i++) on('link-ice-' + i + '-del', 'click', () => this.iceRemove(i - 1));
     }
 
     // Plugs a transport into the link port (replacing any previous one).
     linkUse(transport) {
+        if (this.printer) { // the printer sits in the same port
+            this.printerDisconnect();
+            this.setStatus('Printer disconnected: the link cable uses the same port');
+        }
         if (this.turboMode) this.toggleTurbo();
         this.cancelRewind();
         this.link.connect(transport);
+    }
+
+    // ---- Custom ICE servers (WebRTC): STUN / TURN entries the user adds; stored in this browser ----
+    // Nothing is contacted unless an entry is added here or the STUN box above is ticked.
+
+    iceLoad() {
+        let list = [];
+        try { list = JSON.parse(localStorage.getItem('gb_link_ice') || '[]'); } catch (e) { list = []; }
+        try { this.link.setIceServers(Array.isArray(list) ? list.slice(0, ICE_ROWS) : []); } catch (e) { this.link.setIceServers([]); }
+    }
+
+    iceSave() {
+        try {
+            const list = this.link.getIceServers();
+            if (list.length) localStorage.setItem('gb_link_ice', JSON.stringify(list));
+            else localStorage.removeItem('gb_link_ice');
+        } catch (e) { this.iceError('Not saved (storage full?)'); }
+    }
+
+    iceError(text) {
+        const el = $('link-ice-error');
+        if (el) el.textContent = text;
+    }
+
+    iceAdd() {
+        const val = (id) => ($(id) ? String($(id).value || '').trim() : '');
+        const url = val('link-ice-url'), user = val('link-ice-user'), cred = val('link-ice-cred');
+        const list = this.link.getIceServers();
+        if (!url) { this.iceError('Enter a server URL (stun:host:port or turn:host:port).'); return false; }
+        if (list.length >= ICE_ROWS) { this.iceError('Too many servers (max ' + ICE_ROWS + ').'); return false; }
+        const entry = { urls: url };
+        if (user) entry.username = user;
+        if (cred) entry.credential = cred;
+        try {
+            this.link.setIceServers([...list, entry]); // validates; on an error the old list stays
+        } catch (e) {
+            this.iceError(e && e.message ? e.message : String(e));
+            return false;
+        }
+        this.iceError('');
+        for (const id of ['link-ice-url', 'link-ice-user', 'link-ice-cred']) if ($(id)) $(id).value = '';
+        this.iceSave();
+        this.iceRender();
+        return true;
+    }
+
+    iceRemove(i) {
+        const list = this.link.getIceServers();
+        if (i < 0 || i >= list.length) return;
+        list.splice(i, 1);
+        try { this.link.setIceServers(list); } catch (e) { return; }
+        this.iceError('');
+        this.iceSave();
+        this.iceRender();
+    }
+
+    iceRender() {
+        const list = this.link.getIceServers();
+        for (let i = 1; i <= ICE_ROWS; i++) {
+            const row = $('link-ice-' + i + '-row');
+            if (!row) continue;
+            const e = list[i - 1];
+            row.style.display = e ? 'flex' : 'none';
+            if (!e) continue;
+            const text = $('link-ice-' + i + '-text');
+            const urls = Array.isArray(e.urls) ? e.urls.join(', ') : e.urls;
+            if (text) text.textContent = urls + (e.username ? ' (user ' + e.username + ')' : '');
+            const del = $('link-ice-' + i + '-del');
+            if (del && del.setAttribute) del.setAttribute('aria-label', 'Remove ICE server ' + urls);
+        }
+        const none = $('link-ice-empty');
+        if (none) none.style.display = list.length ? 'none' : 'block';
     }
 
     linkConnectLocal() {
@@ -12113,7 +14265,7 @@ class Gameboy {
         if (out) out.value = '';
         this.linkMessage('Creating the offer code...');
         try {
-            const h = await createRtcHost({ stunUrl: this.linkStunUrl() });
+            const h = await createRtcHost(this.link.rtcOptions({ stunUrl: this.linkStunUrl() }));
             this.linkHostSession = h;
             this.linkUse(h.transport);
             if (out) out.value = h.offer;
@@ -12145,7 +14297,7 @@ class Gameboy {
         if (out) out.value = '';
         this.linkMessage('Creating the answer code...');
         try {
-            const g = await createRtcGuest(code, { stunUrl: this.linkStunUrl() });
+            const g = await createRtcGuest(code, this.link.rtcOptions({ stunUrl: this.linkStunUrl() }));
             this.linkUse(g.transport);
             if (out) out.value = g.answer;
             this.linkMessage('Send the answer code back to the host.');
@@ -12205,14 +14357,306 @@ class Gameboy {
             if (this.turboMode) this.toggleTurbo();
             this.linkHostSession = null;
             this.linkMessage('');
-            if (!this.linkWasConnected) this.setStatus('Link cable connected');
-            this.linkWasConnected = true;
-        } else if (this.linkWasConnected) {
-            this.linkWasConnected = false;
-            this.setStatus('Link cable disconnected');
+            if (!this.linkWasConnected) {
+                this.setStatus('Link cable connected');
+                this.linkWasConnected = true;
+                this.irOutChanged(!!this.mmu.irLedOut); // tell the partner where our IR LED stands
+            }
+        } else {
+            this.mmu.irIn(false); // no partner: no light
+            if (this.linkWasConnected) {
+                this.linkWasConnected = false;
+                this.setStatus('Link cable disconnected');
+            }
         }
     }
+
+    // The emulated IR LED (CGB port / HuC cartridges) changed: the partner's sensor sees it.
+    irOutChanged(on) {
+        const link = this.link;
+        if (!link || !link.connected) return;
+        try { link.sendAux('ir', on ? 1 : 0); } catch (e) { console.warn('IR not sent:', e); }
+    }
     // ==== /LINK ================================================================================
+
+    // ==== Hardware extras: rumble, SGB pads 2-4, user boot ROM ====================================
+
+    hardwareInit() {
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        on('opt-rumble', 'change', () => {
+            this.settings.set('rumble', !!$('opt-rumble').checked);
+            if (!this.settings.get('rumble')) this.rumbleSilence();
+            else if (this.mmu.rumbleOn) this.rumbleChanged(true);
+        });
+        on('bootrom-file', 'change', async (e) => {
+            const input = e.target;
+            const file = input && input.files && input.files[0];
+            await this.loadUserBootRom(file);
+            if (input) input.value = ''; // the same file can be chosen again
+        });
+        on('bootrom-clear', 'click', () => this.clearUserBootRom());
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            window.addEventListener('gamepadconnected', () => this.updatePads());
+            window.addEventListener('gamepaddisconnected', () => this.updatePads());
+        }
+        this.sgb.onPlayersChange(() => this.updatePads());
+        this.updatePads();
+        this.userBootRom = null;     // { name, kind, size, stored } while a boot ROM is installed
+        this.bootRomMessage = '';
+        this.bootRomReady = this.restoreUserBootRom();
+    }
+
+    // ---- Rumble: Gamepad vibration (dual-rumble) and navigator.vibrate on phones ----------------
+    // The motor of a rumble cartridge is on or off; a vibration effect has a length, so it is
+    // renewed from the frame loop while the motor stays on.
+
+    rumbleChanged(on) {
+        if (!on || !this.settings.get('rumble')) { this.rumbleSilence(); return; }
+        this.rumbleActive = true;
+        this.rumblePulse(performance.now());
+    }
+
+    rumblePulse(now) {
+        this.rumbleLast = now;
+        const pad = this.connectedPads()[0];
+        const act = pad && pad.vibrationActuator;
+        if (act && typeof act.playEffect === 'function') {
+            try {
+                const p = act.playEffect('dual-rumble', { startDelay: 0, duration: RUMBLE_PULSE_MS, weakMagnitude: 0.5, strongMagnitude: 1 });
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+            } catch (e) { /* this pad cannot rumble */ }
+        }
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(RUMBLE_PULSE_MS); } catch (e) { /* not allowed (no user gesture yet) */ }
+        }
+    }
+
+    rumbleSilence() {
+        if (!this.rumbleActive) return;
+        this.rumbleActive = false;
+        const pad = this.connectedPads()[0];
+        const act = pad && pad.vibrationActuator;
+        if (act && typeof act.reset === 'function') {
+            try { const p = act.reset(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (e) { /* ignore */ }
+        }
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(0); } catch (e) { /* ignore */ }
+        }
+    }
+
+    // ---- Gamepads for the Super Game Boy's players 2-4 -------------------------------------------
+    // Player 1 is the joypad of the IO (keys, touch, the pad io.pollGamepad picks); the pads after
+    // it are players 2-4 of an SGB game that asked for several players (MLT_REQ).
+
+    // Connected gamepads, player 1's pad first (io.pollGamepad: the first one with the standard mapping).
+    connectedPads() {
+        const list = typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function' ? navigator.getGamepads() : null;
+        const pads = [];
+        if (list) for (let i = 0; i < list.length; i++) if (list[i] && list[i].connected !== false) pads.push(list[i]);
+        const k = pads.findIndex((p) => p.mapping === 'standard');
+        if (k > 0) pads.unshift(pads.splice(k, 1)[0]);
+        return pads;
+    }
+
+    padButtons(pad) {
+        const b = this.settings.bindings, bt = pad.buttons, ax = pad.axes;
+        const x = ax && ax.length > 0 ? ax[0] : 0;
+        const y = ax && ax.length > 1 ? ax[1] : 0;
+        return {
+            right: b.padPressed('right', bt) || x > 0.5, left: b.padPressed('left', bt) || x < -0.5,
+            up: b.padPressed('up', bt) || y < -0.5, down: b.padPressed('down', bt) || y > 0.5,
+            a: b.padPressed('a', bt), b: b.padPressed('b', bt),
+            select: b.padPressed('select', bt), start: b.padPressed('start', bt),
+        };
+    }
+
+    updatePads() {
+        const pads = this.connectedPads();
+        const n = Math.max(1, Math.min(4, pads.length));
+        if (n !== this.padCount || !this.padsKnown) { this.padCount = n; this.padsKnown = true; this.sgb.setPlayers(n); }
+        if (this.sgb.players > 1) {
+            for (let i = 1; i < 4; i++) this.sgb.setPlayerInput(i, i < pads.length ? this.padButtons(pads[i]) : {});
+        }
+    }
+
+    // ---- Boot ROM: a file the user supplies, kept in IndexedDB (never bundled, never fetched) -------
+
+    async restoreUserBootRom() {
+        try {
+            const rec = await this.stateStore.get(BOOT_ROM_KEY);
+            if (rec && rec.bytes) {
+                const bytes = new Uint8Array(rec.bytes);
+                const r = this.mmu.loadBootRom(bytes);
+                if (r.ok) this.userBootRom = { name: String(rec.name || 'boot ROM'), kind: r.kind, size: bytes.length, stored: true };
+            }
+        } catch (e) { /* no IndexedDB: no stored boot ROM */ }
+        this.syncBootRomUI();
+    }
+
+    async loadUserBootRom(file) {
+        if (!file) return false;
+        let bytes;
+        try {
+            bytes = new Uint8Array(await file.arrayBuffer());
+        } catch (e) {
+            this.bootRomMessage = 'Could not read ' + file.name;
+            this.syncBootRomUI();
+            return false;
+        }
+        const r = this.mmu.loadBootRom(bytes);
+        if (!r.ok) {
+            this.bootRomMessage = r.reason || 'Not a boot ROM';
+            this.syncBootRomUI();
+            return false;
+        }
+        let stored = true;
+        try {
+            await this.stateStore.set(BOOT_ROM_KEY, { name: String(file.name).slice(0, 80), bytes: bytes.slice(), savedAt: Date.now() });
+        } catch (e) { stored = false; }
+        this.userBootRom = { name: String(file.name).slice(0, 80), kind: r.kind, size: bytes.length, stored };
+        this.bootRomMessage = stored ? '' : 'Could not store it in this browser: it is used until the page is closed.';
+        this.syncBootRomUI();
+        return true;
+    }
+
+    async clearUserBootRom() {
+        this.mmu.loadBootRom(null);
+        this.userBootRom = null;
+        this.bootRomMessage = '';
+        try { await this.stateStore.delete(BOOT_ROM_KEY); } catch (e) { /* nothing stored */ }
+        this.syncBootRomUI();
+        return true;
+    }
+
+    syncBootRomUI() {
+        const el = $('bootrom-status');
+        const b = this.userBootRom;
+        if (el) {
+            el.textContent = (b
+                ? 'Boot ROM: ' + (b.kind === 'cgb' ? 'CGB' : 'DMG') + ', ' + b.size + ' bytes (' + b.name + '). Used when a game is loaded or reset.'
+                : 'Boot ROM: none (games start right after the boot logo).') + (this.bootRomMessage ? ' ' + this.bootRomMessage : '');
+        }
+        const clear = $('bootrom-clear');
+        if (clear) clear.disabled = !b;
+    }
+
+    // ==== /Hardware extras =====================================================================
+
+    // ==== PRINTER: Game Boy Printer on the serial port (js/printer.js) ===============================
+    // The printer replaces the link cable in the port: connecting one disconnects the other.
+    // The paper shows the strips printed so far, one below the other.
+
+    printerInit() {
+        this.printer = null;
+        this.printerStrips = [];   // [{ id, page }], oldest first
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        on('btn-printer', 'click', () => this.openMenu('sec-printer'));
+        on('printer-connect', 'click', () => this.printerConnect());
+        on('printer-disconnect', 'click', () => this.printerDisconnect());
+        on('printer-save', 'click', () => this.printerSave());
+        on('printer-clear', 'click', () => this.printerClear());
+        this.printerDraw();
+        this.printerSyncUI();
+    }
+
+    printerMessage(text) {
+        const el = $('printer-message');
+        if (el) el.textContent = text;
+    }
+
+    printerConnect() {
+        if (this.printer) return true;
+        let note = '';
+        if (this.linkActive()) {
+            this.linkDisconnect();
+            note = 'Link cable disconnected: the printer uses the same port. ';
+        }
+        const p = new GBPrinter();
+        p.onPage((page) => this.printerPage(page));
+        p.attachIO(this.io);
+        this.printer = p;
+        this.printerSyncUI();
+        this.printerMessage(note + 'Printer connected. Print from the game.');
+        this.setStatus(note + 'Printer connected');
+        return true;
+    }
+
+    printerDisconnect() {
+        const p = this.printer;
+        if (!p) return false;
+        p.detachIO();
+        this.printer = null;
+        this.printerSyncUI();
+        this.printerMessage('Printer disconnected.');
+        this.setStatus('Printer disconnected');
+        return true;
+    }
+
+    printerPage(page) {
+        const i = this.printerStrips.findIndex((s) => s.id === page.strip);
+        if (i >= 0) this.printerStrips[i] = { id: page.strip, page }; // the same strip grew: redraw it
+        else {
+            this.printerStrips.push({ id: page.strip, page });
+            if (this.printerStrips.length > PRINTER_STRIPS) this.printerStrips.shift();
+        }
+        this.printerDraw();
+        this.printerMessage('Strip ' + page.strip + ': ' + page.height + ' lines' + (page.final ? '' : ' (the next print may continue it)'));
+    }
+
+    printerDraw() {
+        const canvas = $('printer-canvas');
+        const strips = this.printerStrips;
+        if (!canvas) return;
+        let h = 0;
+        for (const s of strips) h += s.page.height + (h ? PRINTER_GAP : 0);
+        canvas.width = 160;
+        canvas.height = Math.max(1, h); // resizing clears the canvas
+        const ctx = canvas.getContext ? canvas.getContext('2d') : null;
+        if (canvas.style) canvas.style.display = strips.length ? 'block' : 'none';
+        const none = $('printer-empty');
+        if (none) none.style.display = strips.length ? 'none' : 'block';
+        if (!ctx) return;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, 160, canvas.height);
+        let y = 0;
+        for (const s of strips) {
+            const img = new ImageData(s.page.width, s.page.height);
+            img.data.set(pageToRGBA(s.page));
+            ctx.putImageData(img, 0, y);
+            y += s.page.height + PRINTER_GAP;
+        }
+    }
+
+    printerSave() {
+        const canvas = $('printer-canvas');
+        if (!this.printerStrips.length) { this.printerMessage('Nothing printed yet.'); return false; }
+        if (!canvas || typeof canvas.toBlob !== 'function') { this.printerMessage('Saving images is not supported here.'); return false; }
+        const name = (this.romLoaded ? this.romTitle() : 'printer') + '-print.png';
+        canvas.toBlob((blob) => {
+            if (!blob) { this.printerMessage('Saving failed.'); return; }
+            this.downloadBlob(blob, name);
+            this.printerMessage('Saved ' + name);
+        }, 'image/png');
+        return true;
+    }
+
+    printerClear() {
+        this.printerStrips = [];
+        this.printerDraw();
+        this.printerMessage('Paper cleared.');
+    }
+
+    printerSyncUI() {
+        const on = !!this.printer;
+        const st = $('printer-status');
+        if (st) st.textContent = on ? 'CONNECTED' : 'NOT CONNECTED';
+        const c = $('printer-connect'), d = $('printer-disconnect');
+        if (c) c.disabled = on;
+        if (d) d.disabled = !on;
+        const head = $('btn-printer');
+        if (head && head.classList) head.classList.toggle('active', on);
+    }
+    // ==== /PRINTER ==============================================================================
 
     // Offline support: only over http(s); file:// has no service workers.
     registerServiceWorker() {
@@ -12227,9 +14671,17 @@ class Gameboy {
 
     // ---- Main loop ---------------------------------------------------------
 
+    // One animation frame: gamepads, then the emulation of this frame's cycle budget (runJob).
+    // The budget runs in one piece, exactly as before, unless a link transfer is hot (see runJob).
     loop(timestamp) {
         if (!this.running) return;
+        if (this.accuracyDirty) this.applyAccuracy(true); // between frames, never inside a job
         if (typeof this.io.pollGamepad === 'function') this.io.pollGamepad();
+        if (this.sgb.players > 1) this.updatePads(); // SGB multiplayer: pads 2-4
+        if (this.rumbleActive) {
+            const now = performance.now();
+            if (now - this.rumbleLast >= RUMBLE_PULSE_MS - 50) this.rumblePulse(now);
+        }
 
         if (this.rewinding) {
             try {
@@ -12257,6 +14709,39 @@ class Gameboy {
         // GB clock: 4194.304 cycles per ms, plus any remainder from the previous frame
         const budget = safeElapsed * 4194.304 * speedMult + this.cycleDebt;
 
+        this.job = { timestamp, budget, cyclesRun: 0, frameReady: false };
+        this.runJob(this.runToken);
+    }
+
+    // Hands control to the event loop for one task and then calls fn (MessageChannel: no timer
+    // clamping, so a link message that arrived meanwhile is handled within a fraction of a
+    // millisecond). Tests replace this method to step the continuation by hand.
+    scheduleSlice(fn) {
+        if (typeof MessageChannel === 'undefined') { setTimeout(fn, 0); return; }
+        let ch = this.yieldChan;
+        if (!ch) {
+            ch = this.yieldChan = new MessageChannel();
+            ch.port1.onmessage = () => { const f = this.yieldFn; this.yieldFn = null; if (f) f(); };
+            if (typeof ch.port1.unref === 'function') ch.port1.unref(); // Node: do not keep the process alive
+        }
+        this.yieldFn = fn;
+        ch.port2.postMessage(0);
+    }
+
+    // Emulates this.job's cycle budget. While the link cable is idle (link.sliceCycles() is
+    // Infinity) the whole budget is one slice: one extra method call per frame, otherwise the loop
+    // is the plain one. While a transfer is hot the budget is cut into slices of sliceCycles()
+    // and the loop yields to the event loop between them (scheduleSlice), so the partner's
+    // reply is delivered after a fraction of a millisecond instead of after the frame. Slices
+    // only decide where the instruction stream pauses: the emulated result is the same. The frame
+    // is finished (render, timing, next animation frame) after its last slice. `token` is the
+    // runToken the job was started under: stop() / start() invalidate a waiting continuation.
+    runJob(token) {
+        if (!this.running || token !== this.runToken) return;
+        const job = this.job;
+        if (!job) return;
+        const { timestamp, budget } = job;
+
         const cpu = this.cpu;
         const ppu = this.ppu;
         const io = this.io;
@@ -12266,14 +14751,18 @@ class Gameboy {
             && typeof io.cyclesUntilNextIrq === 'function'
             && typeof cpu.idle === 'function';
 
-        let cyclesRun = 0;
-        let frameReady = false;
+        let cyclesRun = job.cyclesRun;
+        let frameReady = job.frameReady;
         // DEBUGGER: with the panel open the instruction loop below is skipped (limit 0) and
         // this.dbg.run() runs the slice instead; closed, the loop is exactly what it was.
         const dbgOn = this.dbg.active;
-        const runLimit = dbgOn ? 0 : budget;
 
         try {
+          for (;;) {
+            const before = cyclesRun;
+            const slice = this.link.sliceCycles(); // Infinity unless a link transfer is hot
+            const target = budget - cyclesRun > slice ? cyclesRun + Math.max(slice, 1) : budget;
+            const runLimit = dbgOn ? 0 : target;
             while (cyclesRun < runLimit) {
                 let cycles;
                 if (canSkip && cpu.halted && (mmu.ie & mmu.io[0x0F] & 0x1F) === 0) {
@@ -12307,13 +14796,22 @@ class Gameboy {
             }
 
             if (dbgOn) { // DEBUGGER
-                const r = this.dbg.run(budget);
-                cyclesRun = r.cycles;
+                const r = this.dbg.run(target - cyclesRun);
+                cyclesRun += r.cycles;
                 if (r.frames > 0 && this.cheatRam) this.cheats.applyRam(this.cheatWrite);
                 if (r.frames > 0) { frameReady = true; this.frameCount += r.frames; this.sramFrames += r.frames; }
                 if (r.stopped) { ppu.renderFrame(); this.dbgHalt(r.hit ? r.hit.text : 'Stopped'); return; }
             }
 
+            if (cyclesRun >= budget || cyclesRun === before) break; // done (or no progress: do not spin)
+            // sliced: let the event loop deliver link messages, then go on with the same frame
+            job.cyclesRun = cyclesRun;
+            job.frameReady = frameReady;
+            this.scheduleSlice(() => this.runJob(token));
+            return;
+          }
+
+            this.job = null;
             this.cycleDebt = budget - cyclesRun; // <= 0: overshoot carried to next call
 
             // Render once per loop call, not once per completed frame (matters in turbo)

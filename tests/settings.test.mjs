@@ -104,3 +104,17 @@ test('RecentRoms: size and count caps, reuse of a name, remove, touch', async ()
         if (realIdb) Object.defineProperty(globalThis, 'indexedDB', realIdb); else delete globalThis.indexedDB;
     }
 });
+test('Settings: PPU accuracy, SGB default border, rumble and GBA mode have validated defaults', async () => {
+    const { Settings, DEFAULT_SETTINGS, PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES } = await import('../js/settings.js');
+    assert.deepEqual([DEFAULT_SETTINGS.ppuAccuracy, DEFAULT_SETTINGS.sgbDefaultBorder, DEFAULT_SETTINGS.rumble, DEFAULT_SETTINGS.gbaMode], ['accurate', 'off', true, false]);
+    assert.deepEqual(PPU_ACCURACY_MODES, ['accurate', 'fast']);
+    assert.deepEqual(SGB_DEFAULT_BORDER_MODES, ['off', 'sgb-games', 'always']);
+    let saved = null;
+    const store = { getItem: () => saved, setItem: (k, v) => { saved = v; } };
+    const s = new Settings(store);
+    s.set('ppuAccuracy', 'fast'); s.set('sgbDefaultBorder', 'always'); s.set('rumble', false); s.set('gbaMode', true);
+    const back = new Settings(store);
+    assert.deepEqual([back.get('ppuAccuracy'), back.get('sgbDefaultBorder'), back.get('rumble'), back.get('gbaMode')], ['fast', 'always', false, true]);
+    const bad = new Settings({ getItem: () => JSON.stringify({ ppuAccuracy: 'turbo', sgbDefaultBorder: 7, rumble: 'no', gbaMode: 1 }), setItem() {} });
+    assert.deepEqual([bad.get('ppuAccuracy'), bad.get('sgbDefaultBorder'), bad.get('rumble'), bad.get('gbaMode')], ['accurate', 'off', true, false]);
+});

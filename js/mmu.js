@@ -1,6 +1,16 @@
-// Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3/MBC5 in the MMU; MBC7, HuC1,
-// HuC-3, Pocket Camera and MMM01 as mapper objects at the end of this file), VRAM/WRAM
-// banking, IO dispatch, OAM DMA, CGB HDMA, battery saves, savestates.
+// Memory management unit: cartridge mappers (none/MBC1/MBC2/MBC3(+MBC30)/MBC5(+rumble) in the
+// MMU; MBC6, MBC7, TAMA5, HuC1, HuC-3, Pocket Camera and MMM01 as mapper objects at the end of
+// this file), VRAM/WRAM banking, IO dispatch, OAM DMA, CGB HDMA, boot ROM overlay, infrared
+// port (FF56 + cartridge IR), battery saves (own and common .sav layouts), savestates.
+//
+// Host-facing API (all DOM-free; hooks are non-enumerable so they are not savestate fields):
+//   loadBootRom(bytes) / startBoot() / bootRomActive / hasBootRom / bootRomKind   boot ROM
+//   irOut(cb) / irIn(lightOn)                                                     infrared
+//   onRumble(cb)                                                                  MBC5 rumble
+//   exportSave() / importSave(bytes) -> {ok, reason}                              common .sav
+//   exportBatteryRam() / importBatteryRam(bytes)                                  own persistence
+//   cheatWrite(addr, value, bank)                                                 GameShark
+//   setTilt(x, y), cameraSource                                                   MBC7 / camera
 
 // ---- OAM DMA buses (see MMU.dmaBusAddr) ----
 const BUS_MAIN = 0; // DMG: cartridge and WRAM; CGB: cartridge only
@@ -46,9 +56,18 @@ function copyInto(dst, src) {
     dst.set(src.length > dst.length ? src.subarray(0, dst.length) : src);
 }
 
-const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0x1E, 0x22, 0xFC, 0xFE, 0xFF]);
+// 0x20 (MBC6: SRAM + flash) and 0xFD (TAMA5: RAM + clock) have no battery flag in the header
+// but always keep their data.
+const BATTERY_TYPES = new Set([0x03, 0x06, 0x09, 0x0D, 0x0F, 0x10, 0x13, 0x1B, 0x1E, 0x20, 0x22, 0xFC, 0xFD, 0xFE, 0xFF]);
 const RAM_SIZES = [0, 2048, 8192, 32768, 131072, 65536];
-const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp
+const RTC_TRAILER = 13; // 5 RTC registers + 8 byte ms timestamp (own persistence format)
+const RTC_STD_44 = 44;   // common .sav trailer: 10 x u32 (live S M H DL DH, latched S M H DL DH) + u32 unix time
+const RTC_STD_48 = 48;   // same with a u64 unix time (BGB / SameBoy / mGBA / VBA-M)
+
+/** Define a non-enumerable field: host-side hooks and derived values are not savestate state. */
+function hidden(o, key, value) {
+    Object.defineProperty(o, key, { value, writable: true, enumerable: false, configurable: true });
+}
 
 // MBC1M multicart detection: 1 MiB ROM whose bank 0x10 carries its own header logo.
 function isMbc1Multicart(rom) {
@@ -68,6 +87,20 @@ export class MMU {
         // the ROM image, header parsing and savestates never see it. Non-enumerable so the
         // "every field is saved" guard in tests/savestate.test.mjs does not count it as state.
         Object.defineProperty(this, 'cheats', { value: null, writable: true, enumerable: false, configurable: true });
+        // Boot ROM (see loadBootRom): bytes or null, 'dmg' | 'cgb' | null. The overlay is on while
+        // bootRomActive (saved) is true; a write of a non-zero value to FF50 turns it off.
+        hidden(this, 'bootRom', null);
+        hidden(this, 'bootRomKind', null);
+        this.bootRomActive = false;
+        // Infrared (see irOut/irIn): host callback, light seen by the sensor, last emitted LED state.
+        hidden(this, 'irCb', null);
+        hidden(this, 'irLight', false);
+        hidden(this, 'irLedOut', false);
+        // MBC5 rumble (see onRumble) and MBC30 (MBC3 with 8 RAM banks / 256 ROM banks): from the header.
+        hidden(this, 'rumbleCb', null);
+        hidden(this, 'rumbleOn', false);
+        hidden(this, 'hasRumble', false);
+        hidden(this, 'mbc30', false);
         this.romBankCount = 1;
         this.romBankMask = 0;      // bankCount-1 when power of two, else -1
         this.romBank = 1;          // effective switchable ROM bank number (unwrapped)
@@ -178,6 +211,7 @@ export class MMU {
 
         this.hasBattery = BATTERY_TYPES.has(type);
         this.hasRtc = type === 0x0F || type === 0x10;
+        this.hasRumble = type >= 0x1C && type <= 0x1E; // MBC5+RUMBLE: bit 3 of the RAM bank register
         // MBC1M multicart (1 MiB, a second Nintendo logo at the start of bank 0x10): the
         // board wires only 4 bits of the low bank register, and the 2-bit register is bits 4-5.
         this.mbc1Shift = (this.mbcType === 1 && isMbc1Multicart(this.rom)) ? 4 : 5;
@@ -197,9 +231,28 @@ export class MMU {
         if (this.mapper) ramSize = this.mapper.ramSize(ramSize);
         this.ramSizeExpected = ramSize;
         this.eram = new Uint8Array(ramSize);
+        // MBC30 (Pocket Monsters Crystal): MBC3 wired for 256 ROM banks and 8 RAM banks
+        this.mbc30 = this.mbcType === 3 && (this.romBankCount > 128 || ramSize > 32768);
         if (this.mapper) this.mapper.reset();
 
-        // Banking state
+        this.rtc.fill(0);
+        this.rtcLatched.fill(0);
+        this.rtcLast = this.now();
+        this.rtcSub = 0;
+        this.ramDirty = false;
+        this.powerOnState();
+        // Without a boot ROM the machine starts at 0100 in the state the boot ROM leaves behind:
+        // IF reads E1 (VBlank request pending). With one, everything is power-on (startBoot()).
+        this.bootRomActive = this.bootRom !== null;
+        this.io[0x0F] = this.bootRomActive ? 0x00 : 0x01;
+
+        if (this.verbose) {
+            console.log(`Loading ROM size: ${romData.length} bytes, CGB: ${this.cgbMode}, MBC: ${this.mbcType} (Type 0x${type.toString(16)}), RAM: ${ramSize}, battery: ${this.hasBattery}`);
+        }
+    }
+
+    /** Power-on values of the mapper registers and all memory except ROM, cartridge RAM and the RTC. */
+    powerOnState() {
         this.ramEnabled = false;
         this.ramBank = 0;
         this.bankingMode = 0;
@@ -208,12 +261,9 @@ export class MMU {
         this.mbc2Bank = 1;
         this.romBank = 1;
         this.rtcReg = -1;
-        this.rtc.fill(0);
-        this.rtcLatched.fill(0);
         this.rtcLatchState = 0xFF;
-        this.rtcLast = this.now();
-        this.rtcSub = 0;
-        this.ramDirty = false;
+        if (this.mapper) this.mapper.load(undefined);
+        this.setRumble(false);
 
         // Clear memory to prevent artifacts from previous games
         this.vram.fill(0);
@@ -221,7 +271,6 @@ export class MMU {
         this.wram.fill(0);
         this.hram.fill(0);
         this.io.fill(0);
-        this.io[0x0F] = 0x01; // the boot ROM leaves the VBlank request pending (IF reads E1)
 
         this.vramBank = 0;
         this.vbk = 0;
@@ -242,10 +291,55 @@ export class MMU {
         this.resetDma();
 
         this.updateBanks();
+        this.irLedRecompute();
+    }
 
-        if (this.verbose) {
-            console.log(`Loading ROM size: ${romData.length} bytes, CGB: ${this.cgbMode}, MBC: ${this.mbcType} (Type 0x${type.toString(16)}), RAM: ${ramSize}, battery: ${this.hasBattery}`);
+    // ------------------------------------------------------------------
+    // Boot ROM
+    // ------------------------------------------------------------------
+    // The boot ROM is mapped over the cartridge until a non-zero write to FF50: a 256 byte DMG
+    // image covers 0000-00FF; a 2304 byte CGB image covers 0000-00FF and 0200-08FF (the
+    // cartridge header at 0100-01FF stays visible, the boot ROM reads it). No boot ROM is
+    // shipped; the host loads one the user supplies.
+
+    get hasBootRom() { return this.bootRom !== null; }
+
+    /**
+     * Install a boot ROM image (Uint8Array / ArrayBuffer / array), or null to remove it.
+     * 256 bytes = DMG/MGB/SGB, 2304 bytes = CGB/AGB. Returns { ok, kind?, reason? }.
+     * Takes effect at the next loadRom() or startBoot() (it does not touch a running game).
+     */
+    loadBootRom(bytes) {
+        if (bytes === null || bytes === undefined) {
+            this.bootRom = null; this.bootRomKind = null; this.bootRomActive = false;
+            return { ok: true, kind: null };
         }
+        const u8 = bytes instanceof Uint8Array ? bytes : (bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes));
+        if (u8.length !== 256 && u8.length !== 2304) {
+            return { ok: false, reason: 'Boot ROM must be 256 bytes (DMG) or 2304 bytes (CGB), got ' + u8.length };
+        }
+        this.bootRom = u8.slice();
+        this.bootRomKind = u8.length === 256 ? 'dmg' : 'cgb';
+        return { ok: true, kind: this.bootRomKind };
+    }
+
+    /**
+     * Cold start for the reset path: when a boot ROM is installed, map it over the cartridge and
+     * put the MMU in power-on state (mapper registers, WRAM/VRAM/OAM/HRAM, all IO and IF = 0,
+     * HDMA/DMA idle; cartridge RAM and the RTC are kept). Returns true when the machine must
+     * now start at PC=0 in power-on state (see bootRomActive); false = classic post-boot start.
+     */
+    startBoot() {
+        if (this.bootRom === null) { this.bootRomActive = false; return false; }
+        this.powerOnState();
+        this.bootRomActive = true;
+        return true;
+    }
+
+    /** Byte of the boot ROM visible at addr (< 0x4000), or -1 when the cartridge shows through. */
+    bootByte(addr) {
+        const b = this.bootRom;
+        return (addr < 0x100 || (addr >= 0x200 && addr < b.length)) ? b[addr] : -1;
     }
 
     // ------------------------------------------------------------------
@@ -280,6 +374,9 @@ export class MMU {
         }
         this.romBank0Offset = this.wrapRomBank(bank0) * 16384;
         this.romBankOffset = this.wrapRomBank(this.romBank) * 16384 - 0x4000;
+        // mappers whose 4000-7FFF windows are not one 16 KiB bank (MBC6) supply the offset of
+        // the contiguous case, or one that points outside the ROM so reads take readRom()
+        if (this.mapper !== null && this.mapper.romOffset !== undefined) this.romBankOffset = this.mapper.romOffset();
 
         // External RAM geometry
         const size = this.eram.length;
@@ -295,7 +392,8 @@ export class MMU {
             this.ramOffset = 0;
         } else {
             this.rtcReg = -1;
-            this.ramOffset = ramBanks > 0 ? (this.ramBank % ramBanks) * 8192 : 0;
+            const rb = this.hasRumble ? this.ramBank & 7 : this.ramBank; // bit 3 drives the motor
+            this.ramOffset = ramBanks > 0 ? (rb % ramBanks) * 8192 : 0;
         }
 
         this.vramOffset = this.vramBank * 8192 - 0x8000;
@@ -307,14 +405,16 @@ export class MMU {
     // ------------------------------------------------------------------
     readByte(addr) {
         if (addr < 0x4000) {
+            if (this.bootRomActive) { const b = this.bootByte(addr); if (b >= 0) return b; }
             const v = this.rom[this.romBank0Offset + addr];
             if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
             return v === undefined ? 0xFF : v;
         }
         if (addr < 0x8000) {
             const v = this.rom[this.romBankOffset + addr];
-            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v === undefined ? 0xFF : v);
-            return v === undefined ? 0xFF : v;
+            if (v === undefined) return this.romMiss(addr);
+            if (this.cheats !== null && this.cheats.hasRomPatches) return this.cheats.romPatch(addr, v);
+            return v;
         }
         if (addr < 0xA000) {
             if (this.ppuBlocks && this.ppu.vramBlocked()) return 0xFF;
@@ -339,6 +439,13 @@ export class MMU {
         if (addr < 0xFFFF) return this.hram[addr - 0xFF80];
         if (addr === 0xFFFF) return this.ie;
         return 0;
+    }
+
+    /** 4000-7FFF read that fell outside the ROM image: open bus, or a mapper window (MBC6 flash). */
+    romMiss(addr) {
+        const m = this.mapper;
+        const v = m !== null && m.readRom !== undefined ? m.readRom(addr) : 0xFF;
+        return this.cheats !== null && this.cheats.hasRomPatches ? this.cheats.romPatch(addr, v) : v;
     }
 
     readExtRam(addr) {
@@ -383,7 +490,12 @@ export class MMU {
             case 0xFF4C: case 0xFF4E: case 0xFF50: case 0xFF71:
                 return 0xFF;
             // CGB-only registers (all read FF on DMG)
-            case 0xFF56: return this.cgbMode ? ((this.io[0x56] & 0xC1) | 0x3E) : 0xFF; // RP: no IR light
+            case 0xFF56: { // RP: bit 1 = 0 while the sensor sees light (needs read enable 3 in bits 6-7)
+                if (!this.cgbMode) return 0xFF;
+                const v = this.io[0x56];
+                const seen = (v & 0xC0) === 0xC0 && (this.irLight || (v & 1) !== 0); // own LED is seen too
+                return (v & 0xC1) | (seen ? 0x3C : 0x3E);
+            }
             case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
             case 0xFF74: return this.cgbMode ? this.io[0x74] : 0xFF; // only accessible in CGB mode
             case 0xFF75: return this.cgbHardware ? (this.io[0x75] | 0x8F) : 0xFF;
@@ -444,6 +556,11 @@ export class MMU {
 
     writeIO(addr, val) {
         if (addr === 0xFF46) { this.startOamDma(val); return; }
+        if (addr === 0xFF50) { if (val !== 0 && this.bootRomActive) { this.bootRomActive = false; if (this.ioHandler) this.ioHandler.bootLocked(this.io[0x4C]); } this.io[0x50] = val; return; }
+        if (addr === 0xFF56) { // RP infrared port (CGB mode only)
+            if (this.cgbMode) { this.io[0x56] = val & 0xC1; this.irLedRecompute(); }
+            return;
+        }
 
         if (this.cgbHardware) {
             switch (addr) {
@@ -516,10 +633,10 @@ export class MMU {
                 if (addr < 0x2000) {
                     this.ramEnabled = (val & 0x0F) === 0x0A;
                 } else if (addr < 0x4000) {
-                    this.romBank = (val & 0x7F) || 1;
+                    this.romBank = (val & (this.mbc30 ? 0xFF : 0x7F)) || 1;
                     this.updateBanks();
                 } else if (addr < 0x6000) {
-                    if (val <= 0x03 || (val >= 0x08 && val <= 0x0C)) {
+                    if (val <= (this.mbc30 ? 0x07 : 0x03) || (val >= 0x08 && val <= 0x0C)) {
                         this.ramBank = val;
                         this.updateBanks();
                     }
@@ -542,6 +659,7 @@ export class MMU {
                 } else if (addr < 0x6000) {
                     this.ramBank = val & 0x0F;
                     this.updateBanks();
+                    if (this.hasRumble) this.setRumble((val & 8) !== 0);
                 }
                 break;
 
@@ -549,6 +667,41 @@ export class MMU {
                 if (this.mapper !== null) this.mapper.writeRom(addr, val);
                 break;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Rumble (MBC5+RUMBLE carts, header types 1C-1E): bit 3 of the 4000-5FFF register drives the
+    // motor (the RAM bank then only has 3 bits). Host API: onRumble(cb), cb(motorOn: boolean)
+    // is called whenever the motor state changes (and with false at power-on/loadRom if it was on).
+    // ------------------------------------------------------------------
+    onRumble(cb) { this.rumbleCb = typeof cb === 'function' ? cb : null; }
+
+    setRumble(on) {
+        if (on === this.rumbleOn) return;
+        this.rumbleOn = on;
+        if (this.rumbleCb !== null) this.rumbleCb(on);
+    }
+
+    // ------------------------------------------------------------------
+    // Infrared. Two sources: the CGB port RP (FF56: bit 0 LED, bits 6-7 read enable, bit 1 = 0
+    // while light is seen) and the IR LED of HuC1 / HuC-3 carts (mapper.irLed). Host API:
+    //   irOut(cb)      cb(ledOn: boolean) is called whenever the emitted light changes
+    //                  (LED of the port or of the cartridge, whichever is on).
+    //   irIn(lightOn)  set whether the sensor sees light from outside (another emulator's
+    //                  LED, a remote); read by FF56 bit 1 and by the HuC1 / HuC-3 IR registers.
+    // Two linked emulators: a.irOut(on => b.irIn(on)); b.irOut(on => a.irIn(on)).
+    // Not modelled: the sensor's signal fade and its "dark/ambient/bright" read-enable quirk.
+    // ------------------------------------------------------------------
+    irOut(cb) { this.irCb = typeof cb === 'function' ? cb : null; }
+
+    irIn(lightOn) { this.irLight = !!lightOn; }
+
+    /** Re-evaluate the emitted light after FF56 / mapper / state changes and notify the host. */
+    irLedRecompute() {
+        const on = (this.cgbMode && (this.io[0x56] & 1) !== 0) || (this.mapper !== null && this.mapper.irLed === 1);
+        if (on === this.irLedOut) return;
+        this.irLedOut = on;
+        if (this.irCb !== null) this.irCb(on);
     }
 
     /**
@@ -658,7 +811,10 @@ export class MMU {
         this.eram.fill(0);
         this.eram.set(u8.subarray(0, n));
         if (this.mapper !== null && this.mapper.importExtra && u8.length > size) this.mapper.importExtra(u8.subarray(size));
-        if (this.hasRtc && u8.length >= size + RTC_TRAILER) {
+        const extra = u8.length - size;
+        if (this.hasRtc && (extra === RTC_STD_44 || extra === RTC_STD_48)) {
+            this.importRtcStd(u8, size, extra);
+        } else if (this.hasRtc && u8.length >= size + RTC_TRAILER) {
             this.rtc.set(u8.subarray(size, size + 5));
             this.rtc[0] &= 63; this.rtc[1] &= 63; this.rtc[2] &= 31; this.rtc[4] &= 0xC1;
             const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -669,6 +825,114 @@ export class MMU {
             this.rtcLatched.set(this.rtc);
         }
         this.updateBanks();
+    }
+
+    /**
+     * Battery RAM in the layout other emulators share (BGB, SameBoy, mGBA, VBA-M): the RAM, then
+     * for MBC3+TIMER carts a 48 byte clock trailer = 10 little-endian u32 (live S, M, H, DL, DH,
+     * latched S, M, H, DL, DH) and a u64 unix time of the save. Mapper data (HuC-3 clock, TAMA5
+     * RTC in the mGBA layout, MBC6 flash after the SRAM) follows the RAM. null when the game keeps
+     * nothing. (exportBatteryRam() is the compact own format used for browser persistence.)
+     */
+    exportSave() {
+        if (!this.hasBattery) return null;
+        const size = this.eram.length;
+        const extra = this.mapper !== null && this.mapper.exportExtra ? this.mapper.exportExtra(true) : null;
+        if (size === 0 && !this.hasRtc && !extra) return null;
+        const xl = extra ? extra.length : 0;
+        const out = new Uint8Array(size + xl + (this.hasRtc ? RTC_STD_48 : 0));
+        out.set(this.eram);
+        if (extra) out.set(extra, size);
+        if (this.hasRtc) {
+            this.rtcSync();
+            const dv = new DataView(out.buffer);
+            const o = size + xl;
+            for (let i = 0; i < 5; i++) {
+                dv.setUint32(o + i * 4, this.rtc[i], true);
+                dv.setUint32(o + 20 + i * 4, this.rtcLatched[i], true);
+            }
+            const ts = Math.max(0, Math.floor((this.rtcLast - this.rtcSub) / 1000)); // when the current second began
+            dv.setUint32(o + 40, ts % 0x100000000, true);
+            dv.setUint32(o + 44, Math.floor(ts / 0x100000000), true);
+        }
+        return out;
+    }
+
+    /**
+     * Load a .sav: exactly the RAM, or RAM + clock trailer of 44 / 48 bytes (MBC3+TIMER; our own
+     * 13 byte trailer is accepted too), or RAM + the mapper data exportSave() writes.
+     * Returns { ok: true, rtc: boolean } or { ok: false, reason }. A rejected file changes nothing.
+     * On success the battery RAM is marked dirty; the host should persist it and reset the game.
+     */
+    importSave(bytes) {
+        if (!this.hasBattery) return { ok: false, reason: 'This game has no battery save' };
+        if (!bytes || bytes.length === undefined) return { ok: false, reason: 'No data' };
+        const u8 = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+        const size = this.eram.length;
+        const extra = u8.length - size;
+        const mapperLens = this.mapper !== null && this.mapper.extraSizes ? this.mapper.extraSizes : [];
+        const rtcLens = this.hasRtc ? [RTC_TRAILER, RTC_STD_44, RTC_STD_48] : [];
+        if (!(extra === 0 || mapperLens.includes(extra) || rtcLens.includes(extra))) {
+            const want = [size, ...mapperLens.map((n) => size + n), ...rtcLens.map((n) => size + n)];
+            return { ok: false, reason: 'Wrong save size: ' + u8.length + ' bytes, expected ' + want.join(' / ') };
+        }
+        if (u8.length === 0) return { ok: true, rtc: false };
+        this.importBatteryRam(u8);
+        this.ramDirty = true;
+        return { ok: true, rtc: rtcLens.includes(extra) };
+    }
+
+    /** Clock of a common-layout save (see exportSave): live and latched registers, unix time. */
+    importRtcStd(u8, size, extra) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const mask = [63, 63, 31, 0xFF, 0xC1];
+        for (let i = 0; i < 5; i++) {
+            this.rtc[i] = dv.getUint32(size + i * 4, true) & mask[i];
+            this.rtcLatched[i] = dv.getUint32(size + 20 + i * 4, true) & mask[i];
+        }
+        let ts = dv.getUint32(size + 40, true);
+        if (extra === RTC_STD_48) ts += dv.getUint32(size + 44, true) * 0x100000000;
+        const now = this.now();
+        this.rtcLast = Number.isFinite(ts) && ts > 0 && ts * 1000 <= now ? ts * 1000 : now;
+        this.rtcSub = 0;
+        this.rtcSync();
+    }
+
+    // ------------------------------------------------------------------
+    // GameShark RAM writes
+    // ------------------------------------------------------------------
+    /**
+     * Write for a GameShark code (01 BB LL HH style: value, address, bank byte): the bank byte
+     * selects the target without touching the game's own banking state.
+     *  - A000-BFFF: external RAM bank `bank` (cartridge RAM is written even while disabled)
+     *  - D000-DFFF: CGB WRAM bank `bank & 7` (0 = 1); DMG: always bank 1
+     *  - everything else, or `bank` undefined: a normal bus write (current banks)
+     * Mapper cartridges without a plain RAM window (MBC7, TAMA5, MBC6) fall back to a bus write.
+     */
+    cheatWrite(addr, value, bank) {
+        addr &= 0xFFFF; value &= 0xFF;
+        if (bank === undefined || bank === null) { this.writeByte(addr, value); return; }
+        if (addr >= 0xA000 && addr < 0xC000) {
+            const m = this.mapper;
+            if (m !== null) {
+                if (m.cheatRam !== undefined) m.cheatRam(addr, value, bank);
+                else this.writeByte(addr, value);
+                return;
+            }
+            const size = this.eram.length;
+            if (size === 0) return;
+            let idx;
+            if (size < 8192) idx = addr & this.ramAddrMask;
+            else idx = ((bank & 0xFF) % (size >> 13)) * 8192 + (addr & 0x1FFF);
+            if (idx < size) { this.eram[idx] = value & this.ramWriteMask; this.ramDirty = true; }
+            return;
+        }
+        if (addr >= 0xD000 && addr < 0xE000) {
+            const b = this.cgbMode ? ((bank & 7) || 1) : 1;
+            this.wram[b * 4096 + addr - 0xD000] = value;
+            return;
+        }
+        this.writeByte(addr, value);
     }
 
     // ------------------------------------------------------------------
@@ -903,6 +1167,7 @@ export class MMU {
             io: u8ToB64(this.io),
             oam: u8ToB64(this.oam),
             ie: this.ie,
+            bootRomActive: this.bootRomActive,
             opri: this.opri,
             cgbMode: this.cgbMode,
             cgbHardware: this.cgbHardware,
@@ -973,6 +1238,7 @@ export class MMU {
         copyInto(this.oam, decodeBytes(data.oam));
 
         this.ie = d(data.ie, 0);
+        this.bootRomActive = !!data.bootRomActive && this.bootRom !== null;
         this.opri = d(data.opri, 0);
         this.cgbMode = !!data.cgbMode;
         this.cgbHardware = data.cgbHardware !== undefined ? !!data.cgbHardware : this.cgbMode;
@@ -1005,6 +1271,8 @@ export class MMU {
         this.dmaState = (this.dmaStart > 0 || this.dmaActive || this.hdmaRun) ? 1 : 0;
 
         this.updateBanks();
+        this.setRumble(this.hasRumble && (this.ramBank & 8) !== 0);
+        this.irLedRecompute();
     }
 }
 
@@ -1033,6 +1301,12 @@ function ramIndex(eram, bank, addr) {
     if (size < 8192) return addr & (size - 1);
     const banks = size >> 13;
     return (bank % banks) * 8192 + (addr & 0x1FFF);
+}
+
+/** GameShark write into RAM bank `bank` of a mapper's eram, whatever the game has selected. */
+function cheatRamAt(mmu, bank, addr, val) {
+    const i = ramIndex(mmu.eram, bank, addr);
+    if (i >= 0) { mmu.eram[i] = val; mmu.ramDirty = true; }
 }
 
 // ----------------------------------------------------------------------------
@@ -1208,16 +1482,18 @@ export class HuC1 {
     }
 
     readRam(addr) {
-        if (this.irMode) return 0xC0;
+        if (this.irMode) return 0xC0 | (this.mmu.irLight ? 1 : 0); // C1: saw light, C0: dark
         const i = ramIndex(this.mmu.eram, this.ramBank, addr);
         return i < 0 ? 0xFF : this.mmu.eram[i];
     }
 
     writeRam(addr, val) {
-        if (this.irMode) { this.irLed = val & 1; return; }
+        if (this.irMode) { this.irLed = val & 1; this.mmu.irLedRecompute(); return; }
         const i = ramIndex(this.mmu.eram, this.ramBank, addr);
         if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
     }
+
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 7, addr, val); }
 
     save() { return { irMode: this.irMode, irLed: this.irLed, bank: this.bank, ramBank: this.ramBank }; }
     load(d) {
@@ -1244,9 +1520,11 @@ const HUC3_EXTRA = 140; // 128 bytes of nybbles + minutes (2) + days (2) + times
 export class HuC3 {
     constructor(mmu) { this.mmu = mmu; this.mem = new Uint8Array(256); this.load(undefined); }
     ramSize(header) { return header; }
+    get extraSizes() { return [HUC3_EXTRA]; }
     reset() { this.load(undefined); }
     bank0() { return 0; }
     romBank() { return this.bank; }
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 0x0F, addr, val); }
 
     writeRom(addr, val) {
         if (addr < 0x2000) this.mode = val & 0x0F;
@@ -1262,7 +1540,7 @@ export class HuC3 {
             }
             case 0xC: return 0x80 | (this.cmd << 4) | this.result; // D7 is not connected (reads high)
             case 0xD: return 0xFF;                                  // bit 0: ready
-            case 0xE: return 0xC0;                                  // IR: no light
+            case 0xE: return 0xC0 | (this.mmu.irLight ? 1 : 0);     // IR: bit 0 = light seen
             default: return 0xFF;
         }
     }
@@ -1276,7 +1554,7 @@ export class HuC3 {
             }
             case 0xB: this.cmd = (val >> 4) & 7; this.arg = val & 0x0F; break;
             case 0xD: if (!(val & 1)) this.execute(); break;
-            case 0xE: this.irLed = val & 1; break;
+            case 0xE: this.irLed = val & 1; this.mmu.irLedRecompute(); break;
         }
     }
 
@@ -1530,6 +1808,7 @@ export function cameraProcess(src, regs) {
 export class PocketCamera {
     constructor(mmu) { this.mmu = mmu; this.regs = new Uint8Array(0x36); this.capRegs = new Uint8Array(0x36); this.load(undefined); }
     ramSize(header) { return header || 131072; }
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 0x0F, addr, val); }
     reset() { this.load(undefined); }
     bank0() { return 0; }
     romBank() { return this.bank; }
@@ -1638,6 +1917,7 @@ export class PocketCamera {
 export class MMM01 {
     constructor(mmu) { this.mmu = mmu; this.load(undefined); }
     ramSize(header) { return header; }
+    cheatRam(addr, val, bank) { cheatRamAt(this.mmu, bank & 0x0F, addr, val); }
     reset() { this.load(undefined); }
 
     lowEff() { // bank 0 of the game (unmasked bits all 0) maps bank 1, like MBC1
@@ -1737,10 +2017,490 @@ export function mmm01HeaderBase(rom) {
     return base;
 }
 
+// ----------------------------------------------------------------------------
+// MBC6 (Net de Get: Minigame @ 100). Sources: Pan Docs "MBC6" (registers, flash commands and
+// status bytes, from endrift's GBDev forum thread) and mGBA src/gb/mbc/mbc.c (_GBMBC6: register
+// decoding, ROM/flash window selection, SRAM halves). mGBA does not emulate the flash commands;
+// those follow Pan Docs and the MX29F008 data sheet behaviour it describes.
+//  0000-03FF RAM enable (0A)    0400 RAM bank A (A000-AFFF, 4 KiB banks)   0800 RAM bank B (B000-BFFF)
+//  0C00 flash enable (bit 0)    1000 flash write enable (bit 0)
+//  2000 bank A (4000-5FFF, 8 KiB)  2800 A: 00 = ROM, 08 = flash     3000 bank B (6000-7FFF)  3800 B select
+// The flash (1 MiB, 8 sectors of 128 KiB, plus a hidden 256 byte region) is a command chip at
+// 4000-7FFF: AA@5555, 55@2AAA (chip addresses = bank*8K + offset), then 90 ID, A0 program, 80+AA 55+30/10
+// erase sector / chip, 60+AA 55+04/E0/40/20 hidden erase / hidden program / unprotect / protect sector 0,
+// 77+AA 55+77 read hidden region, F0 exit. Erase and program complete instantly (status reads 80;
+// bit 1 = sector 0 protected). Programming ANDs a 128 byte page that is committed when all 128 bytes
+// were written or when an address is written twice (the "write the last byte again" of Pan Docs).
+// Sector 0 and the hidden region are only writable with flash write enable set (and, for sector 0,
+// not protected by command). Battery data: RAM (default 32 KiB) + the flash (mGBA layout), our own
+// save also keeps the hidden region and the protect flag.
+// ----------------------------------------------------------------------------
+const MBC6_FLASH = 0x100000;
+const MBC6_MISS = -0x40000000; // romBankOffset that is never inside the ROM: reads go to readRom()
+const F_ARRAY = 0, F_ID = 1, F_PROGRAM = 2, F_STATUS = 3, F_HIDDEN = 4, F_PROGRAM_HIDDEN = 5;
+
+export class MBC6 {
+    constructor(mmu) {
+        this.mmu = mmu;
+        this.flash = new Uint8Array(MBC6_FLASH).fill(0xFF);
+        this.hiddenRegion = new Uint8Array(256).fill(0xFF);
+        this.page = new Uint8Array(128);
+        this.pageWritten = new Uint8Array(128);
+        this.flashVersion = 0;      // bumped by every flash change (savestate string cache)
+        this.flashCache = null;     // { version, text }
+        this.load(undefined);
+    }
+
+    get extraSizes() { return [MBC6_FLASH, MBC6_FLASH + 257]; }
+    ramSize(header) { return header > 0 ? header : 32768; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.bankA >> 1; } // 16 KiB view for display
+
+    n8() { return Math.max(1, Math.ceil(this.mmu.rom.length / 8192)); }
+
+    /** Offset for the MMU's fast path when both windows show consecutive ROM banks, else a miss. */
+    romOffset() {
+        if (this.flashA || this.flashB) return MBC6_MISS;
+        const n = this.n8();
+        const a = this.bankA % n, b = this.bankB % n;
+        return b === a + 1 ? a * 8192 - 0x4000 : MBC6_MISS;
+    }
+
+    readRom(addr) {
+        if (addr < 0x4000 || addr >= 0x8000) return 0xFF;
+        const a = addr < 0x6000;
+        const off = addr & 0x1FFF;
+        if (a ? this.flashA : this.flashB) {
+            if (!this.flashEn) return 0xFF;
+            return this.flashRead((a ? this.bankA : this.bankB) * 8192 + off);
+        }
+        const v = this.mmu.rom[(a ? this.bankA : this.bankB) % this.n8() * 8192 + off];
+        return v === undefined ? 0xFF : v;
+    }
+
+    writeRom(addr, val) {
+        if (addr < 0x4000) {
+            switch (addr >> 10) {
+                case 0: this.ramEn = (val & 0x0F) === 0x0A; return;
+                case 1: this.ramBankA = val & 7; return;
+                case 2: this.ramBankB = val & 7; return;
+                case 3: this.flashEn = (val & 1) !== 0; return;
+                case 4: this.flashWe = (val & 1) !== 0; return;
+                case 8: case 9: this.bankA = val & 0x7F; break;
+                case 10: case 11: this.flashA = (val & 0x08) !== 0; break;
+                case 12: case 13: this.bankB = val & 0x7F; break;
+                case 14: case 15: this.flashB = (val & 0x08) !== 0; break;
+                default: return;
+            }
+            this.mmu.updateBanks();
+            return;
+        }
+        if (addr >= 0x8000 || !this.flashEn) return;
+        const a = addr < 0x6000;
+        if (!(a ? this.flashA : this.flashB)) return; // ROM window: writes ignored
+        this.flashWrite((a ? this.bankA : this.bankB) * 8192 + (addr & 0x1FFF), val);
+    }
+
+    ramIdx(half, addr) {
+        const e = this.mmu.eram, size = e.length;
+        if (size === 0) return -1;
+        if (size < 4096) return addr & (size - 1);
+        return ((half ? this.ramBankB : this.ramBankA) % (size >> 12)) * 4096 + (addr & 0xFFF);
+    }
+
+    readRam(addr) {
+        if (!this.ramEn) return 0xFF;
+        const i = this.ramIdx(addr >= 0xB000, addr);
+        return i < 0 ? 0xFF : this.mmu.eram[i];
+    }
+
+    writeRam(addr, val) {
+        if (!this.ramEn) return;
+        const i = this.ramIdx(addr >= 0xB000, addr);
+        if (i >= 0) { this.mmu.eram[i] = val; this.mmu.ramDirty = true; }
+    }
+
+    cheatRam(addr, val, bank) {
+        const e = this.mmu.eram;
+        if (e.length < 4096) return;
+        e[(bank % (e.length >> 12)) * 4096 + (addr & 0xFFF)] = val;
+        this.mmu.ramDirty = true;
+    }
+
+    // ---- flash chip ----
+    sector0Open() { return this.flashWe && !this.prot0; }
+
+    flashRead(chip) {
+        chip &= 0xFFFFF;
+        switch (this.fmode) {
+            case F_ID: return (chip & 1) ? 0x81 : 0xC2;
+            case F_STATUS: case F_PROGRAM: case F_PROGRAM_HIDDEN: return 0x80 | (this.prot0 ? 0x02 : 0);
+            case F_HIDDEN: return this.hiddenRegion[chip & 0xFF];
+            default: return this.flash[chip];
+        }
+    }
+
+    touch() { this.flashVersion++; this.mmu.ramDirty = true; }
+
+    flashWrite(chip, val) {
+        chip &= 0xFFFFF;
+        // in program mode every byte is data (F0 included); the page is committed by a repeated address
+        if (this.fmode === F_PROGRAM || this.fmode === F_PROGRAM_HIDDEN) { this.programByte(chip, val); return; }
+        if (val === 0xF0) { this.fmode = F_ARRAY; this.fstate = 0; this.fprefix = 0; this.pageCount = 0; return; }
+        const lo = chip & 0x7FFF;
+        switch (this.fstate) {
+            case 0:
+                this.fstate = (lo === 0x5555 && val === 0xAA) ? 1 : 0;
+                return;
+            case 1:
+                this.fstate = (lo === 0x2AAA && val === 0x55) ? 2 : 0;
+                return;
+        }
+        // third cycle: the command
+        this.fstate = 0;
+        const prefix = this.fprefix;
+        if (prefix === 0) {
+            if (lo !== 0x5555) return;
+            switch (val) {
+                case 0x90: this.fmode = F_ID; break;
+                case 0xA0: this.fmode = F_PROGRAM; this.pageCount = 0; break;
+                case 0x80: case 0x60: case 0x77: this.fprefix = val; break;
+            }
+            return;
+        }
+        this.fprefix = 0;
+        if (prefix === 0x77) { if (val === 0x77 && lo === 0x5555) this.fmode = F_HIDDEN; return; }
+        if (prefix === 0x80) {
+            if (val === 0x30) this.eraseSector(chip >> 17);
+            else if (val === 0x10 && lo === 0x5555) for (let s = 0; s < 8; s++) this.eraseSector(s);
+            else return;
+            this.fmode = F_STATUS;
+            return;
+        }
+        // prefix 0x60: hidden region and sector 0 protection (need flash write enable)
+        if (lo !== 0x5555 || !this.flashWe) return;
+        switch (val) {
+            case 0x04: this.hiddenRegion.fill(0xFF); this.touch(); this.fmode = F_STATUS; break;
+            case 0xE0: this.fmode = F_PROGRAM_HIDDEN; this.pageCount = 0; break;
+            case 0x40: this.prot0 = false; this.touch(); this.fmode = F_STATUS; break;
+            case 0x20: this.prot0 = true; this.touch(); this.fmode = F_STATUS; break;
+        }
+    }
+
+    eraseSector(s) {
+        if (s === 0 && !this.sector0Open()) return;
+        this.flash.fill(0xFF, s * 0x20000, (s + 1) * 0x20000);
+        this.touch();
+    }
+
+    programByte(chip, val) {
+        const base = chip & ~0x7F, idx = chip & 0x7F;
+        if (this.pageCount === 0) this.pageBase = base;
+        else if (base !== this.pageBase) { this.commitPage(); this.pageBase = base; }
+        if (this.pageWritten[idx]) { this.commitPage(); this.fmode = F_STATUS; return; } // the "write again" commit
+        this.page[idx] = val;
+        this.pageWritten[idx] = 1;
+        if (++this.pageCount === 128) { this.commitPage(); this.fmode = F_STATUS; }
+    }
+
+    commitPage() {
+        const hiddenMode = this.fmode === F_PROGRAM_HIDDEN;
+        const base = this.pageBase;
+        const writable = hiddenMode ? this.flashWe : (base >= 0x20000 || this.sector0Open());
+        if (writable) {
+            const dst = hiddenMode ? this.hiddenRegion : this.flash;
+            const o = hiddenMode ? base & 0x80 : base;
+            for (let i = 0; i < 128; i++) if (this.pageWritten[i]) dst[o + i] &= this.page[i];
+            this.touch();
+        }
+        this.pageWritten.fill(0);
+        this.pageCount = 0;
+    }
+
+    exportExtra(std) {
+        const out = new Uint8Array(std ? MBC6_FLASH : MBC6_FLASH + 257);
+        out.set(this.flash);
+        if (!std) { out.set(this.hiddenRegion, MBC6_FLASH); out[MBC6_FLASH + 256] = this.prot0 ? 1 : 0; }
+        return out;
+    }
+
+    importExtra(u8) {
+        if (!u8 || u8.length < MBC6_FLASH) return;
+        this.flash.set(u8.subarray(0, MBC6_FLASH));
+        if (u8.length >= MBC6_FLASH + 257) {
+            this.hiddenRegion.set(u8.subarray(MBC6_FLASH, MBC6_FLASH + 256));
+            this.prot0 = u8[MBC6_FLASH + 256] === 1;
+        }
+        this.flashVersion++;
+    }
+
+    save() {
+        if (this.flashCache === null || this.flashCache.version !== this.flashVersion) {
+            this.flashCache = { version: this.flashVersion, text: u8ToB64(this.flash) };
+        }
+        return {
+            ramEn: this.ramEn, ramBankA: this.ramBankA, ramBankB: this.ramBankB,
+            flashEn: this.flashEn, flashWe: this.flashWe, bankA: this.bankA, bankB: this.bankB,
+            flashA: this.flashA, flashB: this.flashB, prot0: this.prot0,
+            fmode: this.fmode, fstate: this.fstate, fprefix: this.fprefix, pageBase: this.pageBase,
+            page: Array.from(this.page), pageWritten: Array.from(this.pageWritten), pageCount: this.pageCount,
+            hiddenRegion: Array.from(this.hiddenRegion), flash: this.flashCache.text,
+        };
+    }
+
+    load(d) {
+        const fresh = d === undefined;
+        d = d || {};
+        this.ramEn = !!d.ramEn;
+        this.ramBankA = num(d.ramBankA, 0) & 7;
+        this.ramBankB = num(d.ramBankB, 0) & 7;
+        this.flashEn = !!d.flashEn;
+        this.flashWe = !!d.flashWe;
+        this.bankA = num(d.bankA, 2) & 0x7F;
+        this.bankB = num(d.bankB, 3) & 0x7F;
+        this.flashA = !!d.flashA;
+        this.flashB = !!d.flashB;
+        this.fmode = clamp(0, num(d.fmode, F_ARRAY) | 0, F_PROGRAM_HIDDEN);
+        this.fstate = clamp(0, num(d.fstate, 0) | 0, 2);
+        this.fprefix = num(d.fprefix, 0) & 0xFF;
+        this.pageBase = num(d.pageBase, 0) & 0xFFF80;
+        this.pageCount = clamp(0, num(d.pageCount, 0) | 0, 128);
+        this.page.fill(0); this.pageWritten.fill(0);
+        if (Array.isArray(d.page)) for (let i = 0; i < 128 && i < d.page.length; i++) this.page[i] = d.page[i];
+        if (Array.isArray(d.pageWritten)) for (let i = 0; i < 128 && i < d.pageWritten.length; i++) this.pageWritten[i] = d.pageWritten[i] ? 1 : 0;
+        if (!fresh) {
+            // the flash is persistent: power-on keeps it, a savestate replaces it
+            if (typeof d.flash === 'string') { this.flash.set(b64ToU8(d.flash).subarray(0, MBC6_FLASH)); this.flashVersion++; }
+            if (Array.isArray(d.hiddenRegion)) for (let i = 0; i < 256 && i < d.hiddenRegion.length; i++) this.hiddenRegion[i] = d.hiddenRegion[i];
+            this.prot0 = !!d.prot0;
+        } else if (this.prot0 === undefined) this.prot0 = false;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// TAMA5 (Bandai, Tamagotchi 3). Source: mGBA src/gb/mbc/tama5.c (register protocol, RTC pages,
+// save layout) and its headers; Pan Docs only lists the cartridge type. The cartridge exposes
+// two bytes at A000-BFFF: A001 selects a register number (written byte), A000 writes the low
+// nybble of its value to the selected register (0-7) or, read back, returns data depending on
+// the register selected (A = 0xF1 "ready", C/D = low/high nybble of the result, others F1).
+//   regs 0,1  ROM bank low/high nybble (16 KiB bank = lo | hi << 4 at 4000-7FFF)
+//   regs 4,5  write data low/high nybble       regs 6,7  address high/low (a 5-bit address with reg6 bit 0)
+// Writing reg 7 runs the command selected by reg6 >> 1: 0 write the data byte to the 32 byte RAM,
+// 1 (read RAM, done on the C/D read), 2 clock/alarm commands by address (0 timer off, 1 timer on,
+// 4 minutes, 5 hours written from data; 6 / 7 read minutes / hours; 10 / 11 alarm off / on), 4 RTC
+// page access (reg4 = location, reg5 = data nybble, reg7 = 0/2/4/6 write timer/alarm/free0/free1,
+// 1/3/5/7 read them). Each RTC page is 16 nybbles (secs, mins, hours, week, day, month, year,
+// 12/24h and leap-year counter in the alarm page, flags in location D). The clock follows
+// mmu.now(); its state is saved after the RAM in mGBA's 40 byte layout (4 pages of 8 packed bytes
+// and a u64 unix time).
+// ----------------------------------------------------------------------------
+const TAMA_MASK_TIMER = [0xF, 0x7, 0xF, 0x7, 0xF, 0x3, 0x7, 0xF, 0x3, 0xF, 0x1, 0xF, 0xF, 0, 0, 0];
+const TAMA_MASK_ALARM = [0, 0, 0xF, 0x7, 0xF, 0x3, 0x7, 0xF, 0x3, 0, 0x1, 0x3, 0, 0, 0, 0];
+const TAMA_EXTRA = 40;
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+export class TAMA5 {
+    constructor(mmu) {
+        this.mmu = mmu;
+        this.regs = new Uint8Array(8);
+        this.timer = new Uint8Array(16);
+        this.alarm = new Uint8Array(16);
+        this.free0 = new Uint8Array(16);
+        this.free1 = new Uint8Array(16);
+        this.load(undefined);
+    }
+
+    get extraSizes() { return [TAMA_EXTRA]; }
+    ramSize() { return 32; }
+    reset() { this.load(undefined); }
+    bank0() { return 0; }
+    romBank() { return this.regs[0] | (this.regs[1] << 4); }
+    writeRom() {}
+
+    addr5() { return ((this.regs[6] << 4) & 0x10) | this.regs[7]; }
+    page(i) { return i === 0 ? this.timer : i === 1 ? this.alarm : i === 2 ? this.free0 : this.free1; }
+
+    writeRam(addr, val) {
+        if (addr & 1) { this.reg = val & 0xFF; return; }
+        if (this.reg >= 8) return;
+        val &= 0xF;
+        const r = this.regs;
+        r[this.reg] = val;
+        if (this.reg < 2) { this.mmu.updateBanks(); return; }
+        if (this.reg !== 7) return;
+        const address = this.addr5();
+        const out = r[4] | (r[5] << 4);
+        switch (r[6] >> 1) {
+            case 0: // RAM write
+                if (address < this.mmu.eram.length) { this.mmu.eram[address] = out; this.mmu.ramDirty = true; }
+                break;
+            case 2: this.command(address, out); break;
+            case 4: { // RTC page access
+                const loc = r[4];
+                if (loc >= 0xD) break;
+                const data = r[5];
+                switch (r[7]) {
+                    case 0: this.timer[loc] = data & TAMA_MASK_TIMER[loc]; break;
+                    case 2: this.alarm[loc] = data & TAMA_MASK_ALARM[loc]; break;
+                    case 4: this.free0[loc] = data; break;
+                    case 6: this.free1[loc] = data; break;
+                }
+                this.mmu.ramDirty = true;
+                break;
+            }
+        }
+    }
+
+    command(address, out) {
+        const pages = [this.timer, this.alarm, this.free0, this.free1];
+        const flagAnd = (m) => { for (const p of pages) p[0xD] &= m; };
+        const flagOr = (m) => { for (const p of pages) p[0xD] |= m; };
+        switch (address) {
+            case 0x00: this.latch(); this.disabled = true; flagAnd(0x7); break;       // timer off
+            case 0x01: this.latch(); this.disabled = false; this.timer[0] = 0; this.timer[1] = 0; flagOr(0x8); break; // timer on, seconds reset
+            case 0x04: this.timer[2] = out & 0xF; this.timer[3] = out >> 4; break;     // set minutes
+            case 0x05: this.timer[4] = out & 0xF; this.timer[5] = out >> 4; break;     // set hours
+            case 0x10: flagAnd(0xB); break;                                            // alarm off
+            case 0x11: flagOr(0x4); break;                                             // alarm on
+            default: return;
+        }
+        this.mmu.ramDirty = true;
+    }
+
+    readRam(addr) {
+        if (addr & 1) return 0xFF;
+        const r = this.regs;
+        if (this.reg === 0x0A) return 0xF1;
+        if (this.reg !== 0x0C && this.reg !== 0x0D) return 0xF1;
+        let value = 0xF0;
+        const address = this.addr5();
+        switch (r[6] >> 1) {
+            case 1: value = address < this.mmu.eram.length ? this.mmu.eram[address] : 0xFF; break;
+            case 2:
+                this.latch();
+                if (address === 6) value = (this.timer[3] << 4) | this.timer[2];
+                else if (address === 7) value = (this.timer[5] << 4) | this.timer[4];
+                else value = address;
+                break;
+            case 4:
+                if (this.reg === 0x0D) break; // the high nybble of an RTC read is not defined
+                this.latch();
+                if (r[4] > 0xD) { value = 0; break; }
+                if (r[7] & 1) value = this.page(r[7] >> 1)[r[4]];
+                break;
+        }
+        if (this.reg === 0x0D) value >>= 4;
+        return value | 0xF0;
+    }
+
+    cheatRam(addr, val) { // 32 byte RAM, no banks
+        const e = this.mmu.eram;
+        if (e.length) { e[addr & 0x1F] = val; this.mmu.ramDirty = true; }
+    }
+
+    /** Advance the clock to mmu.now() (whole seconds; nothing counts while the timer is off). */
+    latch() {
+        const nowS = Math.floor(this.mmu.now() / 1000);
+        const t = nowS - this.last;
+        this.last = nowS;
+        if (!(t > 0) || this.disabled) return;
+        const T = this.timer;
+        const is24 = this.alarm[0xA] !== 0;
+        let h;
+        if (is24) h = T[4] + T[5] * 10;
+        else h = T[4] + (T[5] & 1) * 10 + ((T[5] & 2) ? 12 : 0);
+        const total = T[0] + T[1] * 10 + 60 * (T[2] + T[3] * 10 + 60 * h) + t;
+        const days = Math.floor(total / 86400);
+        const rem = total - days * 86400;
+        const sec = rem % 60, min = Math.floor(rem / 60) % 60, hour = Math.floor(rem / 3600);
+        T[0] = sec % 10; T[1] = Math.floor(sec / 10);
+        T[2] = min % 10; T[3] = Math.floor(min / 10);
+        if (is24) { T[4] = hour % 10; T[5] = Math.floor(hour / 10); }
+        else { const h12 = hour % 12; T[4] = h12 % 10; T[5] = Math.floor(h12 / 10) | (hour >= 12 ? 2 : 0); }
+        if (days > 0) this.advanceDays(days);
+        this.mmu.ramDirty = true;
+    }
+
+    advanceDays(days) {
+        const T = this.timer;
+        T[6] = (T[6] + days) % 7;
+        let day = T[7] + T[8] * 10, month = T[9] + T[10] * 10, year = T[11] + T[12] * 10;
+        let leap = this.alarm[0xB] & 3;
+        if (month >= 1 && month <= 12 && day >= 1) {
+            for (let n = days % 36525; n > 0; n--) { // 100 years: the 2 digit year and the leap counter both repeat
+                const dim = DAYS_IN_MONTH[month] + (month === 2 && leap === 0 ? 1 : 0);
+                if (++day > dim) {
+                    day = 1;
+                    if (++month > 12) { month = 1; year = (year + 1) % 100; leap = (leap + 1) & 3; }
+                }
+            }
+        }
+        T[7] = day % 10; T[8] = Math.floor(day / 10);
+        T[9] = month % 10; T[10] = Math.floor(month / 10);
+        T[11] = year % 10; T[12] = Math.floor(year / 10);
+        this.alarm[0xB] = leap;
+    }
+
+    exportExtra() {
+        this.latch();
+        const out = new Uint8Array(TAMA_EXTRA);
+        const pages = [this.timer, this.alarm, this.free0, this.free1];
+        for (let p = 0; p < 4; p++) for (let i = 0; i < 8; i++) out[p * 8 + i] = pages[p][i * 2] | (pages[p][i * 2 + 1] << 4);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(32, this.last % 0x100000000, true);
+        dv.setUint32(36, Math.floor(this.last / 0x100000000), true);
+        return out;
+    }
+
+    importExtra(u8) {
+        if (!u8 || u8.length < TAMA_EXTRA) return;
+        const pages = [this.timer, this.alarm, this.free0, this.free1];
+        for (let p = 0; p < 4; p++) for (let i = 0; i < 8; i++) { pages[p][i * 2] = u8[p * 8 + i] & 0xF; pages[p][i * 2 + 1] = u8[p * 8 + i] >> 4; }
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const ts = dv.getUint32(32, true) + dv.getUint32(36, true) * 0x100000000;
+        const nowS = Math.floor(this.mmu.now() / 1000);
+        this.last = Number.isFinite(ts) && ts > 0 && ts <= nowS ? ts : nowS;
+        this.disabled = !(this.timer[0xD] & 8);
+        this.timer[0xD] &= 0xC;
+        this.alarm[0xD] = (this.alarm[0xD] & 0xC) | 1;
+        this.free0[0xD] = (this.free0[0xD] & 0xC) | 2;
+        this.free1[0xD] = (this.free1[0xD] & 0xC) | 3;
+    }
+
+    save() {
+        this.latch();
+        return {
+            reg: this.reg, regs: Array.from(this.regs), disabled: this.disabled, last: this.last,
+            timer: Array.from(this.timer), alarm: Array.from(this.alarm),
+            free0: Array.from(this.free0), free1: Array.from(this.free1),
+        };
+    }
+
+    load(d) {
+        d = d || {};
+        this.reg = num(d.reg, 0) & 0xFF;
+        this.regs.fill(0);
+        if (Array.isArray(d.regs)) for (let i = 0; i < 8 && i < d.regs.length; i++) this.regs[i] = d.regs[i] & 0xF;
+        else this.regs.fill(0);
+        this.disabled = !!d.disabled;
+        this.last = num(d.last, Math.floor(this.mmu.now() / 1000)); // unix seconds of the last latch
+        const fill = (a, src, id) => {
+            a.fill(0);
+            if (Array.isArray(src)) for (let i = 0; i < 16 && i < src.length; i++) a[i] = src[i] & 0xF;
+            else a[0xD] = id;
+        };
+        fill(this.timer, d.timer, 0); fill(this.alarm, d.alarm, 1);
+        fill(this.free0, d.free0, 2); fill(this.free1, d.free1, 3);
+    }
+}
+
 /** Mapper object for cartridge type byte `type`, or null (handled by the MMU itself). */
 export function createMapper(type, mmu) {
     switch (type) {
+        case 0x20: return new MBC6(mmu);
         case 0x22: return new MBC7(mmu);
+        case 0xFD: return new TAMA5(mmu);
         case 0xFF: return new HuC1(mmu);
         case 0xFE: return new HuC3(mmu);
         case 0xFC: return new PocketCamera(mmu);
@@ -1750,4 +2510,4 @@ export function createMapper(type, mmu) {
 }
 
 /** mmu.mbcType values for the mappers above (for logs and savestates). */
-export const MAPPER_MBC_TYPE = { 0x22: 7, 0xFF: 0xC1, 0xFE: 0xC3, 0xFC: 0xCA, 0x0B: 0x0B, 0x0C: 0x0B, 0x0D: 0x0B };
+export const MAPPER_MBC_TYPE = { 0x20: 6, 0xFD: 0xC5, 0x22: 7, 0xFF: 0xC1, 0xFE: 0xC3, 0xFC: 0xCA, 0x0B: 0x0B, 0x0C: 0x0B, 0x0D: 0x0B };

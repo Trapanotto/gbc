@@ -131,6 +131,7 @@
                 <!-- /LINK -->
                 <div class="sys-btn-row">
                     <button id="btn-screenshot" class="sys-btn" aria-label="Download a screenshot as PNG">SCREENSHOT</button>
+                    <button id="btn-printer" class="sys-btn" aria-label="Game Boy Printer: connect a printer and save its pages">PRINTER</button>
                 </div>
             </div>
 
@@ -359,15 +360,46 @@
             </div>
             <label class="opt-check"><input type="checkbox" id="opt-sgb" checked> Super Game Boy features (SGB games; takes effect after reset)</label>
             <label class="opt-check"><input type="checkbox" id="opt-sgb-border" checked> Show SGB border</label>
+            <div class="opt-row">
+                <label for="opt-sgb-default-border" class="opt-label">DEFAULT BORDER</label>
+                <select id="opt-sgb-default-border" class="opt-select">
+                    <option value="off">Off (game borders only)</option>
+                    <option value="sgb-games">SGB games without a border</option>
+                    <option value="always">All Game Boy games</option>
+                </select>
+            </div>
             <!-- end SGB / colour -->
             <h3 id="h-battery">BATTERY SAVE</h3>
-            <p class="hint">Cartridge RAM as a raw .sav file (no clock data). Loading a .sav replaces the game's save and resets the game.</p>
+            <p class="hint">Cartridge RAM as a .sav file in the layout BGB, SameBoy and mGBA use (with the clock of games that have one). Loading a .sav replaces the game's save and resets the game.</p>
             <div class="opt-row">
                 <button id="btn-sav-export" class="sys-btn">EXPORT .SAV</button>
                 <label for="sav-file" class="file-btn" id="btn-sav-import">IMPORT .SAV</label>
                 <input type="file" id="sav-file" accept=".sav,.srm" style="display:none;">
             </div>
             <p id="sav-message" class="hint" aria-live="polite"></p>
+        </section>
+
+        <!-- Hardware: PPU accuracy, rumble, GBA mode, boot ROM -->
+        <section id="sec-hardware" aria-labelledby="h-hardware">
+            <h3 id="h-hardware">HARDWARE</h3>
+            <div class="opt-row">
+                <label for="opt-ppu-accuracy" class="opt-label">PPU</label>
+                <select id="opt-ppu-accuracy" class="opt-select">
+                    <option value="accurate">Accurate (dot exact)</option>
+                    <option value="fast">Fast</option>
+                </select>
+            </div>
+            <p class="hint">Fast draws each line in one go: a little quicker on slow devices, less exact for games that change the picture mid-line. Applied between frames.</p>
+            <label class="opt-check"><input type="checkbox" id="opt-rumble" checked> Rumble (gamepad vibration, phone vibration)</label>
+            <label class="opt-check"><input type="checkbox" id="opt-gba-mode"> Boot CGB games as GBA (takes effect after reset)</label>
+            <h3 id="h-bootrom">BOOT ROM</h3>
+            <p class="hint">Optional: a boot ROM file you own (256 bytes DMG, 2304 bytes CGB). It is kept in this browser only and runs before each game. Nothing is bundled or downloaded.</p>
+            <div class="opt-row">
+                <label for="bootrom-file" class="file-btn" id="btn-bootrom-load">LOAD BOOT ROM</label>
+                <input type="file" id="bootrom-file" accept=".bin,.rom,.gb,.gbc" style="display:none;">
+                <button id="bootrom-clear" class="sys-btn" disabled>CLEAR</button>
+            </div>
+            <p id="bootrom-status" class="hint" aria-live="polite">Boot ROM: none (games start right after the boot logo).</p>
         </section>
 
         <section id="sec-controls" aria-labelledby="h-controls">
@@ -498,6 +530,34 @@
                     <input type="text" id="link-stun-url" class="link-input" value="stun:stun.l.google.com:19302" autocomplete="off" spellcheck="false">
                 </div>
                 <p class="hint">When ticked, both browsers contact this STUN server to learn their public address; the server sees your IP address. Nothing else is sent to it.</p>
+                <h4 class="link-sub">OWN STUN / TURN SERVERS</h4>
+                <p class="hint">Optional. Both browsers contact the servers listed here. They are stored in this browser, including any password.</p>
+                <div class="ice-form">
+                    <input type="text" id="link-ice-url" class="link-input" placeholder="turn:host:3478" aria-label="Server URL (stun:, stuns:, turn: or turns:)" autocomplete="off" spellcheck="false">
+                    <input type="text" id="link-ice-user" class="link-input" placeholder="username (TURN)" aria-label="Username" autocomplete="off" spellcheck="false">
+                    <input type="password" id="link-ice-cred" class="link-input" placeholder="credential (TURN)" aria-label="Credential" autocomplete="off">
+                    <button id="link-ice-add" class="sys-btn">ADD SERVER</button>
+                </div>
+                <p id="link-ice-error" class="hint cheat-error" role="alert"></p>
+                <p id="link-ice-empty" class="hint">No servers added.</p>
+                <div class="cheats">
+                    <div class="cheat-row" id="link-ice-1-row" style="display:none;">
+                        <span class="cheat-text"><span id="link-ice-1-text">-</span></span>
+                        <button id="link-ice-1-del" class="sys-btn recent-del" aria-label="Remove ICE server">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="link-ice-2-row" style="display:none;">
+                        <span class="cheat-text"><span id="link-ice-2-text">-</span></span>
+                        <button id="link-ice-2-del" class="sys-btn recent-del" aria-label="Remove ICE server">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="link-ice-3-row" style="display:none;">
+                        <span class="cheat-text"><span id="link-ice-3-text">-</span></span>
+                        <button id="link-ice-3-del" class="sys-btn recent-del" aria-label="Remove ICE server">DEL</button>
+                    </div>
+                    <div class="cheat-row" id="link-ice-4-row" style="display:none;">
+                        <span class="cheat-text"><span id="link-ice-4-text">-</span></span>
+                        <button id="link-ice-4-del" class="sys-btn recent-del" aria-label="Remove ICE server">DEL</button>
+                    </div>
+                </div>
             </div>
             <div id="link-host" class="link-panel" hidden>
                 <button id="link-host-start" class="sys-btn">1. CREATE OFFER CODE</button>
@@ -521,6 +581,27 @@
             <button id="link-disconnect" class="sys-btn" disabled>DISCONNECT</button>
         </section>
         <!-- /LINK -->
+
+        <!-- PRINTER: Game Boy Printer on the serial port (js/printer.js) -->
+        <section id="sec-printer" aria-labelledby="h-printer">
+            <h3 id="h-printer">PRINTER</h3>
+            <p class="hint">A Game Boy Printer in place of the link cable: games that can print (Pokemon, Game Boy Camera, ...) send their pictures here. Connecting it disconnects the link cable, and the other way round.</p>
+            <div class="opt-row">
+                <button id="printer-connect" class="sys-btn">CONNECT</button>
+                <button id="printer-disconnect" class="sys-btn" disabled>DISCONNECT</button>
+            </div>
+            <p class="link-state">STATUS: <span id="printer-status" role="status">NOT CONNECTED</span></p>
+            <p id="printer-message" class="hint" aria-live="polite"></p>
+            <p id="printer-empty" class="hint">Nothing printed yet.</p>
+            <div class="printer-scroll">
+                <canvas id="printer-canvas" class="printer-paper" width="160" height="1" role="img" aria-label="Printed paper" style="display:none;"></canvas>
+            </div>
+            <div class="opt-row">
+                <button id="printer-save" class="sys-btn">SAVE PNG</button>
+                <button id="printer-clear" class="sys-btn">CLEAR</button>
+            </div>
+        </section>
+        <!-- /PRINTER -->
     </dialog>
 
     <!-- Core Modules -->

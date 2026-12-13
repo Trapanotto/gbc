@@ -100,6 +100,10 @@ const CGB_2X_LCD_ON_DOTS = 2;
 // does not reproduce. It is mainly the time of the mode-0 interrupt, not of STAT reads: with
 // CGB_MODE0_EARLY = 0, 44 suite ROMs fail (mostly Mealybug CGB images timed by that
 // interrupt), and a CGB STAT read phase of -3..+3 T-cycles changes that by at most one.
+// Shifting the whole CGB single-speed timeline 2 dots instead (LCD on 2 dots in, as in double
+// speed, and no mode-0-only offset) fails 44 Mealybug CGB ROMs: their pipelines are pinned to
+// the mode-2 interrupt, so this is a mode-0-only effect. Relative to LCD-on, mode 0 comes 2
+// dots early in both speeds (single: this; double: CGB_2X_LCD_ON_DOTS moves everything).
 const CGB_MODE0_EARLY = 2;
 // LY reads 153 only for this many dots of line 153, then 0.
 const LY153_DOTS = 4;
@@ -134,8 +138,19 @@ const PX0 = MODE3_MIN - 160 + END_LAG;
 // -3, -2, -1, +1 or +2 T-cycles all fail that test (and -3..-1 also intr_2_mode0_timing,
 // intr_2_mode3_timing, lcdon_timing-GS, hdma_timing-C); +3 passes it but fails hdma_timing-C
 // and would only move the same 3 dots into an undocumented read phase (SameBoy reads every
-// register at the M-cycle edge). The likely cause is the object-fetch stall model (Pan Docs'
-// 6..11-dot penalty) ending 3 dots later than the hardware's mode 0; unresolved.
+// register at the M-cycle edge). Nor is it the object-fetch stall: SameBoy's fetch (wait for
+// the fetcher's tile-high step with a non-empty FIFO, then 6 dots) gives the same 6 + max(0,
+// 5 - j) dots as ours. What the tests pin: intr_2_mode0_timing_sprites puts the object-line
+// STAT mode-0 change 3 dots before the CPU's read sample point, while hblank_ly_scx_timing-GS
+// puts the mode-0 interrupt exactly on the IRQ sample point; our reads and IRQs are sampled at
+// the same T-cycle (T_READ = T_IRQ), so one of the two needs a 3-dot offset on object lines.
+// A DMG STAT read phase of +3 instead (OBJ_END_EARLY = 0) gains 189 gbmicrotest/gambatte DMG
+// sprite and window ROMs but loses 61 others (6 mooneye wilbertpol intr_2_mode0_scxN_timing_
+// nops, gambatte window late_disable/late_wx/m2int_*_m3stat) - no better than the constant.
+// Double speed: 0 (and so not FITTED there): with 3, 2, 1, 0, -1 the suite passes +0, +0,
+// +52, +150, +98 more gambatte sprites *_ds_* m3stat ROMs (none lost at 0), a clean optimum at
+// no correction; the 3 is a single-speed effect. CGB single speed: 1 and 2 pass 3 to 6 more
+// ROMs but lose one m0enable ROM, inconclusive, kept at 3 like the DMG. Unresolved.
 const OBJ_END_EARLY = 3;
 // Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
 // (bounds the look-ahead in m3End).
@@ -164,17 +179,24 @@ WP_DMG[0x00] = -2; WP_DMG[0x03] = -2;                               // LCDC, SCX
 // (which takes the tile row from SCY in the dot of each bitplane read) -1 fails Mealybug
 // m3_scy_change@dmg (627 pixels), -2 matches it. So this model's DMG fetcher samples SCY one
 // dot off SameBoy's relative to the rest of its pipeline (SameBoy computes the address in
-// the dot before the read); not resolved, so -2 stays a fitted number.
+// the dot before the read); not resolved, so -2 stays a fitted number. The same holds for the
+// LCDC fetcher bits (tile data / maps / window / OBJ size): SameBoy's DMG_LCDC applies them at
+// -1, here they need -2 (see prePhase); SCX (-2) agrees with SameBoy. So this fetcher takes
+// SCY and the LCDC bits one T-cycle before SameBoy's, but not SCX: the offset is not uniform
+// and moving the fetch dots would break the SCX timing.
 WP_DMG[0x02] = -2;                                                  // SCY
 WP_DMG[0x07] = WP_DMG[0x08] = WP_DMG[0x09] = -2;                    // BGP, OBP0, OBP1
 WP_CGB[0x07] = WP_CGB[0x08] = WP_CGB[0x09] = -2;                    // (CGB-C: -1, see writePhase)
 WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
-// Not modelled from those maps: the two-step writes (DMG_LCDC: old | new BG_EN for one
-// T-cycle; LCDC_CGB(_DOUBLE): TILE_SEL glitch window; STAT_DMG / STAT_CGB(_DOUBLE): the DMG
-// "STAT write" bug and the CGB LYC-enable delay), which are written here in one step at the
-// phase of their first step (STAT: 0). The DMG mixer's one-dot LCDC lag (runLine mixLag) and
-// the CGB TILE_SEL rule (lmFetch) stand in for the LCDC parts.
+// Two-step writes (a first value at one T-cycle, the written value at a later one; see
+// prePhase/preWrite, done by CPU.wr): STAT_DMG (the DMG "STAT write" bug: STAT is $FF for one
+// T-cycle), DMG_LCDC (BG_EN / OBJ_EN one T-cycle after the other bits; LCDC then has phase -1),
+// LCDC_CGB_DOUBLE (BG_EN and the LCD enable 2 T-cycles after the other bits). Not modelled
+// from those maps: STAT_CGB(_DOUBLE) (see prePhase) and the TILE_SEL glitch windows of
+// LCDC_CGB(_DOUBLE) (the CGB TILE_SEL rule in lmFetch stands in).
 WP_CGB_2X[0x00] = -2; WP_CGB_2X[0x03] = -2;                         // LCDC, SCX
+// prePhase(): no first step.
+export const NO_PRE = 99;
 // Bit-reversed bytes (horizontal flip of a tile row)
 const REV8 = new Uint8Array(256);
 for (let i = 0; i < 256; i++) {
@@ -198,7 +220,7 @@ function newLineModel() {
         oLo: 0, oHi: 0, // its tile data
         sprIdx: 0,     // next object in X order
         tileUsed: false, x0Used: false, drawn: false,
-        outLcdc: 0,    // LCDC as seen by the pixel mixer (one dot late)
+        outLcdc: 0,    // LCDC in the dot last run (prevLcdc of the next one)
         prevLcdc: 0,   // LCDC in the previous dot
         win: false,    // fetcher in window mode
         winX: 0, bgX: 0, winCount: 0,
@@ -350,6 +372,7 @@ export class PPU {
     }
 
     reset() {
+        if (this.mmu.bootRomActive) { this.coldReset(); return; }
         this.lcdc = 0x91;
         this.scy = 0;
         this.scx = 0;
@@ -417,6 +440,56 @@ export class PPU {
         this.bootVram();
 
         // Blank screen (light shade of the DMG palette)
+        this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
+        if (this.ctx) this.renderFrame();
+    }
+
+    // Power-on state for a run through a user-supplied boot ROM (mmu.bootRomActive): LCD off,
+    // LY=0, every register 0. CGB palette RAM: BG white (7FFF), OBJ unspecified on hardware, so
+    // FF here. VRAM/OAM are cleared by MMU.startBoot().
+    coldReset() {
+        this.lcdc = 0; this.scy = 0; this.scx = 0; this.ly = 0; this.lyc = 0;
+        this.bgp = 0; this.obp0 = 0; this.obp1 = 0; this.wy = 0; this.wx = 0;
+        this.windowLine = 0;
+        this.windowEnableLatch = false;
+        this.frameComplete = false;
+        this.bgpi = 0; this.obpi = 0;
+        this.mmu.opri = 0;
+        for (let i = 0; i < 64; i += 2) { this.cgbBgPal[i] = 0xFF; this.cgbBgPal[i + 1] = 0x7F; }
+        this.cgbObjPal.fill(0xFF);
+
+        this.sgbMask = 0;
+        this.sgbFreezeFrames = 0;
+        this.sgbPalettes.fill(0);
+        this.sgbPalettesLoaded = false;
+        this.sgbPal.fill(0);
+        this.sgbColorEnabled = false;
+
+        // As after writing LCDC with the LCD turned off (see writeByte)
+        this.cycles = 0;
+        this.halfT = 0;
+        this.stallLock = 0;
+        this.lineBlack = false;
+        this.mode = 0;
+        this.mode3Len = MODE3_MIN;
+        this.lineScx7 = 0;
+        this.selGlitch = 0;
+        this.hdmaDue = false;
+        this.lm.slow = false;
+        this.linePending = false;
+        this.winTriggered = false;
+        this.lyWrapped = false;
+        this.lcdOnLine = false;
+        this.spCount = 0;
+        this.scanIdx = 0;
+        this.stat = 0x80;
+        this.statLine = false;
+        this.earlyOamIrq = false;
+        this.hblankExtra = 0;
+        this.updateLycFlag();
+        this.updateStatLine(false);
+
+        this.rebuildAllPalettes();
         this.pix32.fill(pack(0x9b, 0xbc, 0x0f));
         if (this.ctx) this.renderFrame();
     }
@@ -616,8 +689,9 @@ export class PPU {
         const i = addr - 0xFF40;
         if (i < 0 || i >= 0x30) return 0;
         const mmu = this.mmu;
+        if (i === 1) return this.prePhase(addr, val) === NO_PRE ? 0 : 1; // STAT: second step at +1
         let d;
-        if (!mmu.cgbHardware) d = WP_DMG[i];
+        if (!mmu.cgbHardware) d = i === 0 && ((val ^ this.lcdc) & 0x03) ? -1 : WP_DMG[i]; // LCDC: see prePhase
         else {
             const io = mmu.ioHandler;
             if (io && io.doubleSpeed) {
@@ -630,6 +704,81 @@ export class PPU {
         }
         if (i === 0 && ((val ^ this.lcdc) & 0x80)) d = 0;
         return d;
+    }
+
+    // Two-step writes (SameBoy sm83_cpu.c cycle_write): the phase (as in writePhase) at which a
+    // first value (preWrite) reaches the PPU before the written value does at writePhase(), or
+    // NO_PRE. Only STAT and LCDC have one; CPU.wr asks for FF40/FF41 only.
+    //  STAT, DMG (GB_CONFLICT_STAT_DMG; Pan Docs "Spurious STAT interrupts"): STAT is $FF for one
+    //    T-cycle at 0, the written value follows at +1. Every source is enabled meanwhile, so a
+    //    STAT interrupt is requested if the PPU is in HBlank or VBlank or LY=LYC (not for the
+    //    OAM scan: its source is a pulse at the line start, SameBoy mode_for_interrupt; with it,
+    //    47 Gambatte DMG STAT ROMs fail).
+    //  LCDC, CGB double speed (LCDC_CGB_DOUBLE): at -2 with the old BG_EN and LCD enable bits,
+    //    at 0 with the new ones (only a two-step write if both kinds of bits change).
+    //  LCDC, DMG (DMG_LCDC): at -2 with the old BG_EN and OBJ_EN (see preWrite for the cases in
+    //    which they switch off at once), at -1 the written value; the fetcher's bits (maps,
+    //    TILE_SEL, OBJ size, window enable) change at -2. This replaces the earlier model of the
+    //    same timing (all of LCDC at -2, pixel mixer one dot late) with SameBoy's two steps, with
+    //    one difference: SameBoy's first step ORs in the new BG_EN (BG switched on at -2, off at
+    //    -1); here BG_EN is switched on at -1 too, as Mealybug m3_lcdc_bg_en_change@dmg
+    //    requires (with the OR, the first pixel of every switched-on span differs: 232 pixels).
+    //    SameBoy has its fetcher bits at -1, as it has SCY (see WP_DMG): with -1 here
+    //    m3_lcdc_tile_sel_change, _bg_map_change, _win_map_change, _obj_size_change(_scx),
+    //    _tile_sel_win_change and _win_en_change_multiple_wx fail on DMG. So this fetcher
+    //    takes LCDC and SCY one T-cycle before SameBoy's does; with SCX -2 in both, that offset
+    //    is not uniform and remains unexplained.
+    // Not taken from SameBoy: STAT_CGB (old LYC-enable bit for one T-cycle) and STAT_CGB_DOUBLE
+    // (old mode-0 enable bit for one T-cycle). With this PPU's STAT line (the OAM-scan source
+    // is a level for all of mode 2, a pulse in SameBoy) they make the Gambatte CGB tests worse:
+    // 9 (single speed) and 1 (double speed) lycstatwirq/lycEnable/m1 cases fail that pass
+    // without them, 3 pass that fail without them; so CGB STAT is written in one step at 0.
+    prePhase(addr, val) {
+        const mmu = this.mmu;
+        if (addr === 0xFF41) {
+            return mmu.cgbHardware ? NO_PRE : 0;
+        }
+        if (addr === 0xFF40 && !mmu.cgbHardware) {
+            const x = val ^ this.lcdc;
+            return (x & 0x03) && !(x & 0x80) ? -2 : NO_PRE;
+        }
+        if (addr === 0xFF40 && mmu.cgbHardware) {
+            const io = mmu.ioHandler, x = val ^ this.lcdc;
+            if (io && io.doubleSpeed && (x & 0x81) && (x & 0x7E)) return -2;
+        }
+        return NO_PRE;
+    }
+
+    // First step of a two-step write (see prePhase), at its phase.
+    preWrite(addr, val) {
+        if (addr === 0xFF41) {
+            // DMG: STAT reads as $FF for this T-cycle, so the HBlank, VBlank and LY=LYC sources
+            // are all enabled. Not the OAM-scan source: SameBoy's mode-2 condition only exists at
+            // the instant mode 2 begins (display.c state 7; at that edge its STAT_DMG hack writes
+            // ~$20 when HBlank but not OAM interrupts were enabled), and the Gambatte DMG tests
+            // (miscmstatirq, m2enable, lycEnable) fail when it is included.
+            this.stat |= 0x78;
+            if (!(this.lcdc & 0x80)) return;
+            const m = this.mode;
+            const line = (m === 0 && !this.lcdOnLine) || m === 1 || (this.stat & 0x04) !== 0;
+            if (line && !this.statLine) this.mmu.io[0x0F] |= 2;
+            this.statLine = this.statLine || line;
+        } else if (addr === 0xFF40 && !this.mmu.cgbHardware) {
+            // DMG: the fetcher's bits now, BG_EN and OBJ_EN (read by the pixel mixer) a T-cycle
+            // later - except that switching them off already reaches the first visible pixel
+            // (m3_lcdc_bg_en_change, m3_lcdc_obj_en_change; SameBoy: OBJ_EN at position 0), and
+            // OBJ_EN off during an object fetch aborts it now (SameBoy: during_object_fetch).
+            let old = this.lcdc;
+            const m = this.lm;
+            if (this.inPx() && (old & 0x80)) {
+                this.m3Sync();
+                if (m.lx === 0) old &= val | ~0x03;
+                if (!(val & 0x02) && m.stall > 0) old &= ~0x02;
+            }
+            this.writeByte(0xFF40, (val & ~0x03) | (old & 0x03));
+        } else if (addr === 0xFF40) {
+            this.writeByte(0xFF40, (val & ~0x81) | (this.lcdc & 0x81));
+        }
     }
 
     // Registers that affect pixels call m3Sync() (via inPx()) BEFORE the new value is applied
@@ -970,7 +1119,7 @@ export class PPU {
                 if (end >= 0) { m.pEnd = end; m.pDrawn = drawn; }
             }
         }
-        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? this.objEndEarly() : 0);
         if (len > MODE3_MAX) len = MODE3_MAX;
         return len <= lim ? len : -1;
     }
@@ -987,7 +1136,7 @@ export class PPU {
             this.lm = m;
             end = DRY.end; drawn = DRY.drawn;
         }
-        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? OBJ_END_EARLY : 0);
+        let len = end < 0 ? MODE3_MAX : end - END_LAG - (drawn ? this.objEndEarly() : 0);
         return len > MODE3_MAX ? MODE3_MAX : len;
     }
 
@@ -1193,6 +1342,13 @@ export class PPU {
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
     }
 
+    // Lines with an object fetch: mode 3 ends this many dots earlier (single speed only, see
+    // OBJ_END_EARLY).
+    objEndEarly() {
+        const io = this.mmu.ioHandler;
+        return io && io.doubleSpeed ? 0 : OBJ_END_EARLY;
+    }
+
     // CGB in single speed: STAT (and its interrupt, VRAM access) switch to mode 0 this many
     // dots before the end of mode3Len; the HBlank DMA starts one dot after that (hdma_timing-C).
     cgbMode0Early() {
@@ -1307,9 +1463,9 @@ export class PPU {
     runLine(until, dry) {
         const m = this.lm;
         const spX = this.spX, ord = m.ord, count = this.spCount;
-        const mixLag = !this.mmu.cgbHardware; // DMG: the mixer sees LCDC one dot late
-        const objLoAt = mixLag ? OBJ_LO_AT : CGB_OBJ_LO_AT;
-        const late = mixLag ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
+        const dmg = !this.mmu.cgbHardware;
+        const objLoAt = dmg ? OBJ_LO_AT : CGB_OBJ_LO_AT;
+        const late = dmg ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
         // pixel output (registers and palettes cannot change during one call)
         const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
         const plain = (this.sgbOut ? 0 : this.sgbMask) === 0;
@@ -1318,7 +1474,6 @@ export class PPU {
         for (; d < until && m.lx < 160; d++) {
             m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
             const lcdc = this.lcdc;
-            const outLcdc = mixLag ? m.outLcdc : lcdc;
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
             m.outLcdc = lcdc;
             if (m.stall > 0) { // object fetch: pixel output stalls, the BG fetch goes on
@@ -1335,8 +1490,8 @@ export class PPU {
             // enable bit must already have been set a dot earlier, and a window switched on
             // just after that point still starts one pixel late (m3_lcdc_win_en_change_multiple_wx),
             // except in the dot in which WX changes (m3_wx_6_change).
-            if (!m.win && (lcdc & outLcdc & 0x20) && this.windowEnableLatch &&
-                (m.lx === this.wx - 7 || (mixLag && m.lx === this.wx - 6 && d !== m.wxDot))) {
+            if (!m.win && (lcdc & (dmg ? m.prevLcdc : lcdc) & 0x20) && this.windowEnableLatch &&
+                (m.lx === this.wx - 7 || (dmg && m.lx === this.wx - 6 && d !== m.wxDot))) {
                 m.win = true;
                 if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
                 m.winLx = m.lx;
@@ -1351,7 +1506,7 @@ export class PPU {
                 if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
                     m.lx = -8 - (this.scx & 7);
                     if (!dry) this.lineScx7 = this.scx & 7;
-                } else if (mixLag && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
+                } else if (dmg && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
                     this.wx === (m.lx < -7 ? 0 : m.lx + 7)) {
                     // DMG: window enabled at the start of the line but switched off before WX
                     // matched; when it would have started at a BG tile, one pixel of colour 0
@@ -1371,7 +1526,7 @@ export class PPU {
             // one pixel of colour 0 is inserted.
             if (m.win && m.fifoN === 8 && m.lx === this.wx - 7 && m.lx !== m.winLx && (lcdc & 0x20)) {
                 const x = m.lx++;
-                if (!dry) this.lmPixel(x, -1, outLcdc);
+                if (!dry) this.lmPixel(x, -1, lcdc);
                 if (m.lx === 160) m.end = d + 1;
                 continue;
             }
@@ -1398,13 +1553,12 @@ export class PPU {
             if (m.insZero) { // glitch pixel (see the tile push above)
                 m.insZero = false;
                 const x = m.lx++;
-                if (!dry) this.lmPixel(x, -1, outLcdc);
+                if (!dry) this.lmPixel(x, -1, lcdc);
                 if (m.lx === 160) m.end = d + 1;
                 continue;
             }
-            // Pop one pixel. The mixer sees LCDC one dot late, except that BG/OBJ being
-            // switched off already reaches the first visible pixel (DMG; mealybug
-            // m3_lcdc_bg_en_change / m3_lcdc_obj_en_change, objects at OAM X = 2).
+            // Pop one pixel (DMG: BG_EN / OBJ_EN reach the mixer a T-cycle after the other
+            // LCDC bits, see preWrite).
             const i = 8 - m.fifoN--;
             const x = m.lx++;
             if (!dry) {
@@ -1412,8 +1566,8 @@ export class PPU {
                     const bit = 7 - i;
                     const col = ((m.lo >> bit) & 1) | (((m.hi >> bit) & 1) << 1);
                     pix[pixBase + x] = cgb ? bg32[((m.attr & 7) << 2) + col]
-                        : (((x === 0 ? outLcdc & lcdc : outLcdc) & 0x01) ? bg32[col] : this.colors32[0]);
-                } else this.lmPixel(x, i, x === 0 ? outLcdc & lcdc : outLcdc);
+                        : ((lcdc & 0x01) ? bg32[col] : this.colors32[0]);
+                } else this.lmPixel(x, i, lcdc);
             }
             if (m.lx === 160) m.end = d + 1;
         }
@@ -1645,10 +1799,7 @@ export class PPU {
                 len += 6;
                 drawn = true;
             }
-            // The CPU sees STAT mode 0 in the M-cycle in which an OBJ-extended mode 3 ends
-            // (mooneye intr_2_mode0_timing_sprites: M-cycles = floor(dots / 4)), while this
-            // model shows it at the end of an M-cycle: end 3 dots earlier to match.
-            if (drawn) len -= 3;
+            if (drawn) len -= this.objEndEarly(); // see OBJ_END_EARLY
         }
         return len > MODE3_MAX ? MODE3_MAX : len;
     }

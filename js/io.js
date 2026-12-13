@@ -263,7 +263,36 @@ export class IO {
         }
     }
 
+    // KEY0 (FF4C) as written by a boot ROM, latched when it unmaps itself by writing FF50: the
+    // cartridge-compatibility choice. Bit 2 = DMG compatibility mode; otherwise a value with
+    // bit 7 set (the header's CGB flag) = CGB mode. Only meaningful on CGB hardware. Called by
+    // MMU.writeIO on the first non-zero FF50 write while the boot ROM is mapped:
+    //     if (val !== 0) { this.bootRomActive = false; if (this.ioHandler) this.ioHandler.bootLocked(this.io[0x4C]); }
+    // (cpu.reset() already picks the mode from the header, so this only matters for a boot ROM
+    // that decides differently.)
+    bootLocked(key0) {
+        if (!this.mmu.cgbHardware) return;
+        if (key0 & 0x04) this.mmu.cgbMode = false;
+        else if (key0 & 0x80) this.mmu.cgbMode = true;
+    }
+
     reset() {
+        if (this.mmu.bootRomActive) {
+            // Power-on: system counter, timer and IF clear, P1 reads CF, serial idle
+            this.joypadState = 0xCF;
+            this.divCounter = 0;
+            if (this.mmu.apu) this.mmu.apu.fsTimer = 0;
+            this.tima = 0; this.tma = 0; this.tac = 0;
+            this.reloadDelay = 0; this.reloadedAgo = -1;
+            this.sb = 0; this.sc = 0;
+            this.serialCycles = 0; this.serialRx = -1; this.serialStall = 0;
+            this.mmu.io[0x0F] = 0;
+            if (this.link !== null) this.link.resync();
+            this.prepareSpeedSwitch = false;
+            this.doubleSpeed = false;
+            if (this.sgb) this.sgb.reset();
+            return;
+        }
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
         this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
@@ -379,6 +408,16 @@ export class IO {
         // The APU frame sequencer is clocked by a falling edge of a DIV bit
         const cpu = this.cpu;
         if (cpu && cpu.apu) { cpu.flushApu(); cpu.apu.divReset(); }
+    }
+
+    // CPU write phase of a timer register: T-cycles relative to the CPU's T_WRITE at which the
+    // write reaches the timer (0 = at T_WRITE, the end of the M-cycle). SameBoy's cycle_write
+    // conflict maps (sm83_cpu.c: dmg / sgb / cgb / cgb_double_conflict_map) have no entry for
+    // DIV, TIMA, TMA or TAC, i.e. GB_CONFLICT_READ_OLD: the write lands after all pending
+    // cycles. The write races of these registers are modelled by the timer itself (TIMA
+    // reload cycles A/B, DIV/TAC falling edges), so every timer register returns 0.
+    writePhase(addr) {
+        return 0;
     }
 
     writeTac(val) {

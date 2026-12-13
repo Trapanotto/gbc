@@ -58,7 +58,41 @@ export const LINK_VERSION = 1;
 export const LINK_TIMEOUT_CYCLES = 1 << 22; // ~1 s: master's bit clock stall before it gives up (0xFF)
 export const LINK_HOLD_CYCLES = 1 << 18;    // ~62 ms: slave waits this long for its game to arm SC=$80
 export const LINK_MAX_AGE_MS = 250;         // wall time after which a held request is stale
+export const LINK_FAST_SLICE = 1024;         // ~0.24 ms: slice length (CPU cycles) while a transfer is hot, see sliceCycles()
+export const LINK_HOT_CYCLES = 1 << 19;        // ~125 ms of emulated time after the last serial activity
 export const DEFAULT_STUN_URL = 'stun:stun.l.google.com:19302';
+
+export const AUX_MAX_JSON = 512;
+
+const validAuxType = (t) => typeof t === 'string' && /^[a-z0-9_.-]{1,32}$/.test(t);
+
+const ICE_URL = /^(stun|stuns|turn|turns):[A-Za-z0-9._~%\[\]:-]{1,200}(\?transport=(udp|tcp))?$/i;
+
+// Validates and normalises a list of RTCIceServer entries supplied by the user. TURN(S) entries need
+// a username and a credential. Unknown fields are dropped.
+export function validateIceServers(list) {
+    if (list === undefined || list === null) return [];
+    if (!Array.isArray(list)) throw new Error('ICE servers must be a list');
+    if (list.length > 8) throw new Error('At most 8 ICE servers are supported');
+    return list.map((e, i) => {
+        if (!e || typeof e !== 'object') throw new Error('ICE server #' + (i + 1) + ' is not an object');
+        const urls = Array.isArray(e.urls) ? e.urls : [e.urls];
+        if (urls.length === 0 || urls.length > 4) throw new Error('ICE server #' + (i + 1) + ' needs 1-4 URLs');
+        let needsAuth = false;
+        for (const u of urls) {
+            if (typeof u !== 'string' || !ICE_URL.test(u.trim())) throw new Error('ICE server #' + (i + 1) + ': "' + String(u).slice(0, 60) + '" is not a stun:/stuns:/turn:/turns: URL');
+            if (/^turns?:/i.test(u.trim())) needsAuth = true;
+        }
+        const out = { urls: Array.isArray(e.urls) ? urls.map((u) => u.trim()) : urls[0].trim() };
+        const okStr = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512;
+        if (e.username !== undefined && !okStr(e.username)) throw new Error('ICE server #' + (i + 1) + ': invalid username');
+        if (e.credential !== undefined && !okStr(e.credential)) throw new Error('ICE server #' + (i + 1) + ': invalid credential');
+        if (needsAuth && (e.username === undefined || e.credential === undefined)) throw new Error('ICE server #' + (i + 1) + ': TURN needs a username and a credential');
+        if (e.username !== undefined) out.username = e.username;
+        if (e.credential !== undefined) out.credential = e.credential;
+        return out;
+    });
+}
 
 const SERIAL_NORMAL = 4096; // CPU cycles per byte, see io.js
 const SERIAL_FAST = 128;
@@ -77,7 +111,7 @@ const defaultNow = () => (globalThis.performance && typeof performance.now === '
 const byteOf = (v) => (Number.isInteger(v) ? v & 0xFF : 0xFF);
 
 export class LinkPort {
-    constructor({ now = defaultNow, id = randomId() } = {}) {
+    constructor({ now = defaultNow, id = randomId(), iceServers = [] } = {}) {
         this.io = null;
         this.transport = null;
         this.id = id;
@@ -89,6 +123,9 @@ export class LinkPort {
         this.timeoutCycles = LINK_TIMEOUT_CYCLES;
         this.holdCycles = LINK_HOLD_CYCLES;
         this.maxAgeMs = LINK_MAX_AGE_MS;
+        this.hot = 0;           // emulated cycles left in which messages should be polled promptly
+        this.auxHandlers = new Map();
+        this.iceServers = validateIceServers(iceServers);
         this.onstatus = null;   // (state) => void, for the UI
         this.stats = { sent: 0, received: 0, timeouts: 0 };
     }
@@ -188,12 +225,66 @@ export class LinkPort {
         switch (msg.t) {
             case 'x': if (Number.isInteger(s)) this.onRequest(s, byteOf(msg.b), !!msg.f, !!msg.d); break;
             case 'r': if (Number.isInteger(s)) this.onReply(s, byteOf(msg.b)); break;
+            case 'aux': this.onAuxMessage(msg.k, msg.d); break;
             case 'bye':
                 this.peerLost();
                 this.post({ t: 'h' }); // look for a new partner (the other tab may be reloading)
                 this.emit();
                 break;
         }
+    }
+
+    // ---- side channel (e.g. infrared state between the two front ends) ----
+    // Small JSON-able payloads (up to AUX_MAX_JSON characters) tagged with a type string; delivered
+    // to the paired peer only, in order, outside the byte-exchange protocol and never saved.
+
+    sendAux(type, payload = null) {
+        if (!validAuxType(type)) throw new TypeError('Aux type must be 1-32 characters of a-z 0-9 _ . -');
+        const json = JSON.stringify(payload === undefined ? null : payload);
+        if (json === undefined || json.length > AUX_MAX_JSON) throw new RangeError('Aux payload is not JSON or is larger than ' + AUX_MAX_JSON + ' characters');
+        if (!this.connected) return false;
+        this.post({ t: 'aux', k: type, d: payload === undefined ? null : payload });
+        return true;
+    }
+
+    // cb(payload) for aux messages of this type; returns a function that removes it.
+    onAux(type, cb) {
+        if (!validAuxType(type)) throw new TypeError('Aux type must be 1-32 characters of a-z 0-9 _ . -');
+        if (typeof cb !== 'function') throw new TypeError('onAux needs a function');
+        let set = this.auxHandlers.get(type);
+        if (!set) this.auxHandlers.set(type, set = new Set());
+        set.add(cb);
+        return () => { set.delete(cb); };
+    }
+
+    onAuxMessage(type, payload) {
+        if (!validAuxType(type)) return;
+        const set = this.auxHandlers.get(type);
+        if (!set || set.size === 0) return;
+        let json;
+        try { json = JSON.stringify(payload === undefined ? null : payload); } catch (e) { return; }
+        if (json === undefined || json.length > AUX_MAX_JSON) return;
+        for (const cb of [...set]) {
+            try { cb(payload === undefined ? null : payload); } catch (e) { console.error(e); }
+        }
+    }
+
+    // ---- ICE servers for the WebRTC path (API only; nothing is contacted unless configured) ----
+
+    // list: [{ urls: 'stun:host:3478' | [...], username?, credential? }, ...]; throws on invalid input
+    // and then keeps the previous list. [] clears it.
+    setIceServers(list) {
+        this.iceServers = validateIceServers(list);
+        return this.getIceServers();
+    }
+
+    getIceServers() {
+        return this.iceServers.map((e) => ({ ...e, urls: Array.isArray(e.urls) ? [...e.urls] : e.urls }));
+    }
+
+    // Options for createRtcHost / createRtcGuest: { ...extra, iceServers }.
+    rtcOptions(extra = {}) {
+        return { ...extra, iceServers: this.getIceServers() };
     }
 
     peerLost() {
@@ -214,6 +305,7 @@ export class LinkPort {
 
     // The game started an internal-clock transfer of `sb`.
     masterStart(sb, fast) {
+        this.hot = LINK_HOT_CYCLES;
         if (this.held) { this.post({ t: 'r', s: this.held.s, b: 0xFF, m: 1 }); this.held = null; }
         if (!this.connected) { this.pending = 0; return; }
         this.seq = (this.seq % 0x3FFFFFFF) + 1;
@@ -226,6 +318,16 @@ export class LinkPort {
         return this.pending !== 0 && this.connected;
     }
 
+    // Front end: how many CPU cycles it may emulate before it should return to the event loop so
+    // that incoming link messages are delivered (JS only receives them between tasks). Infinity
+    // when the cable is idle (use the normal frame length); LINK_FAST_SLICE while a transfer is
+    // hot, so a byte exchange costs about one network round trip instead of one or two display
+    // frames. Both sides should use it; a side that does not still works, just slower.
+    sliceCycles() {
+        if (!this.connected) return Infinity;
+        return this.hot > 0 || this.pending !== 0 || this.held !== null ? LINK_FAST_SLICE : Infinity;
+    }
+
     // io.js: the running transfer completed (timedOut: the master gave up waiting).
     transferDone(timedOut) {
         this.pending = 0;
@@ -233,6 +335,7 @@ export class LinkPort {
     }
 
     onReply(s, b) {
+        this.hot = LINK_HOT_CYCLES;
         if (s !== this.pending) return; // late reply to a transfer that timed out / was restarted
         this.pending = 0;
         const io = this.io;
@@ -245,6 +348,7 @@ export class LinkPort {
 
     onRequest(s, b, fast, ds) {
         const io = this.io;
+        this.hot = LINK_HOT_CYCLES;
         if (!io || this.masterBusy()) { this.post({ t: 'r', s, b: 0xFF, m: 1 }); return; } // both masters
         // one byte time of the master's clock, in this side's CPU cycles
         let cycles = fast ? SERIAL_FAST : SERIAL_NORMAL;
@@ -269,12 +373,14 @@ export class LinkPort {
 
     // io.js: SC was written with the internal clock off (armed as slave, or aborted).
     scChanged() {
+        this.hot = LINK_HOT_CYCLES;
         if (this.pending !== 0 && !this.masterBusy()) this.pending = 0;
         this.serve();
     }
 
     // io.js: `cycles` CPU cycles passed (the hold window runs in emulated time).
     advance(cycles) {
+        if (this.hot > 0) this.hot -= cycles;
         const h = this.held;
         if (h === null) return;
         h.left -= cycles;
@@ -376,12 +482,13 @@ export class RtcTransport {
     }
 }
 
-// ICE configuration: no servers at all unless the user opted into one STUN server.
-export function rtcConfig(stunUrl) {
+// ICE configuration: no servers at all unless the user opted into a STUN server or supplied their own list.
+export function rtcConfig(stunUrl, iceServers = []) {
+    const servers = validateIceServers(iceServers);
     const url = typeof stunUrl === 'string' ? stunUrl.trim() : '';
-    if (!url) return { iceServers: [] };
+    if (!url) return { iceServers: servers };
     if (!/^stuns?:[^\s/?#]+$/i.test(url)) throw new Error('The STUN address must look like stun:host:port');
-    return { iceServers: [{ urls: url }] };
+    return { iceServers: [...servers, { urls: url }] };
 }
 
 // ---- Offer / answer codes ----
@@ -464,7 +571,7 @@ function rtcClass(opts) {
 // Host: returns { transport, offer, acceptAnswer(code) }.
 export const createRtcHost = async (opts = {}) => {
     const RTC = rtcClass(opts);
-    const pc = new RTC(rtcConfig(opts.stunUrl));
+    const pc = new RTC(rtcConfig(opts.stunUrl, opts.iceServers));
     const transport = new RtcTransport(pc);
     try {
         transport.bindChannel(pc.createDataChannel('gbc-link', { ordered: true }));
@@ -486,7 +593,7 @@ export const createRtcHost = async (opts = {}) => {
 export const createRtcGuest = async (offerCode, opts = {}) => {
     const RTC = rtcClass(opts);
     const desc = await unpackSignal(offerCode, 'offer');
-    const pc = new RTC(rtcConfig(opts.stunUrl));
+    const pc = new RTC(rtcConfig(opts.stunUrl, opts.iceServers));
     const transport = new RtcTransport(pc);
     try {
         pc.ondatachannel = (e) => transport.bindChannel(e.channel);

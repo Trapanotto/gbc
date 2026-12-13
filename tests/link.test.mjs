@@ -10,7 +10,8 @@ import { APU } from '../js/apu.js';
 import { IO } from '../js/io.js';
 import { SGB } from '../js/sgb.js';
 import {
-    LinkPort, BroadcastTransport, packSignal, unpackSignal, createRtcHost, createRtcGuest, rtcConfig,
+    LinkPort, BroadcastTransport, validateIceServers, LINK_FAST_SLICE, LINK_HOT_CYCLES, AUX_MAX_JSON,
+    LinkPort as _LP, packSignal, unpackSignal, createRtcHost, createRtcGuest, rtcConfig,
     LINK_TIMEOUT_CYCLES, LINK_HOLD_CYCLES, DEFAULT_STUN_URL,
 } from '../js/link.js';
 
@@ -507,6 +508,58 @@ test('link: ROM pair ping-pong completes identically under 0 ms and large latenc
     assert.ok(results[3].seconds > results[1].seconds, 'latency costs time, not correctness');
 });
 
+// ---- throughput ------------------------------------------------------------------------------
+// The master game sends COUNT bytes back to back; the slave answers from an interrupt handler.
+// Two headless machines, a virtual network with `latency` ms one way. mode 'frame': both sides
+// run whole display frames between message deliveries, which is what the browser loop did
+// before (messages only arrive between animation frames). mode 'adaptive': both sides use
+// link.sliceCycles() as the slice length, as the front end does (it yields to the event
+// loop between slices while a transfer is hot). Returns bytes per second of wall time.
+const BENCH_COUNT = 100;
+const benchMasterRom = () => {
+    const rom = new Uint8Array(MASTER_ROM);
+    rom[0x16D] = BENCH_COUNT + 1; // cp COUNT+1
+    return rom;
+};
+
+function bench(latency, mode) {
+    const net = new Net(latency);
+    const [ta, tb] = net.pair();
+    const A = machine(benchMasterRom(), net, ta), B = machine(SLAVE_ROM, net, tb);
+    while (!(A.link.connected && B.link.connected)) { net.t += 1; net.deliver(); }
+    const done = () => A.mmu.wram[0] === 1;
+    // the two emulators' frame loops are not in phase: B runs half a frame ahead
+    if (mode === 'frame') { runMachine(B, 35112); }
+    const t0 = net.t;
+    let guard = 0;
+    while (!done() && guard++ < 4e6) {
+        let n = 70224;
+        if (mode === 'adaptive') n = Math.min(70224, A.link.sliceCycles(), B.link.sliceCycles());
+        runMachine(A, n); runMachine(B, n);
+        net.t += n * MS_PER_CYCLE;
+        net.deliver();
+    }
+    assert.ok(done(), 'finished (' + latency + ' ms, ' + mode + ')');
+    const secs = (net.t - t0) / 1000;
+    const got = [...A.mmu.wram.slice(0x100, 0x100 + BENCH_COUNT)];
+    assert.equal(got[0], 0x5A);
+    for (let i = 1; i < BENCH_COUNT; i++) assert.equal(got[i], (i ^ 0xA5) & 0xFF, 'byte ' + i + ' (' + latency + ' ms, ' + mode + ')');
+    assert.equal(A.link.stats.timeouts, 0);
+    return BENCH_COUNT / secs;
+}
+
+test('link: throughput - frame-sliced delivery vs adaptive slicing at 0 / 5 / 50 ms one-way latency', () => {
+    const rows = [];
+    for (const latency of [0, 5, 50]) {
+        const before = bench(latency, 'frame'), after = bench(latency, 'adaptive');
+        rows.push({ latencyMs: latency, frameSlicedBytesPerSec: +before.toFixed(1), adaptiveBytesPerSec: +after.toFixed(1), speedup: +(after / before).toFixed(1) });
+    }
+    if (process.env.LINK_BENCH) console.table(rows);
+    assert.ok(rows[0].adaptiveBytesPerSec > 5 * rows[0].frameSlicedBytesPerSec, JSON.stringify(rows));
+    assert.ok(rows[1].adaptiveBytesPerSec > 3 * rows[1].frameSlicedBytesPerSec, JSON.stringify(rows));
+    assert.ok(rows[2].adaptiveBytesPerSec >= 0.95 * rows[2].frameSlicedBytesPerSec, JSON.stringify(rows)); // round-trip bound at 50 ms
+});
+
 // ---- transports -------------------------------------------------------------------------------
 
 test('link: BroadcastTransport pairs two tabs of a room and exchanges a byte (real BroadcastChannel)', { skip: typeof BroadcastChannel !== 'function' }, async () => {
@@ -671,6 +724,104 @@ test('link: WebRTC host/guest signalling with a fake RTCPeerConnection connects 
     const slow = await createRtcHost({ RTCPeerConnection: RTC, gatherTimeoutMs: 20 });
     assert.match(slow.offer, /^GBL1O/);
     slow.transport.close();
+});
+
+test('link: sliceCycles - Infinity when idle or unconnected, fast while a transfer is hot, back to idle after', () => {
+    const lone = side(new Net(0), null);
+    assert.equal(lone.link.sliceCycles(), Infinity);
+    const { net, A, B } = linkedPair(0);
+    assert.equal(A.link.sliceCycles(), Infinity);
+    B.io.writeByte(0xFF02, 0x80);
+    assert.equal(B.link.sliceCycles(), LINK_FAST_SLICE, 'arming makes it hot');
+    A.io.writeByte(0xFF02, 0x81);
+    assert.equal(A.link.sliceCycles(), LINK_FAST_SLICE);
+    run(net, [A, B], 8192, 4);
+    assert.equal(IF(A), 8);
+    assert.equal(A.link.sliceCycles(), LINK_FAST_SLICE, 'still hot right after');
+    run(net, [A, B], LINK_HOT_CYCLES + 8192, 4096);
+    assert.equal(A.link.sliceCycles(), Infinity);
+    assert.equal(B.link.sliceCycles(), Infinity);
+    // a master waiting for an unresponsive peer keeps polling
+    B.paused = true;
+    A.io.writeByte(0xFF02, 0x81);
+    run(net, [A], LINK_HOT_CYCLES + 100000, 4096);
+    assert.equal(A.link.sliceCycles(), LINK_FAST_SLICE, 'reply pending');
+});
+
+test('link: aux side channel - typed JSON messages reach the paired peer only; validated; not part of the byte protocol', () => {
+    const { net, A, B, ta } = linkedPair(3);
+    const got = [], other = [];
+    const off = B.link.onAux('ir', (p) => got.push(p));
+    B.link.onAux('other', (p) => other.push(p));
+    assert.equal(A.link.sendAux('ir', { on: true, t: 123 }), true);
+    A.link.sendAux('ir', 0); A.link.sendAux('other', 'x'); A.link.sendAux('nobody-listens', [1]);
+    assert.deepEqual(got, [], 'delivered with the network latency');
+    run(net, [A, B], 40000);
+    assert.deepEqual(got, [{ on: true, t: 123 }, 0]);
+    assert.deepEqual(other, ['x']);
+    off();
+    A.link.sendAux('ir', 1);
+    run(net, [A, B], 40000);
+    assert.equal(got.length, 2, 'unsubscribed');
+    // does not disturb transfers
+    B.io.writeByte(0xFF01, 0x44); B.io.writeByte(0xFF02, 0x80);
+    A.io.writeByte(0xFF01, 0x11); A.io.writeByte(0xFF02, 0x81);
+    A.link.sendAux('ir', 'during');
+    run(net, [A, B], 60000);
+    assert.equal(SB(A), 0x44); assert.equal(SB(B), 0x11);
+    // validation (sender side)
+    assert.throws(() => A.link.sendAux('BAD TYPE', 1), /Aux type/);
+    assert.throws(() => A.link.sendAux('ir', 'x'.repeat(AUX_MAX_JSON)), /larger/);
+    assert.throws(() => A.link.onAux('', () => {}), /Aux type/);
+    assert.throws(() => B.link.onAux('ir', null), /function/);
+    // receiver side: oversized or malformed aux from the wire is dropped, handlers that throw do not break the link
+    const errs = console.error; console.error = () => {};
+    B.link.onAux('boom', () => { throw new Error('x'); });
+    B.link.onAux('big', (p) => got.push(p));
+    try {
+        const m = (k, d) => ({ p: 'gbl', v: 1, from: A.link.id, t: 'aux', k, d });
+        B.link.receive(m('boom', 1)); B.link.receive(m('big', 'y'.repeat(AUX_MAX_JSON + 10))); B.link.receive(m(5, 1)); B.link.receive(m('ir'));
+        B.link.receive({ ...m('big', 1), from: 'stranger' });
+    } finally { console.error = errs; }
+    assert.equal(got.length, 2, 'nothing extra delivered');
+    // not connected: sendAux reports false
+    B.link.disconnect();
+    assert.equal(B.link.sendAux('ir', 1), false);
+    assert.equal(ta.sent.filter((m) => m.t === 'aux').length, 6);
+});
+
+test('link: user supplied ICE servers (STUN/TURN) are validated, normalised and passed to WebRTC; none by default', async () => {
+    assert.deepEqual(validateIceServers(undefined), []);
+    assert.deepEqual(validateIceServers([{ urls: ' stun:stun.example.org:3478 ', extra: 1 }]), [{ urls: 'stun:stun.example.org:3478' }]);
+    const turn = { urls: ['turn:turn.example.org:3478?transport=udp', 'turns:turn.example.org:5349'], username: 'u', credential: 'p' };
+    assert.deepEqual(validateIceServers([turn]), [turn]);
+    for (const bad of [
+        'stun:x', [null], [{}], [{ urls: [] }], [{ urls: 'http://x/y' }], [{ urls: 'turn:t.example:3478' }],
+        [{ urls: 'turn:t.example:3478', username: 'u' }], [{ urls: 'stun:a b' }], [{ urls: 'stun:x', username: 5 }],
+        [{ urls: 'stun:x', credential: '' }], Array.from({ length: 9 }, () => ({ urls: 'stun:x' })),
+        [{ urls: 'turn:x:1', username: 'u'.repeat(600), credential: 'p' }], [{ urls: ['stun:a', 'stun:b', 'stun:c', 'stun:d', 'stun:e'] }],
+    ]) assert.throws(() => validateIceServers(bad), Error, JSON.stringify(bad).slice(0, 60));
+    assert.deepEqual(rtcConfig('', [turn]), { iceServers: [turn] });
+    assert.deepEqual(rtcConfig(DEFAULT_STUN_URL, [turn]), { iceServers: [turn, { urls: DEFAULT_STUN_URL }] });
+
+    const link = new LinkPort();
+    assert.deepEqual(link.getIceServers(), []);
+    assert.deepEqual(link.rtcOptions({ stunUrl: '' }), { stunUrl: '', iceServers: [] });
+    assert.deepEqual(link.setIceServers([turn]), [turn]);
+    assert.throws(() => link.setIceServers([{ urls: 'bogus' }]));
+    assert.deepEqual(link.getIceServers(), [turn], 'a rejected list keeps the old one');
+    link.getIceServers()[0].urls.push('stun:mutated'); // copies: the stored list is safe
+    assert.deepEqual(link.getIceServers(), [turn]);
+    assert.deepEqual(new LinkPort({ iceServers: [{ urls: 'stun:a.example:1' }] }).getIceServers(), [{ urls: 'stun:a.example:1' }]);
+    assert.throws(() => new LinkPort({ iceServers: 'x' }));
+
+    const RTC = fakeRtc();
+    await createRtcHost(link.rtcOptions({ RTCPeerConnection: RTC }));
+    assert.deepEqual(RTC.instances[0].config, { iceServers: [turn] });
+    link.setIceServers([]);
+    const g = await createRtcHost(link.rtcOptions({ RTCPeerConnection: RTC }));
+    assert.deepEqual(RTC.instances[1].config, { iceServers: [] }, 'cleared: nothing is contacted');
+    g.transport.close();
 });
 
 // ---- front end (js/main.js LINK block) with the fake DOM; runs last: it installs globals ----

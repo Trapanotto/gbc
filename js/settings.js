@@ -157,8 +157,15 @@ export const DEFAULT_SETTINGS = {
     colorCorrection: 'cgb',   // CGB colours: 'raw' | 'cgb' | 'gba' (see COLOR_CORRECTION_MODES in ppu.js)
     dmgPalette: 'green',      // DMG shades: a key of DMG_PALETTES
     // ---- end SGB / colour ----
+    ppuAccuracy: 'accurate',  // 'accurate' (dot-exact PPU) | 'fast' (see ppu.accuracy)
+    sgbDefaultBorder: 'off',  // 'off' | 'sgb-games' | 'always' (see sgb.setDefaultBorder)
+    rumble: true,             // vibrate the gamepad / phone for rumble cartridges
+    gbaMode: false,           // CGB games see the register hand-over of a Game Boy Advance (cpu.gbaMode)
     bindings: null,
 };
+
+export const PPU_ACCURACY_MODES = ['accurate', 'fast'];
+export const SGB_DEFAULT_BORDER_MODES = ['off', 'sgb-games', 'always'];
 
 // ---- SGB / colour: DMG palettes (shade 0 = lightest .. 3 = darkest), set via ppu.setDmgColors ----
 export const DMG_PALETTES = {
@@ -196,6 +203,9 @@ export class Settings {
             for (const k of ['sgb', 'sgbBorder']) if (typeof data[k] === 'boolean') v[k] = data[k];
             if (Object.prototype.hasOwnProperty.call(COLOR_CORRECTION_LABELS, data.colorCorrection)) v.colorCorrection = data.colorCorrection;
             if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, data.dmgPalette)) v.dmgPalette = data.dmgPalette;
+            if (PPU_ACCURACY_MODES.includes(data.ppuAccuracy)) v.ppuAccuracy = data.ppuAccuracy;
+            if (SGB_DEFAULT_BORDER_MODES.includes(data.sgbDefaultBorder)) v.sgbDefaultBorder = data.sgbDefaultBorder;
+            for (const k of ['rumble', 'gbaMode']) if (typeof data[k] === 'boolean') v[k] = data[k];
         }
         this.values = v;
         this.bindings.set(data && data.bindings);

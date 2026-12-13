@@ -688,3 +688,8 @@ test('TIMA reload M-cycle: a TIMA write there is ignored, a TMA write also lands
         assert.equal(io.readByte(0xFF05), 0x55);
     }
 });
+
+test('timer registers have no CPU write phase (SameBoy cycle_write conflict maps have no FF04-FF07 entry)', () => {
+    const { io } = mk();
+    for (const a of [0xFF04, 0xFF05, 0xFF06, 0xFF07]) assert.equal(io.writePhase(a), 0);
+});

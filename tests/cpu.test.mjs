@@ -857,3 +857,26 @@ test('reset(): DMG, CGB-mode cart and DMG cart on CGB hardware', () => {
     assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0x80, 0, 0, 0x00, 0x08, 0x00, 0x7C]);
     console.log = log;
 });
+
+test('gbaMode: the AGB boot ROM hand-over (B one more, flags of that INC B), kept across reset, in states', () => {
+    const log = console.log; console.log = () => {};
+    const { cpu } = mk();
+    assert.equal(cpu.gbaMode, false, 'off by default');
+    cpu.gbaMode = true;
+    cpu.reset(true);
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0x00, 0x01, 0, 0xFF, 0x56, 0x00, 0x0D]);
+    cpu.reset(true, false); // DMG cartridge: compatibility mode
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0x00, 0x01, 0, 0x00, 0x08, 0x00, 0x7C]);
+    cpu.reset(false); // no effect on DMG hardware
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c], [0x01, 0xB0, 0x00, 0x13]);
+    assert.equal(cpu.gbaMode, true, 'a hardware setting: reset() keeps it');
+    const s = cpu.save();
+    assert.equal(s.gbaMode, true);
+    const { cpu: c2 } = mk();
+    c2.load(s);
+    assert.equal(c2.gbaMode, true);
+    delete s.gbaMode; // older state
+    c2.load(s);
+    assert.equal(c2.gbaMode, false);
+    console.log = log;
+});

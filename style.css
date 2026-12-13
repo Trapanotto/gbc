@@ -1120,3 +1120,102 @@ button {
     color: var(--accent-color);
 }
 /* ---- end LINK ---- */
+
+/* ---- Hardware, ICE servers, printer ---- */
+.link-sub {
+    font-family: 'Press Start 2P', monospace;
+    font-weight: normal;
+    font-size: 0.6rem;
+    color: #888;
+    margin: 6px 0 0;
+}
+
+.ice-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ice-form .sys-btn {
+    align-self: flex-start;
+}
+
+.printer-scroll {
+    max-height: 50vh;
+    overflow-y: auto;
+    margin-bottom: 10px;
+    background: #111;
+    border: 2px solid #333;
+    border-radius: 6px;
+}
+
+.printer-paper {
+    display: block;
+    width: 100%;
+    max-width: 320px;
+    height: auto;
+    margin: 0 auto;
+    background: #fff;
+    image-rendering: pixelated;
+}
+
+#menu-dialog textarea,
+#menu-dialog select,
+#menu-dialog input[type="text"],
+#menu-dialog input[type="password"] {
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+/* Phones (360-414 px wide): the touch bar wraps into rows of three equal buttons instead of
+   overflowing, and the menu's rows may wrap. These rules come last so they win over the
+   earlier 600 px blocks. */
+@media (max-width: 600px) {
+    .mobile-savestate-controls {
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 0 8px;
+        box-sizing: border-box;
+        margin-bottom: 18px;
+    }
+
+    .sys-btn-mobile-state {
+        flex: 1 1 calc((100% - 16px) / 3);
+        width: auto;
+        max-width: none;
+        min-width: 0;
+        min-height: 36px;
+    }
+
+    #menu-dialog {
+        padding: 12px;
+    }
+
+    .opt-row {
+        flex-wrap: wrap;
+    }
+
+    .opt-label {
+        flex: 1 1 100%;
+    }
+
+    .opt-row .sys-btn,
+    .opt-row .file-btn {
+        min-height: 36px;
+    }
+
+    .opt-row input[type="range"] {
+        flex: 1 1 40%;
+        min-width: 0;
+    }
+
+    .ice-form .sys-btn,
+    .link-panel > .sys-btn {
+        align-self: stretch;
+    }
+
+    .printer-scroll {
+        max-height: 40vh;
+    }
+}
+/* ---- end Hardware, ICE servers, printer ---- */

@@ -107,9 +107,14 @@ export class CheatSet {
     return value;
   }
 
+  // Applies the enabled GameShark codes. `write(addr, value, bank)` is called per code with the
+  // code's bank byte as the third argument (older two-argument callbacks simply ignore it).
+  // The MMU honours it in mmu.cheatWrite(addr, value, bank), without touching the game's own
+  // banking state: for A000-BFFF the bank byte selects the external RAM bank, for D000-DFFF
+  // the CGB WRAM bank (its low 3 bits, 0 meaning 1); other addresses ignore it.
   applyRam(write) {
     for (const entry of this.list) {
-      if (entry.type === 'gs' && entry.enabled) write(entry.addr, entry.value);
+      if (entry.type === 'gs' && entry.enabled) write(entry.addr, entry.value, entry.bank);
     }
   }
 

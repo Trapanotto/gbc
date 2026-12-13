@@ -16,6 +16,10 @@ import { DMG_PALETTES, COLOR_CORRECTION_LABELS } from './settings.js';
 import { Debugger, DebuggerUI } from './debugger.js';
 // LINK
 import { LinkPort, BroadcastTransport, createRtcHost, createRtcGuest, DEFAULT_STUN_URL } from './link.js';
+// PRINTER
+import { GBPrinter, pageToRGBA } from './printer.js';
+// Hardware options (PPU accuracy, SGB default border)
+import { PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES } from './settings.js';
 
 const SLOT_COUNT = 4;
 const THUMB_W = 80;
@@ -25,7 +29,12 @@ const REWIND_MAX_SNAPSHOTS = 600; // ~40 s of history
 const REWIND_EVERY = 2;          // one snapshot restored per 2 display frames: ~2x real time backwards
 const FRAME_SECONDS = 70224 / 4194304;
 const CHEAT_ROWS = 10;           // rows in the CHEATS list (index.html)
-const IGNORED_BIND_KEYS = new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
+const ICE_ROWS = 4;              // rows in the ICE server list (index.html)
+const BOOT_ROM_KEY = 'bootrom:user'; // IndexedDB key of the user's boot ROM (never shipped, never fetched)
+const PRINTER_STRIPS = 8;        // strips kept on the printer paper
+const PRINTER_GAP = 8;           // blank pixels between two strips on the paper
+const RUMBLE_PULSE_MS = 250;     // length of one vibration effect; renewed while the motor stays on
+const IGNORED_BIND_KEYS =new Set(['Control', 'Alt', 'Meta', 'AltGraph', 'OS', 'ContextMenu', 'CapsLock', 'Tab', 'Escape']);
 
 const $ = (id) => document.getElementById(id);
 
@@ -61,7 +70,14 @@ class Gameboy {
         // Genie patch is enabled, so a game without them reads ROM exactly as before.
         this.cheats = new CheatSet();
         this.cheatRam = false;  // an enabled GameShark code exists: written once per frame
-        this.cheatWrite = (a, v) => this.mmu.writeByte(a, v);
+        this.cheatWrite = (a, v, b) => this.mmu.cheatWrite(a, v, b); // b: the code's RAM bank
+
+        // The SGB mutes the Game Boy sound (SOUND command); the user's own mute is separate
+        this.sgbMuted = false;
+        this.sgb.onMute((muted) => { this.sgbMuted = !!muted; this.applyVolume(); });
+        // Rumble cartridges and the infrared port (js/mmu.js host hooks; set once, kept across ROMs)
+        this.mmu.onRumble((on) => this.rumbleChanged(on));
+        this.mmu.irOut((on) => this.irOutChanged(on));
 
         // Persisted preferences and input bindings (shared with the IO key / gamepad mapping)
         this.settings = new Settings();
@@ -93,12 +109,24 @@ class Gameboy {
         this.frameCount = 0;
         this.lastFpsTime = 0;
 
+        // Frame loop slicing (see loop()): a pending continuation is identified by runToken
+        this.runToken = 0;
+        this.job = null;
+        this.yieldChan = null;
+        this.yieldFn = null;
+        this.accuracyDirty = true; // the PPU accuracy setting is applied between frames
+        this.rumbleActive = false;
+        this.rumbleLast = 0;
+        this.padCount = 1;
+
         this.bindUI();
         this.bindExtraUI();
         this.bindVideoUI(); // SGB / colour
+        this.hardwareInit(); // boot ROM, rumble, extra gamepads (before applySettings: it syncs their UI)
         this.applySettings();
         this.dbgInit(); // DEBUGGER
         this.linkInit(); // LINK
+        this.printerInit(); // PRINTER
     }
 
     bindUI() {
@@ -223,6 +251,8 @@ class Gameboy {
     // Starts the frame loop. Cancels any pending frame first so there is never more than one loop.
     start() {
         if (this.frameId !== null) cancelAnimationFrame(this.frameId);
+        this.runToken++;          // drops a frame continuation still waiting for its slice
+        this.job = null;
         this.running = true;
         this.lastTime = 0;
         this.cycleDebt = 0;
@@ -232,11 +262,15 @@ class Gameboy {
         const btnPause = document.getElementById('btn-pause');
         if (btnPause) btnPause.textContent = "PAUSE";
         this.frameId = requestAnimationFrame((t) => this.loop(t));
+        if (this.mmu.rumbleOn) this.rumbleChanged(true); // the motor was on when we paused
     }
 
     // Stops the frame loop and saves battery RAM.
     stop() {
         this.running = false;
+        this.runToken++;
+        this.job = null;
+        this.rumbleSilence();
         this.flushBatteryRam();
         if (typeof this.apu.flush === 'function') this.apu.flush();
         if (this.frameId !== null) cancelAnimationFrame(this.frameId);
@@ -474,6 +508,7 @@ class Gameboy {
             const arrayBuffer = await response.arrayBuffer();
             const romData = new Uint8Array(arrayBuffer);
 
+            await this.bootRomReady; // the stored boot ROM (if any) is installed before the game starts
             this.bootRom(romData, url.split('/').pop() || "unknown_rom");
             console.log("Loaded ROM from URL:", url);
         } catch (e) {
@@ -490,6 +525,7 @@ class Gameboy {
         try {
             const arrayBuffer = await file.arrayBuffer();
             const romData = new Uint8Array(arrayBuffer);
+            await this.bootRomReady;
             this.bootRom(romData, file.name);
             this.rememberRom(file.name, romData); // only files the user picked / dropped
         } catch (e) {
@@ -534,10 +570,15 @@ class Gameboy {
         this.cancelRewind();
         this.rewindBuf.clear();
         this.rewindFrames = 0;
-        this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode);
-        this.ppu.reset();
-        this.apu.reset();
-        this.io.reset();
+        // A boot ROM the user supplied: map it and put the MMU in power-on state, then the machine
+        // starts at PC=0 instead of the post-boot hand-over (cold = true). The flag goes along as the
+        // third argument of cpu.reset and the first of the others (they ignore it until they use it).
+        const cold = this.romLoaded && !!this.mmu.startBoot();
+        this.cpu.gbaMode = !!this.settings.get('gbaMode');
+        this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode, cold);
+        this.ppu.reset(cold);
+        this.apu.reset(cold);
+        this.io.reset(cold);
         if (this.romLoaded) this.start();
     }
 
@@ -741,6 +782,7 @@ class Gameboy {
 
     restoreState(state) {
         this.cpu.load(state.cpu);
+        this.cpu.gbaMode = !!this.settings.get('gbaMode'); // a hardware choice of the user, not of the state
         this.mmu.load(state.mmu);
         // SGB / colour: before the PPU (it decides where the PPU's line pixels go); absent in
         // older states -> SGB defaults
@@ -1082,24 +1124,26 @@ class Gameboy {
         if (el) el.textContent = text;
     }
 
-    // Cartridge RAM as a raw .sav (what other emulators use). The clock of MBC3 carts is not
-    // included: the stored layout (js/mmu.js exportBatteryRam trailer) is not the common one.
+    // Battery save as a .sav in the layout other emulators share (mmu.exportSave): cartridge RAM,
+    // plus the clock of MBC3 carts (48 byte trailer) and the extra data of MBC6 / TAMA5 / HuC-3.
     exportSav() {
         const mmu = this.mmu;
         if (!this.romLoaded) { this.savMessage('No game loaded'); return false; }
-        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        const data = mmu.hasBattery ? mmu.exportSave() : null;
+        if (!data) { this.savMessage('This game has no battery save'); return false; }
         const name = String(this.romName).replace(/\.[^.]*$/, '') + '.sav';
-        this.downloadBlob(new Blob([mmu.eram.slice()], { type: 'application/octet-stream' }), name);
-        this.savMessage('Saved ' + name + ' (' + mmu.eram.length + ' bytes' + (mmu.hasRtc ? ', no clock' : '') + ')');
+        this.downloadBlob(new Blob([data], { type: 'application/octet-stream' }), name);
+        this.savMessage('Saved ' + name + ' (' + data.length + ' bytes' + (mmu.hasRtc ? ', with clock' : '') + ')');
         return true;
     }
 
-    // Loads a .sav into the running game: size check, store like battery RAM, reset the game.
+    // Loads a .sav into the running game (mmu.importSave checks the size and the clock trailer),
+    // stores it like battery RAM and resets the game.
     async importSav(file) {
         if (!file) return false;
         const mmu = this.mmu;
         if (!this.romLoaded) { this.savMessage('Load a game first'); return false; }
-        if (!mmu.hasBattery || !mmu.eram || mmu.eram.length === 0) { this.savMessage('This game has no battery save'); return false; }
+        if (!mmu.hasBattery) { this.savMessage('This game has no battery save'); return false; }
         let bytes;
         try {
             bytes = new Uint8Array(await file.arrayBuffer());
@@ -1107,16 +1151,8 @@ class Gameboy {
             this.savMessage('Could not read ' + file.name);
             return false;
         }
-        const size = mmu.eram.length;
-        // exactly the RAM; MBC3 saves may carry a clock block (ignored, except our own 13 bytes)
-        const extra = bytes.length - size;
-        const ok = extra === 0 || (mmu.hasRtc && (extra === 13 || extra === 44 || extra === 48));
-        if (!ok) {
-            this.savMessage('Wrong save size: ' + bytes.length + ' bytes, expected ' + size);
-            return false;
-        }
-        mmu.importBatteryRam(extra === 13 ? bytes : bytes.subarray(0, size));
-        mmu.ramDirty = true;
+        const r = mmu.importSave(bytes);
+        if (!r || !r.ok) { this.savMessage((r && r.reason) || 'Not a valid save file'); return false; }
         this.flushBatteryRam();  // persist like battery RAM today
         this.reset();            // the game starts from its boot code and reads the new save
         if (this.menuOpen) { // keep the menu's pause
@@ -1125,7 +1161,7 @@ class Gameboy {
             const bp = $('btn-pause');
             if (bp) bp.textContent = 'RESUME';
         }
-        this.savMessage('Save loaded: ' + file.name);
+        this.savMessage('Save loaded: ' + file.name + (r.rtc ? ' (with clock)' : ''));
         return true;
     }
 
@@ -1200,7 +1236,8 @@ class Gameboy {
 
     applyVolume() {
         const s = this.settings;
-        const v = (s.get('muted') || this.rewinding) ? 0 : s.get('volume'); // silent while going backwards
+        // silent while going backwards, and while the SGB asks for silence (its SOUND command)
+        const v = (s.get('muted') || this.sgbMuted || this.rewinding) ? 0 : s.get('volume');
         // the APU's own master gain is 0.5 at full volume
         if (typeof this.apu.setMasterVolume === 'function') this.apu.setMasterVolume(v * 0.5);
     }
@@ -1291,6 +1328,30 @@ class Gameboy {
             if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, v)) this.settings.set('dmgPalette', v);
             this.applyVideoSettings();
         });
+        on('opt-sgb-default-border', 'change', () => {
+            const v = $('opt-sgb-default-border').value;
+            if (SGB_DEFAULT_BORDER_MODES.includes(v)) this.settings.set('sgbDefaultBorder', v);
+            this.applyVideoSettings();
+        });
+        on('opt-ppu-accuracy', 'change', () => {
+            const v = $('opt-ppu-accuracy').value;
+            if (PPU_ACCURACY_MODES.includes(v)) this.settings.set('ppuAccuracy', v);
+            this.applyVideoSettings();
+        });
+        on('opt-gba-mode', 'change', () => {
+            this.settings.set('gbaMode', !!$('opt-gba-mode').checked);
+            this.applyVideoSettings();
+        });
+    }
+
+    // The PPU renderer is switched between frames: at the top of loop() while the game runs (a
+    // frame never changes renderer half way), at once while it is paused or not started.
+    applyAccuracy(fromLoop) {
+        const want = this.settings.get('ppuAccuracy');
+        if (want === this.ppu.accuracy) { this.accuracyDirty = false; return; }
+        if (!fromLoop && this.running) { this.accuracyDirty = true; return; }
+        this.ppu.accuracy = want;
+        this.accuracyDirty = false;
     }
 
     // Pushes the video settings into the PPU / SGB and redraws the current picture.
@@ -1301,6 +1362,9 @@ class Gameboy {
         this.ppu.setDmgColors(pal.colors);
         this.sgb.setEnabled(s.get('sgb'));
         this.sgb.setShowBorder(s.get('sgbBorder'));
+        this.sgb.setDefaultBorder(s.get('sgbDefaultBorder'));
+        this.cpu.gbaMode = !!s.get('gbaMode'); // read by the next reset
+        this.applyAccuracy(false);
         this.updateScreenSize();
         this.syncVideoUI();
         if (this.romLoaded && !this.running) this.ppu.renderFrame(); // paused: show the change
@@ -1328,6 +1392,10 @@ class Gameboy {
         chk('opt-sgb-border', s.get('sgbBorder'));
         val('opt-color-correction', s.get('colorCorrection'));
         val('opt-dmg-palette', s.get('dmgPalette'));
+        val('opt-sgb-default-border', s.get('sgbDefaultBorder'));
+        val('opt-ppu-accuracy', s.get('ppuAccuracy'));
+        chk('opt-gba-mode', s.get('gbaMode'));
+        chk('opt-rumble', s.get('rumble'));
     }
     // ---- end SGB / colour ---------------------------------------------------------
 
@@ -1520,6 +1588,7 @@ class Gameboy {
         try { bytes = await this.recents.get(entry.name); } catch (e) { bytes = null; }
         if (!bytes) { this.setStatus('Could not read ' + entry.name); await this.renderRecents(); return false; }
         this.closeMenu();
+        await this.bootRomReady;
         this.bootRom(bytes, entry.name);
         this.recents.touch(entry.name).catch(() => {});
         return true;
@@ -1674,8 +1743,12 @@ class Gameboy {
         this.linkBusy = false;
         this.linkWasConnected = false;
         this.linkPrefs = this.linkLoadPrefs();
+        // Infrared: the partner's LED state is our sensor input while the cable is connected
+        this.link.onAux('ir', (v) => this.mmu.irIn(v === 1 || v === true));
+        this.iceLoad();
         this.linkBindUI();
         this.linkSyncUI();
+        this.iceRender();
         this.linkStatusChanged(this.link.state);
         if (typeof window !== 'undefined' && window.addEventListener) {
             window.addEventListener('pagehide', () => this.link.disconnect());
@@ -1747,13 +1820,94 @@ class Gameboy {
         on('link-offer-copy', 'click', () => this.linkCopy('link-offer-out', 'link-offer-copy'));
         on('link-answer-copy', 'click', () => this.linkCopy('link-answer-out', 'link-answer-copy'));
         on('link-disconnect', 'click', () => this.linkDisconnect());
+        on('link-ice-add', 'click', () => this.iceAdd());
+        for (const id of ['link-ice-url', 'link-ice-user', 'link-ice-cred']) {
+            on(id, 'keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.iceAdd(); } });
+        }
+        for (let i = 1; i <= ICE_ROWS; i++) on('link-ice-' + i + '-del', 'click', () => this.iceRemove(i - 1));
     }
 
     // Plugs a transport into the link port (replacing any previous one).
     linkUse(transport) {
+        if (this.printer) { // the printer sits in the same port
+            this.printerDisconnect();
+            this.setStatus('Printer disconnected: the link cable uses the same port');
+        }
         if (this.turboMode) this.toggleTurbo();
         this.cancelRewind();
         this.link.connect(transport);
+    }
+
+    // ---- Custom ICE servers (WebRTC): STUN / TURN entries the user adds; stored in this browser ----
+    // Nothing is contacted unless an entry is added here or the STUN box above is ticked.
+
+    iceLoad() {
+        let list = [];
+        try { list = JSON.parse(localStorage.getItem('gb_link_ice') || '[]'); } catch (e) { list = []; }
+        try { this.link.setIceServers(Array.isArray(list) ? list.slice(0, ICE_ROWS) : []); } catch (e) { this.link.setIceServers([]); }
+    }
+
+    iceSave() {
+        try {
+            const list = this.link.getIceServers();
+            if (list.length) localStorage.setItem('gb_link_ice', JSON.stringify(list));
+            else localStorage.removeItem('gb_link_ice');
+        } catch (e) { this.iceError('Not saved (storage full?)'); }
+    }
+
+    iceError(text) {
+        const el = $('link-ice-error');
+        if (el) el.textContent = text;
+    }
+
+    iceAdd() {
+        const val = (id) => ($(id) ? String($(id).value || '').trim() : '');
+        const url = val('link-ice-url'), user = val('link-ice-user'), cred = val('link-ice-cred');
+        const list = this.link.getIceServers();
+        if (!url) { this.iceError('Enter a server URL (stun:host:port or turn:host:port).'); return false; }
+        if (list.length >= ICE_ROWS) { this.iceError('Too many servers (max ' + ICE_ROWS + ').'); return false; }
+        const entry = { urls: url };
+        if (user) entry.username = user;
+        if (cred) entry.credential = cred;
+        try {
+            this.link.setIceServers([...list, entry]); // validates; on an error the old list stays
+        } catch (e) {
+            this.iceError(e && e.message ? e.message : String(e));
+            return false;
+        }
+        this.iceError('');
+        for (const id of ['link-ice-url', 'link-ice-user', 'link-ice-cred']) if ($(id)) $(id).value = '';
+        this.iceSave();
+        this.iceRender();
+        return true;
+    }
+
+    iceRemove(i) {
+        const list = this.link.getIceServers();
+        if (i < 0 || i >= list.length) return;
+        list.splice(i, 1);
+        try { this.link.setIceServers(list); } catch (e) { return; }
+        this.iceError('');
+        this.iceSave();
+        this.iceRender();
+    }
+
+    iceRender() {
+        const list = this.link.getIceServers();
+        for (let i = 1; i <= ICE_ROWS; i++) {
+            const row = $('link-ice-' + i + '-row');
+            if (!row) continue;
+            const e = list[i - 1];
+            row.style.display = e ? 'flex' : 'none';
+            if (!e) continue;
+            const text = $('link-ice-' + i + '-text');
+            const urls = Array.isArray(e.urls) ? e.urls.join(', ') : e.urls;
+            if (text) text.textContent = urls + (e.username ? ' (user ' + e.username + ')' : '');
+            const del = $('link-ice-' + i + '-del');
+            if (del && del.setAttribute) del.setAttribute('aria-label', 'Remove ICE server ' + urls);
+        }
+        const none = $('link-ice-empty');
+        if (none) none.style.display = list.length ? 'none' : 'block';
     }
 
     linkConnectLocal() {
@@ -1781,7 +1935,7 @@ class Gameboy {
         if (out) out.value = '';
         this.linkMessage('Creating the offer code...');
         try {
-            const h = await createRtcHost({ stunUrl: this.linkStunUrl() });
+            const h = await createRtcHost(this.link.rtcOptions({ stunUrl: this.linkStunUrl() }));
             this.linkHostSession = h;
             this.linkUse(h.transport);
             if (out) out.value = h.offer;
@@ -1813,7 +1967,7 @@ class Gameboy {
         if (out) out.value = '';
         this.linkMessage('Creating the answer code...');
         try {
-            const g = await createRtcGuest(code, { stunUrl: this.linkStunUrl() });
+            const g = await createRtcGuest(code, this.link.rtcOptions({ stunUrl: this.linkStunUrl() }));
             this.linkUse(g.transport);
             if (out) out.value = g.answer;
             this.linkMessage('Send the answer code back to the host.');
@@ -1873,14 +2027,306 @@ class Gameboy {
             if (this.turboMode) this.toggleTurbo();
             this.linkHostSession = null;
             this.linkMessage('');
-            if (!this.linkWasConnected) this.setStatus('Link cable connected');
-            this.linkWasConnected = true;
-        } else if (this.linkWasConnected) {
-            this.linkWasConnected = false;
-            this.setStatus('Link cable disconnected');
+            if (!this.linkWasConnected) {
+                this.setStatus('Link cable connected');
+                this.linkWasConnected = true;
+                this.irOutChanged(!!this.mmu.irLedOut); // tell the partner where our IR LED stands
+            }
+        } else {
+            this.mmu.irIn(false); // no partner: no light
+            if (this.linkWasConnected) {
+                this.linkWasConnected = false;
+                this.setStatus('Link cable disconnected');
+            }
         }
     }
+
+    // The emulated IR LED (CGB port / HuC cartridges) changed: the partner's sensor sees it.
+    irOutChanged(on) {
+        const link = this.link;
+        if (!link || !link.connected) return;
+        try { link.sendAux('ir', on ? 1 : 0); } catch (e) { console.warn('IR not sent:', e); }
+    }
     // ==== /LINK ================================================================================
+
+    // ==== Hardware extras: rumble, SGB pads 2-4, user boot ROM ====================================
+
+    hardwareInit() {
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        on('opt-rumble', 'change', () => {
+            this.settings.set('rumble', !!$('opt-rumble').checked);
+            if (!this.settings.get('rumble')) this.rumbleSilence();
+            else if (this.mmu.rumbleOn) this.rumbleChanged(true);
+        });
+        on('bootrom-file', 'change', async (e) => {
+            const input = e.target;
+            const file = input && input.files && input.files[0];
+            await this.loadUserBootRom(file);
+            if (input) input.value = ''; // the same file can be chosen again
+        });
+        on('bootrom-clear', 'click', () => this.clearUserBootRom());
+        if (typeof window !== 'undefined' && window.addEventListener) {
+            window.addEventListener('gamepadconnected', () => this.updatePads());
+            window.addEventListener('gamepaddisconnected', () => this.updatePads());
+        }
+        this.sgb.onPlayersChange(() => this.updatePads());
+        this.updatePads();
+        this.userBootRom = null;     // { name, kind, size, stored } while a boot ROM is installed
+        this.bootRomMessage = '';
+        this.bootRomReady = this.restoreUserBootRom();
+    }
+
+    // ---- Rumble: Gamepad vibration (dual-rumble) and navigator.vibrate on phones ----------------
+    // The motor of a rumble cartridge is on or off; a vibration effect has a length, so it is
+    // renewed from the frame loop while the motor stays on.
+
+    rumbleChanged(on) {
+        if (!on || !this.settings.get('rumble')) { this.rumbleSilence(); return; }
+        this.rumbleActive = true;
+        this.rumblePulse(performance.now());
+    }
+
+    rumblePulse(now) {
+        this.rumbleLast = now;
+        const pad = this.connectedPads()[0];
+        const act = pad && pad.vibrationActuator;
+        if (act && typeof act.playEffect === 'function') {
+            try {
+                const p = act.playEffect('dual-rumble', { startDelay: 0, duration: RUMBLE_PULSE_MS, weakMagnitude: 0.5, strongMagnitude: 1 });
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+            } catch (e) { /* this pad cannot rumble */ }
+        }
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(RUMBLE_PULSE_MS); } catch (e) { /* not allowed (no user gesture yet) */ }
+        }
+    }
+
+    rumbleSilence() {
+        if (!this.rumbleActive) return;
+        this.rumbleActive = false;
+        const pad = this.connectedPads()[0];
+        const act = pad && pad.vibrationActuator;
+        if (act && typeof act.reset === 'function') {
+            try { const p = act.reset(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (e) { /* ignore */ }
+        }
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(0); } catch (e) { /* ignore */ }
+        }
+    }
+
+    // ---- Gamepads for the Super Game Boy's players 2-4 -------------------------------------------
+    // Player 1 is the joypad of the IO (keys, touch, the pad io.pollGamepad picks); the pads after
+    // it are players 2-4 of an SGB game that asked for several players (MLT_REQ).
+
+    // Connected gamepads, player 1's pad first (io.pollGamepad: the first one with the standard mapping).
+    connectedPads() {
+        const list = typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function' ? navigator.getGamepads() : null;
+        const pads = [];
+        if (list) for (let i = 0; i < list.length; i++) if (list[i] && list[i].connected !== false) pads.push(list[i]);
+        const k = pads.findIndex((p) => p.mapping === 'standard');
+        if (k > 0) pads.unshift(pads.splice(k, 1)[0]);
+        return pads;
+    }
+
+    padButtons(pad) {
+        const b = this.settings.bindings, bt = pad.buttons, ax = pad.axes;
+        const x = ax && ax.length > 0 ? ax[0] : 0;
+        const y = ax && ax.length > 1 ? ax[1] : 0;
+        return {
+            right: b.padPressed('right', bt) || x > 0.5, left: b.padPressed('left', bt) || x < -0.5,
+            up: b.padPressed('up', bt) || y < -0.5, down: b.padPressed('down', bt) || y > 0.5,
+            a: b.padPressed('a', bt), b: b.padPressed('b', bt),
+            select: b.padPressed('select', bt), start: b.padPressed('start', bt),
+        };
+    }
+
+    updatePads() {
+        const pads = this.connectedPads();
+        const n = Math.max(1, Math.min(4, pads.length));
+        if (n !== this.padCount || !this.padsKnown) { this.padCount = n; this.padsKnown = true; this.sgb.setPlayers(n); }
+        if (this.sgb.players > 1) {
+            for (let i = 1; i < 4; i++) this.sgb.setPlayerInput(i, i < pads.length ? this.padButtons(pads[i]) : {});
+        }
+    }
+
+    // ---- Boot ROM: a file the user supplies, kept in IndexedDB (never bundled, never fetched) -------
+
+    async restoreUserBootRom() {
+        try {
+            const rec = await this.stateStore.get(BOOT_ROM_KEY);
+            if (rec && rec.bytes) {
+                const bytes = new Uint8Array(rec.bytes);
+                const r = this.mmu.loadBootRom(bytes);
+                if (r.ok) this.userBootRom = { name: String(rec.name || 'boot ROM'), kind: r.kind, size: bytes.length, stored: true };
+            }
+        } catch (e) { /* no IndexedDB: no stored boot ROM */ }
+        this.syncBootRomUI();
+    }
+
+    async loadUserBootRom(file) {
+        if (!file) return false;
+        let bytes;
+        try {
+            bytes = new Uint8Array(await file.arrayBuffer());
+        } catch (e) {
+            this.bootRomMessage = 'Could not read ' + file.name;
+            this.syncBootRomUI();
+            return false;
+        }
+        const r = this.mmu.loadBootRom(bytes);
+        if (!r.ok) {
+            this.bootRomMessage = r.reason || 'Not a boot ROM';
+            this.syncBootRomUI();
+            return false;
+        }
+        let stored = true;
+        try {
+            await this.stateStore.set(BOOT_ROM_KEY, { name: String(file.name).slice(0, 80), bytes: bytes.slice(), savedAt: Date.now() });
+        } catch (e) { stored = false; }
+        this.userBootRom = { name: String(file.name).slice(0, 80), kind: r.kind, size: bytes.length, stored };
+        this.bootRomMessage = stored ? '' : 'Could not store it in this browser: it is used until the page is closed.';
+        this.syncBootRomUI();
+        return true;
+    }
+
+    async clearUserBootRom() {
+        this.mmu.loadBootRom(null);
+        this.userBootRom = null;
+        this.bootRomMessage = '';
+        try { await this.stateStore.delete(BOOT_ROM_KEY); } catch (e) { /* nothing stored */ }
+        this.syncBootRomUI();
+        return true;
+    }
+
+    syncBootRomUI() {
+        const el = $('bootrom-status');
+        const b = this.userBootRom;
+        if (el) {
+            el.textContent = (b
+                ? 'Boot ROM: ' + (b.kind === 'cgb' ? 'CGB' : 'DMG') + ', ' + b.size + ' bytes (' + b.name + '). Used when a game is loaded or reset.'
+                : 'Boot ROM: none (games start right after the boot logo).') + (this.bootRomMessage ? ' ' + this.bootRomMessage : '');
+        }
+        const clear = $('bootrom-clear');
+        if (clear) clear.disabled = !b;
+    }
+
+    // ==== /Hardware extras =====================================================================
+
+    // ==== PRINTER: Game Boy Printer on the serial port (js/printer.js) ===============================
+    // The printer replaces the link cable in the port: connecting one disconnects the other.
+    // The paper shows the strips printed so far, one below the other.
+
+    printerInit() {
+        this.printer = null;
+        this.printerStrips = [];   // [{ id, page }], oldest first
+        const on = (id, type, fn) => { const el = $(id); if (el) el.addEventListener(type, fn); };
+        on('btn-printer', 'click', () => this.openMenu('sec-printer'));
+        on('printer-connect', 'click', () => this.printerConnect());
+        on('printer-disconnect', 'click', () => this.printerDisconnect());
+        on('printer-save', 'click', () => this.printerSave());
+        on('printer-clear', 'click', () => this.printerClear());
+        this.printerDraw();
+        this.printerSyncUI();
+    }
+
+    printerMessage(text) {
+        const el = $('printer-message');
+        if (el) el.textContent = text;
+    }
+
+    printerConnect() {
+        if (this.printer) return true;
+        let note = '';
+        if (this.linkActive()) {
+            this.linkDisconnect();
+            note = 'Link cable disconnected: the printer uses the same port. ';
+        }
+        const p = new GBPrinter();
+        p.onPage((page) => this.printerPage(page));
+        p.attachIO(this.io);
+        this.printer = p;
+        this.printerSyncUI();
+        this.printerMessage(note + 'Printer connected. Print from the game.');
+        this.setStatus(note + 'Printer connected');
+        return true;
+    }
+
+    printerDisconnect() {
+        const p = this.printer;
+        if (!p) return false;
+        p.detachIO();
+        this.printer = null;
+        this.printerSyncUI();
+        this.printerMessage('Printer disconnected.');
+        this.setStatus('Printer disconnected');
+        return true;
+    }
+
+    printerPage(page) {
+        const i = this.printerStrips.findIndex((s) => s.id === page.strip);
+        if (i >= 0) this.printerStrips[i] = { id: page.strip, page }; // the same strip grew: redraw it
+        else {
+            this.printerStrips.push({ id: page.strip, page });
+            if (this.printerStrips.length > PRINTER_STRIPS) this.printerStrips.shift();
+        }
+        this.printerDraw();
+        this.printerMessage('Strip ' + page.strip + ': ' + page.height + ' lines' + (page.final ? '' : ' (the next print may continue it)'));
+    }
+
+    printerDraw() {
+        const canvas = $('printer-canvas');
+        const strips = this.printerStrips;
+        if (!canvas) return;
+        let h = 0;
+        for (const s of strips) h += s.page.height + (h ? PRINTER_GAP : 0);
+        canvas.width = 160;
+        canvas.height = Math.max(1, h); // resizing clears the canvas
+        const ctx = canvas.getContext ? canvas.getContext('2d') : null;
+        if (canvas.style) canvas.style.display = strips.length ? 'block' : 'none';
+        const none = $('printer-empty');
+        if (none) none.style.display = strips.length ? 'none' : 'block';
+        if (!ctx) return;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, 160, canvas.height);
+        let y = 0;
+        for (const s of strips) {
+            const img = new ImageData(s.page.width, s.page.height);
+            img.data.set(pageToRGBA(s.page));
+            ctx.putImageData(img, 0, y);
+            y += s.page.height + PRINTER_GAP;
+        }
+    }
+
+    printerSave() {
+        const canvas = $('printer-canvas');
+        if (!this.printerStrips.length) { this.printerMessage('Nothing printed yet.'); return false; }
+        if (!canvas || typeof canvas.toBlob !== 'function') { this.printerMessage('Saving images is not supported here.'); return false; }
+        const name = (this.romLoaded ? this.romTitle() : 'printer') + '-print.png';
+        canvas.toBlob((blob) => {
+            if (!blob) { this.printerMessage('Saving failed.'); return; }
+            this.downloadBlob(blob, name);
+            this.printerMessage('Saved ' + name);
+        }, 'image/png');
+        return true;
+    }
+
+    printerClear() {
+        this.printerStrips = [];
+        this.printerDraw();
+        this.printerMessage('Paper cleared.');
+    }
+
+    printerSyncUI() {
+        const on = !!this.printer;
+        const st = $('printer-status');
+        if (st) st.textContent = on ? 'CONNECTED' : 'NOT CONNECTED';
+        const c = $('printer-connect'), d = $('printer-disconnect');
+        if (c) c.disabled = on;
+        if (d) d.disabled = !on;
+        const head = $('btn-printer');
+        if (head && head.classList) head.classList.toggle('active', on);
+    }
+    // ==== /PRINTER ==============================================================================
 
     // Offline support: only over http(s); file:// has no service workers.
     registerServiceWorker() {
@@ -1895,9 +2341,17 @@ class Gameboy {
 
     // ---- Main loop ---------------------------------------------------------
 
+    // One animation frame: gamepads, then the emulation of this frame's cycle budget (runJob).
+    // The budget runs in one piece, exactly as before, unless a link transfer is hot (see runJob).
     loop(timestamp) {
         if (!this.running) return;
+        if (this.accuracyDirty) this.applyAccuracy(true); // between frames, never inside a job
         if (typeof this.io.pollGamepad === 'function') this.io.pollGamepad();
+        if (this.sgb.players > 1) this.updatePads(); // SGB multiplayer: pads 2-4
+        if (this.rumbleActive) {
+            const now = performance.now();
+            if (now - this.rumbleLast >= RUMBLE_PULSE_MS - 50) this.rumblePulse(now);
+        }
 
         if (this.rewinding) {
             try {
@@ -1925,6 +2379,39 @@ class Gameboy {
         // GB clock: 4194.304 cycles per ms, plus any remainder from the previous frame
         const budget = safeElapsed * 4194.304 * speedMult + this.cycleDebt;
 
+        this.job = { timestamp, budget, cyclesRun: 0, frameReady: false };
+        this.runJob(this.runToken);
+    }
+
+    // Hands control to the event loop for one task and then calls fn (MessageChannel: no timer
+    // clamping, so a link message that arrived meanwhile is handled within a fraction of a
+    // millisecond). Tests replace this method to step the continuation by hand.
+    scheduleSlice(fn) {
+        if (typeof MessageChannel === 'undefined') { setTimeout(fn, 0); return; }
+        let ch = this.yieldChan;
+        if (!ch) {
+            ch = this.yieldChan = new MessageChannel();
+            ch.port1.onmessage = () => { const f = this.yieldFn; this.yieldFn = null; if (f) f(); };
+            if (typeof ch.port1.unref === 'function') ch.port1.unref(); // Node: do not keep the process alive
+        }
+        this.yieldFn = fn;
+        ch.port2.postMessage(0);
+    }
+
+    // Emulates this.job's cycle budget. While the link cable is idle (link.sliceCycles() is
+    // Infinity) the whole budget is one slice: one extra method call per frame, otherwise the loop
+    // is the plain one. While a transfer is hot the budget is cut into slices of sliceCycles()
+    // and the loop yields to the event loop between them (scheduleSlice), so the partner's
+    // reply is delivered after a fraction of a millisecond instead of after the frame. Slices
+    // only decide where the instruction stream pauses: the emulated result is the same. The frame
+    // is finished (render, timing, next animation frame) after its last slice. `token` is the
+    // runToken the job was started under: stop() / start() invalidate a waiting continuation.
+    runJob(token) {
+        if (!this.running || token !== this.runToken) return;
+        const job = this.job;
+        if (!job) return;
+        const { timestamp, budget } = job;
+
         const cpu = this.cpu;
         const ppu = this.ppu;
         const io = this.io;
@@ -1934,14 +2421,18 @@ class Gameboy {
             && typeof io.cyclesUntilNextIrq === 'function'
             && typeof cpu.idle === 'function';
 
-        let cyclesRun = 0;
-        let frameReady = false;
+        let cyclesRun = job.cyclesRun;
+        let frameReady = job.frameReady;
         // DEBUGGER: with the panel open the instruction loop below is skipped (limit 0) and
         // this.dbg.run() runs the slice instead; closed, the loop is exactly what it was.
         const dbgOn = this.dbg.active;
-        const runLimit = dbgOn ? 0 : budget;
 
         try {
+          for (;;) {
+            const before = cyclesRun;
+            const slice = this.link.sliceCycles(); // Infinity unless a link transfer is hot
+            const target = budget - cyclesRun > slice ? cyclesRun + Math.max(slice, 1) : budget;
+            const runLimit = dbgOn ? 0 : target;
             while (cyclesRun < runLimit) {
                 let cycles;
                 if (canSkip && cpu.halted && (mmu.ie & mmu.io[0x0F] & 0x1F) === 0) {
@@ -1975,13 +2466,22 @@ class Gameboy {
             }
 
             if (dbgOn) { // DEBUGGER
-                const r = this.dbg.run(budget);
-                cyclesRun = r.cycles;
+                const r = this.dbg.run(target - cyclesRun);
+                cyclesRun += r.cycles;
                 if (r.frames > 0 && this.cheatRam) this.cheats.applyRam(this.cheatWrite);
                 if (r.frames > 0) { frameReady = true; this.frameCount += r.frames; this.sramFrames += r.frames; }
                 if (r.stopped) { ppu.renderFrame(); this.dbgHalt(r.hit ? r.hit.text : 'Stopped'); return; }
             }
 
+            if (cyclesRun >= budget || cyclesRun === before) break; // done (or no progress: do not spin)
+            // sliced: let the event loop deliver link messages, then go on with the same frame
+            job.cyclesRun = cyclesRun;
+            job.frameReady = frameReady;
+            this.scheduleSlice(() => this.runJob(token));
+            return;
+          }
+
+            this.job = null;
             this.cycleDebt = budget - cyclesRun; // <= 0: overshoot carried to next call
 
             // Render once per loop call, not once per completed frame (matters in turbo)

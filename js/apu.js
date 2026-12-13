@@ -6,9 +6,37 @@ const DUTY_TABLE = [
     [0, 1, 1, 1, 1, 1, 1, 0]
 ];
 
-// Extra T-cycles before the first duty step after a pulse trigger
-const PULSE_START_DELAY = 8;
-const PULSE_RESTART_DELAY = 4;
+// ---------------------------------------------------------------------------
+// Timing model (after SameBoy Core/apu.c, read-only reference).
+//
+// The APU runs on a 2 MHz clock: one APU tick = APU_TICK system cycles. `clk` counts system
+// cycles since the APU was powered on, so the tick count is clk >> 1. The pulse and noise
+// units and the channel-1 sweep run at 1 MHz, derived from the 2 MHz clock by a divider
+// whose phase SameBoy calls lf_div: 1 at power-on (GB_apu_init), toggled by every 2 MHz tick
+// (GB_apu_run: `lf_div ^= cycles & 1`), so lfDiv = 1 ^ ((clk >> 1) & 1). A 1 MHz edge (the
+// unit SameBoy counts as sweep_cycles) is a tick on which lf_div becomes 0: clk = 2 mod 4.
+// A CPU access sees the APU at the end of its M-cycle (cpu.js T_WRITE / T_READ), which is
+// what SameBoy's GB_apu_write / GB_apu_read see after GB_apu_run(force); in single speed an
+// M-cycle is 2 ticks (lfDiv is 1 at every access), in CGB double speed 1 tick (it alternates).
+//
+// Hardware revisions where SameBoy distinguishes them: DMG, CGB-C (also stands for CGB-0..B),
+// CGB-D and CGB-E. SameBoy's model enum orders them DMG < CGB-C < CGB-D < CGB-E, and its
+// `model <= GB_MODEL_CGB_C` tests include the DMG; the numbers below keep that order.
+// ---------------------------------------------------------------------------
+const APU_TICK = 2;               // system cycles per 2 MHz APU tick
+const CLK_MASK = 0x3FFFFFFF;      // clk wraps here (a multiple of every phase it is used for)
+export const MODEL_DMG = 0;
+export const MODEL_CGB_C = 3;
+export const MODEL_CGB_D = 4;
+export const MODEL_CGB_E = 5;
+const CGB_REVISIONS = { C: MODEL_CGB_C, D: MODEL_CGB_D, E: MODEL_CGB_E };
+// NR10 write while a sweep calculation's reload timer has just expired, CGB-C double speed
+// (SameBoy nr10_write_glitch: "Two of my CGB-Cs, CGB-A" instance table).
+const NR10_CORRUPTION = [7, 7, 5, 7, 3, 3, 5, 7];
+// NR43 write on the tick the noise counter reloaded: extra 2 MHz ticks before the next
+// increment, by alignment (SameBoy GB_apu_write NR43: {2,1,0,3} above CGB-C, {2,1,4,3} up to it).
+const NOISE_RELOAD_ALIGN = [2, 1, 0, 3];
+const NOISE_RELOAD_ALIGN_OLD = [2, 1, 4, 3];
 // NRx2 write while the channel is running (CGB-E behaviour, SameSuite channel_*_volume/nrx2_glitch):
 // the volume changes depending on the old and new register values (zombie mode).
 function envelopeWriteGlitch(ch, val) {
@@ -30,42 +58,10 @@ function envelopeWriteGlitch(ch, val) {
     }
 }
 
-// Cycles between a sweep update and the overflow check of the following calculation
-const SWEEP_CHECK_DELAY = 32;
-// Noise: minimum cycles from a trigger to the start of stage 1 (see NoiseChannel.trigger)
-const NOISE_START_LOOKAHEAD = 4;
-const NOISE_START_LOOKAHEAD_FAST = 8;
-const NOISE_RESTART_EXTRA = 8;
-// Stage 1 of the noise divider (divisor code > 0) only (re)starts on the ticks of an 8-cycle grid
-// anchored at the APU's power-on (APU clk = NOISE_GRID_PHASE mod NOISE_GRID). The same grid places
-// the first tick after a trigger and the restart after an NR43 write that lands on a counter tick
-// (this replaces the fitted table [2,1,0,3][(clk/2)&3]*2 = (4 - clk) & 7 for the even clk a CPU
-// access can have; SameBoy apu.c indexes the same table by its 2-MHz `alignment` counter).
-const NOISE_GRID = 8;
-const NOISE_GRID_PHASE = 4;
-const SWEEP_TRIGGER_CHECK_DELAY = 36;
-const SWEEP_OVERFLOW_DELAY = 4;
-const SWEEP_TRIGGER_LOCK = 12;
-// CGB: restarting a running channel right after a negate-mode sweep update (within the window)
-// delays its first duty step a little more (SameSuite channel_1_sweep_restart round 1).
-// FITTED (still): SameBoy explains this with channel_1_restart_hold (2 - lf_div [+2 on CGB
-// other than D] 2-MHz ticks) interacting with its 2-MHz sweep-calculation pipeline and the
-// 1-MHz phase (lf_div); this APU has neither, so the two numbers stand in for them.
-const SWEEP_NEG_RESTART_WINDOW = 8;
-const SWEEP_NEG_RESTART_EXTRA = 2;
-
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
 
-// DMG wave-channel quirks, in APU cycles as seen by readByte/writeByte (the APU is
-// stepped after each instruction, so an access sees the state at the start of its
-// instruction; trigger writes are shifted the same way, so relative timing holds).
-// Both are pinned down by blargg dmg_sound 09/10/12 (neighbouring values fail).
-// Exact only when the trigger and the access use instructions whose memory
-// access falls in the same M-cycle (the tests use LDH for both).
-const WAVE_DMG_ACCESS_WINDOW = 2; // wave RAM reachable only right after a sample read (age < 2)
-const WAVE_CORRUPT_MIN = 1;       // retrigger corrupts wave RAM if MIN < timer <= MAX,
-const WAVE_CORRUPT_MAX = 3;       // i.e. the next sample read is 2-3 cycles away
+const DMG_POWER_ON_WAVE = [0x84, 0x40, 0x43, 0xAA, 0x2D, 0x78, 0x92, 0x3C, 0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA];
 
 export class APU {
     constructor() {
@@ -79,6 +75,9 @@ export class APU {
         // DMG-only quirks).
         this.cgbMode = true;
         this.mmu = null;
+        // CGB revision for the quirks SameBoy models per revision ('C' stands for CGB-0..C,
+        // 'D', 'E'). Configuration, not machine state. SameSuite targets CGB-E.
+        this.cgbRevision = 'E';
 
         // Audio Registers
         this.nr10 = 0; this.nr11 = 0; this.nr12 = 0; this.nr13 = 0; this.nr14 = 0;
@@ -103,7 +102,23 @@ export class APU {
         this.divStopped = false; // system counter halted (CGB speed switch): no DIV-APU events
         this.fsStep = 0;
         this.fsSkip = false;
-        this.clk = 0; // cycles since power-on (aligns the noise channel's divider)
+        this.fsPending = false; // DIV-APU event due before the next APU tick (see stepChunk)
+        this.mLen = 4;          // system cycles per CPU M-cycle (2 in CGB double speed), set by step()
+        this.clk = 0; // system cycles since power-on, mod CLK_MASK + 1 (lfDiv, noise alignment)
+        this.duringDivWrite = false; // a DIV write is clocking the frame sequencer (SameBoy during_div_write)
+
+        // Channel-1 sweep pipeline (SameBoy GB_apu_t fields in brackets). The new frequency is
+        // computed at a sweep tick from the addend of the previous calculation; the addend for the
+        // next one and its overflow check only complete sweepReload + sweepCalc 1 MHz edges later.
+        this.sweepCountdown = 0;     // [square_sweep_countdown] 3-bit, +1 per sweep tick, calculates at 7
+        this.sweepCalc = 0;          // [square_sweep_calculate_countdown] 1 MHz edges, starts at the shift
+        this.sweepReload = 0;        // [square_sweep_calculate_countdown_reload_timer] 1 MHz edges first
+        this.sweepAddend = 0;        // [sweep_length_addend]
+        this.sweepShadow = 0;        // [shadow_sweep_sample_length]
+        this.sweepUnshifted = false; // [unshifted_sweep] calculation started with shift 0
+        this.sweepInstant = false;   // [square_sweep_instant_calculation_done]
+        this.ch1RestartHold = 0;     // [channel_1_restart_hold] 2 MHz ticks after a trigger
+        this.ch1Completed = 0;       // [channel1_completed_addend]
 
         // Channels
         this.ch1 = new PulseChannel(1);
@@ -337,7 +352,38 @@ export class APU {
         const m = this.mmu;
         if (m && typeof m.cgbHardware === 'boolean') this.cgbMode = m.cgbHardware;
         else if (m && typeof m.cgbMode === 'boolean') this.cgbMode = m.cgbMode;
-        this.ch1.delayedSweepCheck = this.cgbMode;
+    }
+
+    // Hardware model number (MODEL_*), from cgbMode and cgbRevision.
+    get model() {
+        return this.cgbMode ? (CGB_REVISIONS[this.cgbRevision] ?? MODEL_CGB_E) : MODEL_DMG;
+    }
+
+    // CGB double speed: the APU then gets one 2 MHz tick per CPU M-cycle instead of two.
+    get doubleSpeed() {
+        const io = this.mmu && this.mmu.ioHandler;
+        return !!(io && io.doubleSpeed);
+    }
+
+    // SameBoy apu.lf_div: the 1 MHz phase, 1 at power-on, toggled every 2 MHz tick.
+    lfDiv() {
+        return ((this.clk >> 1) & 1) ^ 1;
+    }
+
+    // SameBoy apu.noise_channel.alignment & 3: 2 MHz ticks since power-on, mod 4.
+    alignment() {
+        return (this.clk >> 1) & 3;
+    }
+
+    // CPU write phase of an APU register: T-cycles relative to the CPU's T_WRITE at which the
+    // write reaches the APU (0 = at T_WRITE, the end of the M-cycle). SameBoy's cycle_write
+    // conflict maps (sm83_cpu.c) give no APU register a phase of its own: the one entry,
+    // NR10 in CGB double speed (GB_CONFLICT_NR10_CGB_DOUBLE), still commits the write after
+    // all pending cycles (pending - 1, then 1 more); in between it raises
+    // apu_output.square_sweep_disable_stepping for CGB-C and older, a flag apu.c never reads.
+    // So every APU register (FF10-FF3F, wave RAM included) is written at T_WRITE.
+    writePhase(addr) {
+        return 0;
     }
 
     // Zeroes all NRxx registers, channel state and output routing.
@@ -359,6 +405,11 @@ export class APU {
         this.ch2.reset();
         this.ch3.reset();
         this.ch4.reset();
+
+        // Power on/off clears the whole sweep pipeline (SameBoy GB_apu_init / NR52 memset)
+        this.sweepCountdown = 0; this.sweepCalc = 0; this.sweepReload = 0;
+        this.sweepAddend = 0; this.sweepShadow = 0; this.sweepUnshifted = false; this.sweepInstant = false;
+        this.ch1RestartHold = 0; this.ch1Completed = 0;
     }
 
     resetLengths(pulse, wave) {
@@ -376,6 +427,7 @@ export class APU {
         this.fsTimer = io && typeof io.divCounter === 'number' ? io.divCounter & 0x1FFF : 0;
         this.fsStep = 0;
         this.fsSkip = false;
+        this.fsPending = false;
         this.clk = 0;
         this.enabled = true;
 
@@ -387,6 +439,17 @@ export class APU {
         this.prevLeft = 0;
         this.prevRight = 0;
 
+        if (this.mmu !== null && this.mmu.bootRomActive) {
+            // Power-on for a user-supplied boot ROM: APU off (NR52=0, all registers 0, set by
+            // clearRegisters), frame sequencer in step with DIV = 0, wave RAM as on power-up
+            // (Pan Docs "Audio details": DMG a fixed pattern, CGB alternating 00/FF).
+            this.enabled = false;
+            this.fsTimer = 0;
+            const w = this.ch3.waveRam;
+            if (this.cgbMode) for (let i = 0; i < 16; i++) w[i] = (i & 1) ? 0xFF : 0x00;
+            else w.set(DMG_POWER_ON_WAVE);
+            return;
+        }
         this.setPostBootState();
     }
 
@@ -412,12 +475,24 @@ export class APU {
         // than one output sample at any realistic sample rate.
         // Chunks also end exactly at frame sequencer events, so every event happens
         // at its exact cycle relative to channel state (PCM12/PCM34 reads see it).
+        // While the sweep pipeline runs, chunks follow the CPU's M-cycles (mLen), which is
+        // how SameBoy batches GB_apu_run then (its force condition): within one batch the
+        // calculation is processed before the restart hold counts down.
+        const io = this.mmu !== null ? this.mmu.ioHandler : null;
+        const m = io && io.doubleSpeed ? 2 : 4;
+        this.mLen = m;
+        const fsAt = 8192 - m; // see stepChunk
         while (cycles > 0) {
             let n = cycles > 16 ? 16 : cycles;
-            const toFs = 8192 - this.fsTimer;
+            const ft = this.fsTimer;
+            const toFs = ft < fsAt ? fsAt - ft : 8192 - ft + fsAt;
             if (n > toFs) n = toFs;
-            const sc = this.ch1.sweepCheckTimer;
-            if (sc > 0 && n > sc) n = sc;
+            if (this.ch1RestartHold !== 0 || this.sweepReload !== 0 || (this.sweepCalc !== 0 && ((this.nr10 & 7) !== 0 || this.sweepUnshifted))) {
+                const toB = m - (this.clk & (m - 1));
+                if (n > toB) n = toB;
+            }
+            const ds4 = this.ch4.delayedStart;
+            if (ds4 > 0 && n > ds4) n = ds4;
             cycles -= n;
             this.stepChunk(n);
         }
@@ -427,22 +502,39 @@ export class APU {
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
         // phase is preserved across power cycles.
-        if (!this.divStopped) this.fsTimer += cycles;
+        // The DIV bit falls inside the CPU M-cycle that ends at fsTimer = 8192, before that
+        // M-cycle's APU ticks (SameBoy timers_run: GB_apu_div_event runs from the DIV
+        // increment, then the step adds its 2 MHz ticks - 2, 1 in double speed). So the event
+        // is due when fsTimer reaches 8192 - mLen and runs first thing in the next chunk: an
+        // access at that point (the end of the previous M-cycle) does not see it yet.
+        if (this.fsPending) {
+            this.fsPending = false;
+            if (this.enabled) this.stepFrameSequencer();
+        }
+        if (!this.divStopped) {
+            const fsAt = 8192 - this.mLen;
+            const before = this.fsTimer;
+            let t = before + cycles;
+            if (before < fsAt ? t >= fsAt : t >= 8192 + fsAt) this.fsPending = true;
+            if (t >= 8192) t -= 8192;
+            this.fsTimer = t;
+        }
         if (this.enabled) {
-            this.clk += cycles;
+            const c0 = this.clk, c1 = c0 + cycles;
+            this.clk = c1 & CLK_MASK;
+            // SameBoy GB_apu_run order: sweep pipeline, restart hold, then the channels
+            if (this.ch1RestartHold !== 0 || this.sweepReload !== 0 || this.sweepCalc !== 0) this.runSweep(c0, c1);
             // Accumulate integrated samples (Band-limited Synthesis)
             this.accum1 += this.ch1.step(cycles);
             this.accum2 += this.ch2.step(cycles);
             this.accum3 += this.ch3.step(cycles);
             this.accum4 += this.ch4.step(cycles);
-            if (this.ch1.sweepCheckTimer > 0) this.ch1.tickSweepCheck(cycles);
-            if (this.fsTimer >= 8192) {
-                this.fsTimer -= 8192;
-                this.stepFrameSequencer();
+            if (this.ch4.delayedStart > 0 && (this.ch4.delayedStart -= cycles) <= 0) {
+                this.ch4.delayedStart = 0;
+                this.startNoise(this.nr44 | 0x80);
             }
         } else {
             // Powered off: no sequencer clocks or channel stepping, output silence
-            if (this.fsTimer >= 8192) this.fsTimer -= 8192;
             this.accum1 = 0; this.accum2 = 0; this.accum3 = 0; this.accum4 = 0;
         }
         this.accumCount += cycles;
@@ -461,8 +553,160 @@ export class APU {
     // DIV was written (or STOP executed): the divider counter restarts at 0, which is a
     // falling edge of the DIV-APU bit if it was set (second half of the 8192-cycle period).
     divReset() {
-        if (this.enabled && this.fsTimer >= 4096) this.stepFrameSequencer();
+        if (this.enabled && this.fsTimer >= 4096) {
+            this.duringDivWrite = true; // SameBoy during_div_write (see sweepTick)
+            this.stepFrameSequencer();
+            this.duringDivWrite = false;
+        }
         this.fsTimer = 0;
+        this.fsPending = false; // the counter restarted: the edge that was due will not come
+    }
+
+    // ---- Channel-1 sweep pipeline (SameBoy apu.c) ----
+
+    // Advance the pipeline over the system cycles (c0, c1] (clk values, c1 unwrapped).
+    // SameBoy GB_apu_run: `cycles` 2 MHz ticks, `sweep_cycles` 1 MHz edges.
+    runSweep(c0, c1) {
+        const ticks = (c1 >> 1) - (c0 >> 1);
+        let sc = ((c1 + 2) >> 2) - ((c0 + 2) >> 2);
+        if (this.sweepReload > sc) {
+            this.sweepReload -= sc;
+            sc = 0;
+        } else {
+            if (this.sweepReload !== 0 && this.sweepCalc === 0 && this.sweepInstant) this.sweepDone();
+            this.sweepInstant = false;
+            sc -= this.sweepReload;
+            this.sweepReload = 0;
+        }
+        // The calculation is paused while the shift is 0 (unless it started with shift 0)
+        if (this.sweepCalc !== 0 && ((this.nr10 & 7) !== 0 || this.sweepUnshifted)) {
+            if (this.sweepCalc > sc) this.sweepCalc -= sc;
+            else { this.sweepCalc = 0; this.sweepDone(); }
+        }
+        if (this.ch1RestartHold !== 0) this.ch1RestartHold = this.ch1RestartHold > ticks ? this.ch1RestartHold - ticks : 0;
+    }
+
+    // SameBoy sweep_calculation_done: the addend for the next update is ready; overflow check
+    // ("APU bug: sweep frequency is checked after adding the sweep delta twice").
+    sweepDone() {
+        const ch1 = this.ch1;
+        if (this.ch1RestartHold === 0) this.sweepShadow = ch1.freq;
+        if (this.nr10 & 8) this.sweepAddend ^= 0x7FF;
+        if (this.sweepShadow + this.sweepAddend > 0x7FF && !(this.nr10 & 8)) ch1.enabled = false;
+        this.ch1Completed = this.sweepAddend;
+    }
+
+    // SameBoy trigger_sweep_calculation: at a sweep tick (and on NR10 writes) with the
+    // countdown at 7 and a non-zero period, the frequency takes the precomputed value and the
+    // next calculation starts. Its overflow check comes `1 + lf_div + shift` 1 MHz edges later.
+    sweepTick() {
+        const nr10 = this.nr10;
+        if ((nr10 & 0x70) === 0 || this.sweepCountdown !== 7) return;
+        const shift = nr10 & 7;
+        const ch1 = this.ch1;
+        if (shift !== 0) ch1.freq = (this.sweepAddend + this.sweepShadow + ((nr10 >> 3) & 1)) & 0x7FF;
+        if (this.ch1RestartHold === 0) this.sweepAddend = ch1.freq >> shift;
+        this.sweepCalc = shift;
+        const ds = this.doubleSpeed;
+        // (SameBoy: "a hack because DIV write timing is inaccurate")
+        this.sweepReload = !ds && this.duringDivWrite ? 1 : 1 + this.lfDiv();
+        this.sweepUnshifted = shift === 0;
+        this.sweepCountdown = ((nr10 >> 4) & 7) ^ 7;
+        if (shift === 0) this.sweepInstant = true;
+    }
+
+    // Channel-1 trigger (SameBoy GB_apu_write NR14): reloads the sweep unit. With a non-zero
+    // shift the overflow check of the current frequency runs after 2 (3 on CGB-C and older in
+    // one 1 MHz phase) + 1 if the channel was off + shift 1 MHz edges; for restart_hold 2 MHz
+    // ticks the sweep neither updates the shadow register nor the addend from the frequency.
+    sweepTrigger(wasActive) {
+        const nr10 = this.nr10;
+        const shift = nr10 & 7;
+        const lf = this.lfDiv(), ds = this.doubleSpeed, model = this.model;
+        this.sweepInstant = false;
+        this.sweepShadow = 0;
+        this.ch1Completed = 0;
+        if (shift !== 0) {
+            this.sweepCalc = shift;
+            this.sweepReload = ((lf ^ (ds ? 0 : 1)) !== 0 && model <= MODEL_CGB_C) ? 3 : 2;
+            this.sweepUnshifted = false;
+            if (!wasActive) this.sweepReload++;
+            this.sweepAddend = this.ch1.freq >> shift;
+        } else {
+            this.sweepAddend = 0;
+        }
+        this.ch1RestartHold = 2 - lf + (this.cgbMode && model !== MODEL_CGB_D ? 2 : 0);
+        this.sweepCountdown = ((nr10 >> 4) & 7) ^ 7;
+    }
+
+    // NR10 write (SameBoy GB_apu_write NR10 + nr10_write_glitch).
+    writeNr10(value) {
+        if (this.sweepCalc !== 0 || this.sweepReload !== 0) this.nr10WriteGlitch(value);
+        let oldNegate = (this.nr10 & 8) !== 0;
+        this.nr10 = value;
+        if (this.model <= MODEL_CGB_C) oldNegate = true;
+        // Leaving negate mode after a negate calculation disables the channel (the completed
+        // addend is the negated delta, so the sum overflows)
+        if (this.sweepShadow + this.ch1Completed + (oldNegate ? 1 : 0) > 0x7FF && !(value & 8)) this.ch1.enabled = false;
+        this.sweepTick();
+    }
+
+    // SameBoy nr10_write_glitch: an NR10 write while a calculation is pending. Called before
+    // this.nr10 takes the new value.
+    nr10WriteGlitch(value) {
+        const lf = this.lfDiv(), ds = this.doubleSpeed;
+        if (this.model <= MODEL_CGB_C) {
+            if (this.sweepReload === 1 && !lf) {
+                if (ds) this.sweepCalc = NR10_CORRUPTION[this.sweepCalc & 7];
+            } else if (this.sweepReload > 1) {
+                if (ds) this.sweepCalc = value & 7;
+            } else if (this.sweepCalc !== 0) {
+                let zombieStep = false;
+                if (!(this.nr10 & 7)) zombieStep = (lf ^ (ds ? 1 : 0)) !== 0;
+                else if (ds && this.sweepCalc === 1) zombieStep = true;
+                if (zombieStep) {
+                    this.sweepCalc--;
+                    if (this.sweepCalc <= 1) { this.sweepCalc = 0; this.sweepDone(); }
+                }
+            }
+        } else {
+            if (this.sweepReload === 2) {
+                // Countdown just reloaded: it reloads again from the new shift
+                this.sweepCalc = value & 7;
+                if (this.sweepCalc === 0) this.sweepReload = 0;
+            }
+            if ((value & 7) && !(this.nr10 & 7) && !lf && this.sweepCalc > 1) {
+                this.sweepCalc--;
+                if (this.sweepCalc === 0) this.sweepDone();
+            }
+        }
+    }
+
+    // First duty step of a pulse trigger, in 2 MHz ticks (SameBoy GB_apu_write NRx4:
+    // sample_countdown = (length ^ 0x7FF) * 2 + delay, the step comes after countdown + 1 ticks;
+    // delay = 6 - lf_div from off (6 + lf_div on CGB-C and older in double speed), and
+    // 4 - lf_div for a running channel: "if already active, sound starts 2 (2MHz) ticks earlier").
+    pulseStartTicks(ch, wasActive) {
+        const lf = this.lfDiv();
+        const delay = wasActive ? 4 - lf
+            : 6 + (this.model < MODEL_CGB_D && this.doubleSpeed ? lf : -lf);
+        return (ch.freq ^ 0x7FF) * 2 + delay + 1;
+    }
+
+    // Noise trigger (SameBoy GB_apu_write NR44). On the DMG a trigger off the 1 MHz grid
+    // (alignment & 3 != 0) only takes effect 6 ticks later (dmg_delayed_start), as a rewrite
+    // of NR44 with the trigger bit.
+    triggerNoise(val) {
+        if (!this.cgbMode && this.alignment() !== 0) {
+            this.writeLenTrigger(this.ch4, val, 64, false);
+            this.ch4.delayedStart = 6 * APU_TICK;
+            return;
+        }
+        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.alignment(), this.model, this.doubleSpeed);
+    }
+
+    startNoise(val) {
+        if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.alignment(), this.model, this.doubleSpeed);
     }
 
     stepFrameSequencer() {
@@ -488,8 +732,9 @@ export class APU {
             this.ch4.tickLength();
         }
 
-        if (step === 2 || step === 6) { // 2, 6 -> Sweep
-            this.ch1.tickSweep();
+        if (step === 2 || step === 6) { // 2, 6 -> Sweep (SameBoy GB_apu_div_event: div_divider & 3 == 3)
+            this.sweepCountdown = (this.sweepCountdown + 1) & 7;
+            this.sweepTick();
         }
 
         if (step === 7) { // 7 -> Envelope
@@ -712,7 +957,9 @@ export class APU {
     // Extra length clocking: if the next frame sequencer step doesn't clock
     // length, enabling length (0 -> 1) clocks it once now, and a trigger that
     // reloads an expired counter with length enabled loads max - 1.
-    writeLenTrigger(ch, val, maxLen) {
+    // reload = false: a trigger whose start is deferred (DMG noise, see triggerNoise) only
+    // gets the length-enable clocking now.
+    writeLenTrigger(ch, val, maxLen, reload = true) {
         const extra = (this.fsStep & 1) !== 0 || this.fsSkip;
         const wasEnabled = ch.lenEnabled;
         ch.lenEnabled = (val & 0x40) !== 0;
@@ -720,7 +967,7 @@ export class APU {
             ch.len--;
             if (ch.len === 0 && !(val & 0x80)) ch.enabled = false;
         }
-        if (!(val & 0x80)) return false;
+        if (!(val & 0x80) || !reload) return false;
         if (ch.len === 0) {
             ch.len = maxLen;
             if (extra && ch.lenEnabled) ch.len--;
@@ -743,24 +990,33 @@ export class APU {
         }
 
         switch (addr) {
-            case 0xFF10: this.nr10 = val; this.ch1.updateSweep(val); break;
+            case 0xFF10: this.writeNr10(val); break;
             case 0xFF11: this.nr11 = val; this.ch1.len = 64 - (val & 0x3F); this.ch1.duty = (val >> 6) & 3; break;
             case 0xFF12: this.nr12 = val; this.ch1.updateEnvelope(val); break;
             case 0xFF13: this.nr13 = val; this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
-            case 0xFF14:
+            case 0xFF14: {
                 this.nr14 = val;
-                this.ch1.setFreq((this.ch1.freq & 0x0FF) | ((val & 7) << 8));
-                if (this.writeLenTrigger(this.ch1, val, 64)) this.ch1.trigger(this.fsStep);
+                const ch1 = this.ch1;
+                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8));
+                const wasActive = ch1.enabled;
+                if (this.writeLenTrigger(ch1, val, 64)) {
+                    ch1.trigger(this.fsStep, this.pulseStartTicks(ch1, wasActive));
+                    this.sweepTrigger(wasActive);
+                }
                 break;
+            }
 
             case 0xFF16: this.nr21 = val; this.ch2.len = 64 - (val & 0x3F); this.ch2.duty = (val >> 6) & 3; break;
             case 0xFF17: this.nr22 = val; this.ch2.updateEnvelope(val); break;
             case 0xFF18: this.nr23 = val; this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
-            case 0xFF19:
+            case 0xFF19: {
                 this.nr24 = val;
-                this.ch2.setFreq((this.ch2.freq & 0x0FF) | ((val & 7) << 8));
-                if (this.writeLenTrigger(this.ch2, val, 64)) this.ch2.trigger(this.fsStep);
+                const ch2 = this.ch2;
+                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8));
+                const wasActive = ch2.enabled;
+                if (this.writeLenTrigger(ch2, val, 64)) ch2.trigger(this.fsStep, this.pulseStartTicks(ch2, wasActive));
                 break;
+            }
 
             case 0xFF1A: this.nr30 = val; this.ch3.dacEnabled = (val & 0x80) !== 0; if (!this.ch3.dacEnabled) this.ch3.enabled = false; break;
             case 0xFF1B: this.nr31 = val; this.ch3.len = 256 - val; break;
@@ -770,16 +1026,21 @@ export class APU {
                 this.nr34 = val;
                 this.ch3.freq = (this.ch3.freq & 0x0FF) | ((val & 7) << 8);
                 const wasPlaying = this.ch3.enabled;
-                if (this.writeLenTrigger(this.ch3, val, 256)) this.ch3.trigger(wasPlaying && !this.cgbMode);
+                if (this.writeLenTrigger(this.ch3, val, 256)) this.ch3.trigger(wasPlaying, this.cgbMode);
                 break;
             }
 
             case 0xFF20: this.nr41 = val; this.ch4.len = 64 - (val & 0x3F); break;
-            case 0xFF21: this.nr42 = val; this.ch4.updateEnvelope(val); break;
-            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val, this.clk); break;
+            case 0xFF21:
+                this.nr42 = val;
+                if (!(val & 0xF8)) this.ch4.dacOff(this.cgbMode);
+                this.ch4.updateEnvelope(val);
+                break;
+            case 0xFF22: this.nr43 = val; this.ch4.updateFreq(val, this.alignment(), this.model); break;
             case 0xFF23:
                 this.nr44 = val;
-                if (this.writeLenTrigger(this.ch4, val, 64)) this.ch4.trigger(this.fsStep, this.clk);
+                if (val & 0x80) this.triggerNoise(val);
+                else this.writeLenTrigger(this.ch4, val, 64);
                 break;
 
             case 0xFF24: this.nr50 = val; break;
@@ -832,7 +1093,14 @@ export class APU {
             fsTimer: this.fsTimer,
             fsStep: this.fsStep,
             fsSkip: this.fsSkip,
+            fsPending: this.fsPending,
             clk: this.clk,
+            sweep: {
+                countdown: this.sweepCountdown, calc: this.sweepCalc, reload: this.sweepReload,
+                addend: this.sweepAddend, shadow: this.sweepShadow, unshifted: this.sweepUnshifted,
+                instant: this.sweepInstant, hold: this.ch1RestartHold,
+                completed: this.ch1Completed,
+            },
             ch1: this.ch1.save(),
             ch2: this.ch2.save(),
             ch3: this.ch3.save(),
@@ -863,12 +1131,33 @@ export class APU {
         this.fsTimer = data.fsTimer;
         this.fsStep = data.fsStep;
         this.fsSkip = !!data.fsSkip;
-        this.clk = data.clk | 0;
+        // (Older savestates clocked the event at fsTimer = 8192: one within the last M-cycle is due.)
+        this.fsPending = 'fsPending' in data ? !!data.fsPending : this.fsTimer >= 8192 - 4;
+        this.clk = (data.clk | 0) & CLK_MASK;
         this.flush();
         if (data.ch1) this.ch1.load(data.ch1);
         if (data.ch2) this.ch2.load(data.ch2);
         if (data.ch3) this.ch3.load(data.ch3);
         if (data.ch4) this.ch4.load(data.ch4);
+        const s = data.sweep;
+        if (s) {
+            this.sweepCountdown = s.countdown & 7; this.sweepCalc = s.calc | 0; this.sweepReload = s.reload | 0;
+            this.sweepAddend = s.addend & 0x7FF; this.sweepShadow = s.shadow & 0x7FF;
+            this.sweepUnshifted = !!s.unshifted; this.sweepInstant = !!s.instant;
+            this.ch1RestartHold = s.hold | 0; this.ch1Completed = s.completed & 0x7FF;
+        } else {
+            // Older savestates (shadowFreq / sweepTimer model): the pipeline is idle, the next
+            // update adds the delta of the shadow frequency, the countdown reaches 7 when the
+            // old timer would have reached 0.
+            const c = data.ch1 || {};
+            const shift = this.nr10 & 7;
+            this.sweepShadow = (c.shadowFreq | 0) & 0x7FF;
+            this.sweepAddend = this.sweepShadow >> shift;
+            if ((this.nr10 & 8) && shift) this.sweepAddend ^= 0x7FF;
+            this.sweepCountdown = (7 - ((c.sweepTimer | 0) || 8)) & 7;
+            this.sweepCalc = 0; this.sweepReload = 0; this.sweepUnshifted = false; this.sweepInstant = false;
+            this.ch1RestartHold = 0; this.ch1Completed = c.sweepNegUsed ? this.sweepAddend : 0;
+        }
     }
 }
 
@@ -901,19 +1190,7 @@ class PulseChannel {
         this.envRunning = false; // stops once the volume hits 0 or 15
         this.envExtra = false;   // extra envelope tick pending (see envelopeWriteGlitch)
 
-        this.sweepPeriod = 0;
-        this.sweepDir = 0;
-        this.sweepShift = 0;
-        this.sweepTimer = 0;
-        this.shadowFreq = 0;
-        this.sweepEnabled = false;
-        this.sweepNegUsed = false; // a negate-mode calculation happened since the last trigger
-        this.delayedSweepCheck = true; // CGB: the overflow checks come a few cycles after the update/trigger
-        this.sweepForce = false;   // the pending check is an overflow stop, not a recalculation
-        this.trigAge = 1000;       // cycles since the last trigger (capped)
-        this.sweepCheckTimer = 0;  // cycles until the overflow check that follows a sweep update (0 = none)
-        this.sweepUpdAge = 1000;   // cycles since the last sweep frequency update (capped)
-        this.sweepUpdNeg = false;  // ... and whether that update was in negate mode
+        // (Channel 1's frequency sweep lives in the APU: SameBoy keeps it in gb->apu too.)
 
         this.muted = false;
         this.dacEnabled = false;
@@ -927,10 +1204,6 @@ class PulseChannel {
         this.timer = 0; this.dutyPos = 0; this.suppressed = false; this.dutyLatch = 0;
         this.vol = 0; this.envTimer = 0; this.envRunning = false;
         this.updateEnvelope(0);
-        this.updateSweep(0);
-        this.sweepTimer = 0; this.shadowFreq = 0;
-        this.sweepEnabled = false; this.sweepNegUsed = false; this.sweepCheckTimer = 0; this.sweepForce = false; this.trigAge = 1000;
-        this.sweepUpdAge = 1000; this.sweepUpdNeg = false;
     }
 
     updateEnvelope(val) {
@@ -942,14 +1215,6 @@ class PulseChannel {
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    updateSweep(val) {
-        // Leaving negate mode after a negate calculation disables the channel
-        if (this.sweepEnabled && this.sweepNegUsed && !(val & 8)) this.enabled = false;
-        this.sweepPeriod = (val >> 4) & 7;
-        this.sweepDir = (val & 8) ? -1 : 1;
-        this.sweepShift = val & 7;
-    }
-
     // Frequency write. The reload at a timer expiry samples the frequency a few
     // cycles late: a write within 3 cycles after the expiry still applies to it.
     setFreq(f) {
@@ -957,8 +1222,10 @@ class PulseChannel {
         this.freq = f;
     }
 
-    // fsStep: the frame sequencer step that will run next.
-    trigger(fsStep) {
+    // fsStep: the frame sequencer step that will run next. startTicks: 2 MHz ticks to the
+    // first duty step (APU.pulseStartTicks: it depends on the 1 MHz phase and on whether the
+    // channel was running, which is what keeps every duty step on the 1 MHz grid).
+    trigger(fsStep, startTicks) {
         const wasEnabled = this.enabled;
         this.enabled = true;
         this.vol = this.envVol;
@@ -966,66 +1233,15 @@ class PulseChannel {
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
         this.envExtra = false;
-        // The frequency timer counts in 1 MHz ticks aligned to the APU's power-on; its
-        // low two bits are that phase and are not modified. The first duty step comes
-        // a little later than a plain period (shorter when restarting a running channel).
         this.dutyLatch = this.duty;
         this.since = 1000;
         if (!wasEnabled) this.suppressed = true;
-        this.timer = (this.timer & 3) + (2048 - this.freq) * 4 + (wasEnabled ? PULSE_RESTART_DELAY : PULSE_START_DELAY);
-        if (this.id === 1 && wasEnabled && this.delayedSweepCheck && this.sweepUpdNeg && this.sweepUpdAge < SWEEP_NEG_RESTART_WINDOW) {
-            this.timer += SWEEP_NEG_RESTART_EXTRA;
-        }
-
-        if (this.id === 1) {
-            this.shadowFreq = this.freq;
-            this.sweepNegUsed = false;
-            this.sweepCheckTimer = 0;
-            this.sweepForce = false;
-            this.trigAge = 0;
-            this.sweepTimer = this.sweepPeriod || 8;
-            this.sweepEnabled = (this.sweepPeriod > 0 || this.sweepShift > 0);
-            if (this.sweepShift > 0) { // overflow check only
-                if (this.delayedSweepCheck) this.sweepCheckTimer = SWEEP_TRIGGER_CHECK_DELAY;
-                else this.calcSweep(false);
-            }
-        }
+        this.timer = startTicks * APU_TICK;
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    // New frequency from the shadow register; disables the channel on overflow.
-    // With update, writes it back (shadow + channel frequency) when shift > 0.
-    calcSweep(update) {
-        let delta = this.shadowFreq >> this.sweepShift;
-        if (this.sweepDir === -1) {
-            delta = -delta;
-            this.sweepNegUsed = true;
-        }
-        const newFreq = this.shadowFreq + delta;
-        if (newFreq > 2047) {
-            if (update && this.delayedSweepCheck) {
-                // CGB: the channel stops a few cycles after the overflowing update
-                this.sweepCheckTimer = SWEEP_OVERFLOW_DELAY;
-                this.sweepForce = true;
-            } else {
-                this.enabled = false;
-            }
-        } else if (update && this.sweepShift > 0) {
-            this.shadowFreq = newFreq;
-            this.freq = newFreq;
-            this.sweepUpdAge = 0;
-            this.sweepUpdNeg = this.sweepDir === -1;
-        }
-    }
-
     step(cycles) {
-        if (this.trigAge < 1000) this.trigAge += cycles;
-        if (this.sweepUpdAge < 1000) this.sweepUpdAge += cycles;
-        if (!this.enabled) {
-            // Duty position and countdown stay frozen, but the 1 MHz phase keeps running
-            this.timer = (this.timer - cycles) & 3;
-            return 0;
-        }
+        if (!this.enabled) return 0; // duty position and countdown stay frozen (CGB; SameBoy GB_apu_run)
 
         // Quick exit if output is silence (optimization)
         if (this.muted || this.vol === 0) {
@@ -1096,33 +1312,6 @@ class PulseChannel {
         else this.envRunning = false;
     }
 
-    // Period 0 counts as 8 for the timer; calculations need period > 0.
-    tickSweep() {
-        // A trigger just before the tick is still reloading the sweep unit: the tick is lost
-        if (this.delayedSweepCheck && this.trigAge < SWEEP_TRIGGER_LOCK) return;
-        if (--this.sweepTimer > 0) return;
-        this.sweepTimer = this.sweepPeriod || 8;
-        if (this.sweepEnabled && this.sweepPeriod > 0) {
-            this.calcSweep(true);
-            // The overflow check for the next update comes a little later (hardware quirk);
-            // a retrigger, or clearing the shift, cancels it.
-            if (this.enabled && this.sweepShift > 0) {
-                if (this.delayedSweepCheck) this.sweepCheckTimer = SWEEP_CHECK_DELAY;
-                else this.calcSweep(false);
-            }
-        }
-    }
-
-    // Advance the delayed overflow check bycycles (the APU never steps past its expiry).
-    tickSweepCheck(cycles) {
-        this.sweepCheckTimer -= cycles;
-        if (this.sweepCheckTimer <= 0) {
-            this.sweepCheckTimer = 0;
-            if (this.sweepForce) { this.sweepForce = false; this.enabled = false; }
-            else if (this.enabled && this.sweepShift > 0) this.calcSweep(false);
-        }
-    }
-
     getOutput() {
         if (!this.enabled || this.muted || !this.dacEnabled) return 0;
 
@@ -1149,18 +1338,6 @@ class PulseChannel {
             envTimer: this.envTimer,
             envRunning: this.envRunning,
             envExtra: this.envExtra,
-            sweepPeriod: this.sweepPeriod,
-            sweepDir: this.sweepDir,
-            sweepShift: this.sweepShift,
-            sweepTimer: this.sweepTimer,
-            shadowFreq: this.shadowFreq,
-            sweepEnabled: this.sweepEnabled,
-            sweepNegUsed: this.sweepNegUsed,
-            sweepCheckTimer: this.sweepCheckTimer,
-            sweepForce: this.sweepForce,
-            trigAge: this.trigAge,
-            sweepUpdAge: this.sweepUpdAge,
-            sweepUpdNeg: this.sweepUpdNeg,
             dacEnabled: this.dacEnabled
         };
     }
@@ -1183,18 +1360,6 @@ class PulseChannel {
         this.envTimer = data.envTimer;
         this.envRunning = data.envRunning ?? true;
         this.envExtra = !!data.envExtra;
-        this.sweepPeriod = data.sweepPeriod;
-        this.sweepDir = data.sweepDir;
-        this.sweepShift = data.sweepShift;
-        this.sweepTimer = data.sweepTimer;
-        this.shadowFreq = data.shadowFreq;
-        this.sweepEnabled = data.sweepEnabled;
-        this.sweepNegUsed = !!data.sweepNegUsed;
-        this.sweepCheckTimer = data.sweepCheckTimer | 0;
-        this.sweepForce = !!data.sweepForce;
-        this.trigAge = data.trigAge ?? 1000;
-        this.sweepUpdAge = data.sweepUpdAge ?? 1000;
-        this.sweepUpdNeg = !!data.sweepUpdNeg;
         this.dacEnabled = data.dacEnabled;
     }
 }
@@ -1223,32 +1388,42 @@ class WaveChannel {
         this.timer = 0; this.pos = 0; this.sampleBuf = 0; this.readAge = -1;
     }
 
-    // corruptDmg: DMG retrigger while playing; if the channel is about to read a
-    // byte, the first bytes of wave RAM get overwritten.
-    trigger(corruptDmg) {
-        if (corruptDmg && this.dacEnabled && this.timer > WAVE_CORRUPT_MIN && this.timer <= WAVE_CORRUPT_MAX) {
-            const pos = ((this.pos + 1) & 31) >> 1; // byte about to be read
+    // NR34 trigger (SameBoy GB_apu_write NR34). wasActive: the channel was playing.
+    // A retrigger on the tick right before a sample read (SameBoy sample_countdown == 0: the
+    // read is the next 2 MHz tick) refills the sample buffer from byte 0, and on the DMG first
+    // corrupts wave RAM: the byte about to be read is copied to byte 0 if it is one of bytes
+    // 0-3; otherwise the first byte of its 4-byte block becomes the bitwise majority of
+    // bytes 0, block start and the byte itself, and that block is copied to bytes 0-3.
+    trigger(wasActive, cgb) {
+        if (wasActive && this.timer > 0 && this.timer <= APU_TICK) {
             const ram = this.waveRam;
-            if (pos < 4) {
-                ram[0] = ram[pos];
-            } else {
-                const base = pos & ~3;
-                ram[0] = ram[base]; ram[1] = ram[base + 1]; ram[2] = ram[base + 2]; ram[3] = ram[base + 3];
+            if (!cgb) {
+                const offset = ((this.pos + 1) >> 1) & 0xF; // byte about to be read
+                if (offset < 4) {
+                    ram[0] = ram[offset];
+                } else {
+                    const base = offset & ~3;
+                    const a = ram[0], b = ram[base], c = ram[offset];
+                    ram[base] = (a & b) | (a & c) | (b & c);
+                    ram.copyWithin(0, base, base + 4);
+                }
             }
+            this.sampleBuf = ram[0];
         }
         this.enabled = this.dacEnabled;
-        // Position resets but the sample buffer is not refilled: the buffered
-        // sample plays first, the next read is index 1. Reload has a 6-cycle delay.
+        // Position resets; otherwise the buffered sample plays first and the next read is
+        // index 1. SameBoy: sample_countdown = (length ^ 0x7FF) + 3, read after countdown + 1 ticks.
         this.pos = 0;
-        this.timer = (2048 - this.freq) * 2 + 6;
+        this.timer = ((this.freq ^ 0x7FF) + 4) * APU_TICK;
         this.readAge = -1;
     }
 
-    // Wave RAM index the CPU reaches while the channel plays, or -1 (DMG: only
-    // right when the channel reads wave RAM; CGB: always the byte being played).
+    // Wave RAM index the CPU reaches while the channel plays, or -1. CGB: always the byte being
+    // played. DMG: only if the 2 MHz tick that ended at the access read wave RAM (SameBoy
+    // wave_form_just_read: a read on the last tick of the run before the access).
     accessIndex(cgb) {
         if (cgb) return this.pos >> 1;
-        return (this.readAge >= 0 && this.readAge < WAVE_DMG_ACCESS_WINDOW) ? (this.pos >> 1) : -1;
+        return (this.readAge >= 0 && this.readAge < APU_TICK) ? (this.pos >> 1) : -1;
     }
 
     step(cycles) {
@@ -1364,15 +1539,21 @@ class NoiseChannel {
         this.lfsrWidth = 0;
         this.divisorCode = 0;
 
-        // The LFSR is clocked by a free-running 14-bit counter: stage 1 increments it every
-        // 8*divisor cycles (4 for divisor 0), the LFSR steps on a rising edge of counter bit
-        // clockShift. A trigger clears the counter, and starts stage 1 on a grid.
-        this.running = false; // stage 1 started (the trigger's start delay elapsed)
-        this.armTimer = 0;    // cycles until stage 1 starts
-        this.timer = 0;       // cycles until the next counter increment
-        this.counter = 0;
-        this.prevBit = 0;     // selected counter bit after the last increment
-        this.lfsr = 0x7FFF;
+        // The LFSR is clocked by a 14-bit counter that increments every `period()` system
+        // cycles (SameBoy: every (NR43 & 7) * 4 2 MHz ticks, 2 for code 0); the LFSR steps on a
+        // rising edge of counter bit clockShift. As in SameBoy (apu.c GB_apu_run /
+        // prepare_noise_start) the counter is never cleared by a trigger: it keeps counting in
+        // the background after the channel stops (until its DAC is turned off or the APU powered
+        // off), and a trigger only reloads the countdown to the next increment.
+        this.timer = 0;            // [counter_countdown * 2] system cycles to the next increment, 0 = unset
+        this.counter = 0;          // [counter]
+        this.lfsr = 0x7FFF;        // complement of SameBoy's lfsr (output = bit 0 inverted)
+        this.counterActive = false; // [noise_counter_active] DAC was on at the trigger
+        this.bgActive = false;      // [noise_background_counter_active] counting after the channel stopped
+        this.startedDacOff = false; // [noise_started_with_dac_disabled]
+        this.didStep = false;       // [did_step_counter]
+        this.reloaded = false;      // [countdown_reloaded] the counter incremented at the end of the last step
+        this.delayedStart = 0;      // DMG: system cycles until a deferred trigger takes effect (APU.triggerNoise)
     }
 
     reset() {
@@ -1380,9 +1561,10 @@ class NoiseChannel {
         this.lenEnabled = false;
         this.vol = 0; this.envTimer = 0; this.envRunning = false;
         this.updateEnvelope(0);
-        this.updateFreq(0);
-        this.running = false; this.armTimer = 0; this.timer = 0; this.counter = 0; this.prevBit = 0;
-        this.lfsr = 0x7FFF;
+        this.clockShift = 0; this.lfsrWidth = 0; this.divisorCode = 0;
+        this.timer = 0; this.counter = 0; this.lfsr = 0x7FFF;
+        this.counterActive = false; this.bgActive = false; this.startedDacOff = false;
+        this.didStep = false; this.reloaded = false; this.delayedStart = 0;
     }
 
     updateEnvelope(val) {
@@ -1394,32 +1576,36 @@ class NoiseChannel {
         if (!this.dacEnabled) this.enabled = false;
     }
 
-    updateFreq(val, clk = 0) {
+    // NR42 write that turns the DAC off (SameBoy GB_apu_write NR42), before updateEnvelope.
+    dacOff(cgb) {
+        if (this.enabled && this.divisorCode !== 0) {
+            if (this.timer <= 2 * APU_TICK) this.counter = (this.counter + 1) & 0x3FFF;
+            this.bgActive = false;
+        }
+        if (!cgb) this.bgActive = false; // DMG: stops counting, even after length expiry
+        this.counterActive = false;
+    }
+
+    // NR43 write. a: alignment (2 MHz ticks since power-on, mod 4).
+    updateFreq(val, a = 0, model = MODEL_CGB_E) {
         this.clockShift = (val >> 4) & 0xF;
         this.lfsrWidth = (val & 8) ? 1 : 0; // 0=15, 1=7
-        const reloaded = this.running && this.timer === this.getStage1();
         this.divisorCode = val & 7;
-        // A write on the very cycle the counter ticked restarts the divider with the new period plus
-        // an offset that depends on the alignment (CGB-E); otherwise the running countdown finishes
-        // first and the new period applies from the next tick.
-        if (reloaded) {
-            this.timer = this.getStage1() + (this.divisorCode ? (NOISE_GRID_PHASE - clk) & (NOISE_GRID - 1) : 0);
+        // A write on the very tick the counter reloaded restarts the countdown with the new period
+        // plus an alignment-dependent offset (SameBoy GB_apu_write NR43, countdown_reloaded);
+        // otherwise the running countdown finishes first and the new period applies after it.
+        if (this.reloaded) {
+            const div = this.divisorCode ? this.divisorCode * 4 : 2; // 2 MHz ticks
+            const extra = div === 2 ? 0 : (model > MODEL_CGB_C ? NOISE_RELOAD_ALIGN : NOISE_RELOAD_ALIGN_OLD)[a & 3];
+            this.timer = (div + extra) * APU_TICK;
         }
-        // Selecting a different counter bit never steps the LFSR at once (CGB-E): the edge detector
-        // just re-latches the newly selected bit.
-        if (this.running) this.prevBit = (this.counter >> this.clockShift) & 1;
+        // Selecting a different counter bit never steps the LFSR at once here: the edge is
+        // detected between consecutive counter values (SameBoy's NR43 glitch steps are not modelled).
     }
 
-    // Cycles between counter increments
-    getStage1() {
-        return this.divisorCode === 0 ? 4 : this.divisorCode * 8;
-    }
-
-    // Clock the LFSR on a rising edge of the selected counter bit.
-    checkEdge() {
-        const bit = (this.counter >> this.clockShift) & 1;
-        if (bit && !this.prevBit) this.clockLfsr();
-        this.prevBit = bit;
+    // System cycles between counter increments
+    period() {
+        return this.divisorCode === 0 ? 2 * APU_TICK : this.divisorCode * 4 * APU_TICK;
     }
 
     clockLfsr() {
@@ -1432,57 +1618,144 @@ class NoiseChannel {
         }
     }
 
-    // clk: APU cycles since power-on (stage 1 starts on a grid anchored there).
-    trigger(fsStep, clk) {
-        const wasRunning = this.enabled && this.running;
-        this.enabled = this.dacEnabled;
+    // NR44 trigger. a: alignment (2 MHz ticks since power-on, mod 4).
+    trigger(fsStep, a, model, ds) {
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
         if (fsStep === 7) this.envTimer++; // next step clocks the envelope
         this.envRunning = true;
         this.envExtra = false;
-        this.lfsr = 0x7FFF;
-        this.counter = 0;
-        this.prevBit = 0;
-        this.running = false;
-        // Stage 1 starts at the first tick of an 8-cycle grid (4-cycle for divisor 0)
-        // at least NOISE_START_LOOKAHEAD cycles after the trigger.
-        const q = this.getStage1();
-        const grid = q === 4 ? 4 : NOISE_GRID, phase = q === 4 ? 0 : NOISE_GRID_PHASE;
-        const target = clk + (q <= 8 ? NOISE_START_LOOKAHEAD_FAST : NOISE_START_LOOKAHEAD) + (wasRunning ? NOISE_RESTART_EXTRA : 0);
-        const tick = phase + Math.ceil((target - phase) / grid) * grid;
-        this.armTimer = tick - clk;
+        this.prepareStart(a, model, ds);
+        this.didStep = (a & 3) === 2;
+        this.enabled = this.dacEnabled;
+    }
+
+    // SameBoy prepare_noise_start: the countdown to the first counter increment after a
+    // trigger, in 2 MHz ticks, from the divisor, the alignment, the model and whether the
+    // channel / the background counter were running. Called before `enabled` is updated.
+    prepareStart(a, model, ds) {
+        const active = this.enabled;
+        this.counterActive = this.dacEnabled;
+        const wasStartedDacOff = this.startedDacOff;
+        this.startedDacOff = !this.counterActive;
+        let divisor = this.divisorCode;
+        const wasBg = this.bgActive;
+        this.bgActive = true;
+        let instantStep = false, div1Glitch = false;
+        const cd = this.timer / APU_TICK; // previous countdown in ticks
+
+        if (divisor > 1 && cd === 1) {
+            this.counter = (this.counter + 1) & 0x3FFF;
+        } else if (divisor > 1 && cd === 2 && active && model <= MODEL_CGB_C && ds) {
+            this.counter = (this.counter + 1) & 0x3FFF;
+        } else if (cd === 2 && (a & 3) === 0 && active) {
+            if (divisor === 0) {
+                divisor = 8;
+            } else if (divisor === 1) {
+                if (!this.didStep) div1Glitch = true;
+                const oldBit = (this.counter >> this.clockShift) & 1;
+                this.counter = (this.counter + 1) & 0x3FFF;
+                const newBit = (this.counter >> this.clockShift) & 1;
+                if (newBit && !oldBit) instantStep = true;
+            }
+        }
+        let t = divisor === 0 ? 6 : divisor * 4 + 6;
+        if (a & 1) {
+            if (!divisor) {
+                if (model <= MODEL_CGB_C) t++;
+                else if (wasBg) t--;
+                else t++;
+            } else if (a & 2) {
+                if (divisor === 1 && !active) t++;
+                else t -= 3;
+            } else {
+                t--;
+                if (divisor === 1 && active) t -= 4;
+            }
+        } else if (divisor) {
+            if (a & 2) {
+                if (ds && model <= MODEL_CGB_C && divisor === 1) t += 2;
+                else t -= 2;
+            } else if (divisor > 1 && (!ds || model > MODEL_CGB_C)) {
+                t -= 4;
+            } else if (divisor === 1 && active && this.clockShift === 0) {
+                t -= 4;
+            }
+        } else if (ds && model <= MODEL_CGB_C) {
+            t += 2;
+        }
+        // Background counting glitches
+        if (divisor > 1) {
+            if (!this.counterActive && !(a & 3)) t += 4;
+        } else if (wasBg && !active && !(a & 3)) {
+            if (divisor === 0) { if (wasStartedDacOff) t += 28; }
+            else t -= 4;
+        }
+        if (!divisor && model <= MODEL_CGB_C && wasBg && !active && ds) t--;
+        if (div1Glitch) t -= 4;
+        this.timer = t * APU_TICK;
+
+        // SameBoy: lfsr = 0x0055 in this edge case ("confirmed ... despite being seemingly
+        // arbitrary"), else 0; complemented here.
+        this.lfsr = (!divisor && active && (a & 3) === 3) ? (0x7FFF & ~0x0055) : 0x7FFF;
+        if (instantStep) this.clockLfsr();
     }
 
     step(cycles) {
-        if (!this.enabled) return 0;
+        if (!this.enabled) {
+            // Background counting: the counter keeps running, the LFSR does not step
+            if (this.bgActive || this.counterActive) this.countSilently(cycles);
+            return 0;
+        }
 
         let total = 0;
         let remaining = cycles;
         const audible = !this.muted && this.vol !== 0;
+        const p = this.period();
+        if (this.timer === 0) this.timer = p;
+        let out = audible ? ((this.lfsr & 1) ^ 1) * this.vol : 0; // Bit 0 inverted
 
-        while (remaining > 0) {
-            const next = this.running ? this.timer : this.armTimer;
-            const out = audible ? ((this.lfsr & 1) ^ 1) * this.vol : 0; // Bit 0 inverted
-
-            if (remaining < next) {
-                total += out * remaining;
-                if (this.running) this.timer -= remaining; else this.armTimer -= remaining;
-                remaining = 0;
-            } else {
-                total += out * next;
-                remaining -= next;
-                if (!this.running) {
-                    this.running = true;
-                    this.timer = this.getStage1();
-                } else {
-                    this.timer = this.getStage1();
-                    this.counter = (this.counter + 1) & 0x3FFF;
-                    this.checkEdge();
-                }
+        while (remaining >= this.timer) {
+            const run = this.timer;
+            total += out * run;
+            remaining -= run;
+            this.timer = p;
+            const old = this.counter;
+            const c = (old + 1) & 0x3FFF;
+            this.counter = c;
+            this.didStep = true;
+            // Clock the LFSR on a rising edge of the selected counter bit
+            if (((c & ~old) >> this.clockShift) & 1) {
+                this.clockLfsr();
+                if (audible) out = ((this.lfsr & 1) ^ 1) * this.vol;
             }
         }
+        if (remaining > 0) {
+            total += out * remaining;
+            this.timer -= remaining;
+            this.reloaded = false;
+        } else {
+            this.reloaded = true;
+        }
         return total;
+    }
+
+    // Counter increments without LFSR steps (channel stopped, background counter running).
+    countSilently(cycles) {
+        const p = this.period();
+        if (this.timer === 0) this.timer = p;
+        if (cycles < this.timer) {
+            this.timer -= cycles;
+            this.reloaded = false;
+            return;
+        }
+        const rest = cycles - this.timer;
+        const n = 1 + Math.floor(rest / p);
+        const r = rest - (n - 1) * p;
+        this.counter = (this.counter + n) & 0x3FFF;
+        this.didStep = true;
+        this.timer = r === 0 ? p : p - r;
+        this.reloaded = r === 0;
     }
 
     tickLength() {
@@ -1532,12 +1805,15 @@ class NoiseChannel {
             lfsrWidth: this.lfsrWidth,
             divisorCode: this.divisorCode,
             timer: this.timer,
-            running: this.running,
-            armTimer: this.armTimer,
             counter: this.counter,
-            prevBit: this.prevBit,
             lfsr: this.lfsr,
-            dacEnabled: this.dacEnabled
+            dacEnabled: this.dacEnabled,
+            counterActive: this.counterActive,
+            bgActive: this.bgActive,
+            startedDacOff: this.startedDacOff,
+            didStep: this.didStep,
+            reloaded: this.reloaded,
+            delayedStart: this.delayedStart
         };
     }
 
@@ -1555,12 +1831,28 @@ class NoiseChannel {
         this.clockShift = data.clockShift;
         this.lfsrWidth = data.lfsrWidth;
         this.divisorCode = data.divisorCode;
-        this.timer = data.timer;
-        this.running = data.running ?? this.enabled;
-        this.armTimer = data.armTimer | 0;
-        this.counter = data.counter | 0;
-        this.prevBit = data.prevBit | 0;
+        this.counter = (data.counter | 0) & 0x3FFF;
         this.lfsr = data.lfsr;
         this.dacEnabled = data.dacEnabled;
+        if (typeof data.counterActive === 'boolean') {
+            this.timer = data.timer | 0;
+            this.counterActive = data.counterActive;
+            this.bgActive = !!data.bgActive;
+            this.startedDacOff = !!data.startedDacOff;
+            this.didStep = !!data.didStep;
+            this.reloaded = !!data.reloaded;
+            this.delayedStart = data.delayedStart | 0;
+        } else {
+            // Older savestates (stage-1 start model): a channel still waiting for its start
+            // delay (running === false) has armTimer cycles to go, then a full period.
+            const running = data.running ?? this.enabled;
+            this.timer = running ? (data.timer | 0) : (data.armTimer | 0) + this.period();
+            this.counterActive = !!this.enabled;
+            this.bgActive = !!this.enabled;
+            this.startedDacOff = false;
+            this.didStep = false;
+            this.reloaded = false;
+            this.delayedStart = 0;
+        }
     }
 }

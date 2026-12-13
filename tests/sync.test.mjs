@@ -4,13 +4,16 @@
 // the PPU's view of OAM during a DMA, the LCD-on line without OAM scan, and the speed-switch stall.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { CPU } from '../js/cpu.js';
 import { MMU } from '../js/mmu.js';
-import { PPU } from '../js/ppu.js';
+import { PPU, NO_PRE } from '../js/ppu.js';
 import { APU } from '../js/apu.js';
 import { IO } from '../js/io.js';
 import { SGB } from '../js/sgb.js';
 
+const BOOT_REGS_A = fileURLToPath(new URL('./roms/mooneye/misc/boot_regs-A.gb', import.meta.url));
 const quiet = (fn) => { const l = console.log; console.log = () => {}; try { return fn(); } finally { console.log = l; } };
 
 // 32 KiB ROM-only cartridge: `prog` at 0150 (entry 0100: nop; jp 0150).
@@ -126,13 +129,17 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
         ppu.lcdc = lcdc; ppu.cgbRevision = rev;
         return ppu.writePhase(addr, val);
     };
-    // DMG: LCDC -2 (but LCD on/off at the M-cycle end), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2
-    assert.equal(p(false, false, 'D', 0xFF40, 0x93), -2);
+    // DMG: LCDC -2 (but LCD on/off at the M-cycle end; BG_EN / OBJ_EN changes: two steps, the
+    // second at -1), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2, STAT two steps (0, +1)
+    assert.equal(p(false, false, 'D', 0xFF40, 0x99), -2);
+    assert.equal(p(false, false, 'D', 0xFF40, 0x93), -1);
+    assert.equal(p(false, false, 'D', 0xFF40, 0x90), -1);
     assert.equal(p(false, false, 'D', 0xFF40, 0x11), 0);
     assert.equal(p(false, false, 'D', 0xFF43, 1), -2);
     assert.equal(p(false, false, 'D', 0xFF42, 1), -2);
     for (const a of [0xFF47, 0xFF48, 0xFF49]) assert.equal(p(false, false, 'D', a, 1), -2);
-    for (const a of [0xFF41, 0xFF45, 0xFF4A, 0xFF4B]) assert.equal(p(false, false, 'D', a, 1), 0);
+    for (const a of [0xFF45, 0xFF4A, 0xFF4B]) assert.equal(p(false, false, 'D', a, 1), 0);
+    assert.equal(p(false, false, 'D', 0xFF41, 0), 1);
     // CGB single speed
     assert.equal(p(true, false, 'D', 0xFF47, 1), -2);
     assert.equal(p(true, false, 'C', 0xFF47, 1), -1);
@@ -144,6 +151,106 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
     assert.equal(p(true, true, 'D', 0xFF40, 0x90), 0);
     assert.equal(p(true, true, 'D', 0xFF43, 1), -2);
     for (const a of [0xFF45, 0xFF47, 0xFF4B]) assert.equal(p(true, true, 'D', a, 1), 0);
+});
+
+test('PPU.prePhase: two-step writes (DMG STAT and LCDC, CGB double-speed LCDC)', () => {
+    const p = (cgb, ds, addr, val, lcdc = 0x91) => {
+        const mmu = new MMU();
+        mmu.cgbHardware = cgb;
+        mmu.ioHandler = { doubleSpeed: ds };
+        const ppu = new PPU(mmu);
+        ppu.lcdc = lcdc;
+        return ppu.prePhase(addr, val);
+    };
+    assert.equal(p(false, false, 0xFF41, 0x40), 0, 'DMG STAT: $FF at 0');
+    assert.equal(p(true, false, 0xFF41, 0x40), NO_PRE, 'CGB STAT: one step');
+    assert.equal(p(true, true, 0xFF41, 0x40), NO_PRE);
+    assert.equal(p(false, false, 0xFF40, 0x90), -2, 'DMG LCDC, BG_EN changes');
+    assert.equal(p(false, false, 0xFF40, 0x99), NO_PRE, 'DMG LCDC, only fetcher bits');
+    assert.equal(p(false, false, 0xFF40, 0x10), NO_PRE, 'DMG LCD off: one step at 0');
+    assert.equal(p(true, false, 0xFF40, 0x90), NO_PRE, 'CGB single speed LCDC: one step');
+    assert.equal(p(true, true, 0xFF40, 0x98), -2, 'CGB double speed: BG_EN and others change');
+    assert.equal(p(true, true, 0xFF40, 0x90), NO_PRE, 'CGB double speed: only BG_EN');
+    assert.equal(p(true, true, 0xFF40, 0x99), NO_PRE, 'CGB double speed: only other bits');
+});
+
+test('PPU.objEndEarly: object lines end 3 dots early in single speed only (gambatte *_ds_* m3stat)', () => {
+    for (const [cgb, ds, want] of [[false, false, 3], [true, false, 3], [true, true, 0]]) {
+        const mmu = new MMU();
+        mmu.cgbHardware = cgb;
+        mmu.ioHandler = { doubleSpeed: ds };
+        assert.equal(new PPU(mmu).objEndEarly(), want);
+    }
+});
+
+// STAT write on the DMG: STAT is $FF for one T-cycle (Pan Docs "Spurious STAT interrupts").
+// Runs `ld a,v; ldh (41),a` with the PPU in the given mode / LY=LYC state and returns IF bit 1.
+function statWriteIrq({ cgb = false, mode, lyc = false, val = 0x00 }) {
+    const m = machine([0x3E, val, 0xE0, 0x41, 0x18, 0xFE], { cgb });
+    m.mmu.ie = 0;
+    m.ppu.writeByte(0xFF41, 0); // no sources enabled
+    m.ppu.writeByte(0xFF45, 0xFF);
+    for (let i = 0; i < 200000 && !(m.ppu.mode === mode && m.ppu.ly > 10 && (mode === 1 || m.ppu.cycles < 8)); i++) m.ppu.step(1);
+    if (lyc) m.ppu.writeByte(0xFF45, m.ppu.ly);
+    m.mmu.io[0x0F] = 0;
+    for (let i = 0; i < 4; i++) m.cpu.step(); // nop; jp 0150; ld a,v; ldh (41),a
+    return (m.mmu.io[0x0F] & 2) !== 0;
+}
+
+test('DMG STAT write bug: a spurious STAT interrupt in HBlank, VBlank or on LY=LYC, not in mode 2/3 or on CGB', () => {
+    assert.equal(statWriteIrq({ mode: 0 }), true, 'HBlank');
+    assert.equal(statWriteIrq({ mode: 1 }), true, 'VBlank');
+    assert.equal(statWriteIrq({ mode: 2 }), false, 'OAM scan');
+    assert.equal(statWriteIrq({ mode: 3 }), false, 'pixel transfer');
+    assert.equal(statWriteIrq({ mode: 3, lyc: true }), true, 'LY=LYC');
+    assert.equal(statWriteIrq({ mode: 0, cgb: true }), false, 'CGB: no such bug');
+    // the written value follows one T-cycle later: STAT holds it, and an enabled source that is
+    // already high gives no second edge
+    const m = machine([0x3E, 0x08, 0xE0, 0x41, 0x18, 0xFE]);
+    for (let i = 0; i < 200000 && !(m.ppu.mode === 0 && m.ppu.ly > 10); i++) m.ppu.step(1);
+    for (let i = 0; i < 4; i++) m.cpu.step();
+    assert.equal(m.ppu.readByte(0xFF41) & 0x78, 0x08);
+    assert.equal(m.ppu.statLine, true);
+});
+
+test('DMG LCDC write: the fetcher bits at -2, BG_EN / OBJ_EN at -1 (two steps)', () => {
+    // ld a,90 (BG off, map bit unchanged) ; ldh (40),a ; then ld a,99 (BG on + BG map 9C00)
+    const m = machine([0x3E, 0x90, 0xE0, 0x40, 0x3E, 0x99, 0xE0, 0x40, 0x18, 0xFE]);
+    const seen = [];
+    const wb = m.ppu.writeByte.bind(m.ppu);
+    let dots = 0;
+    const step = m.ppu.step.bind(m.ppu);
+    m.ppu.step = (n) => { dots += n; step(n); };
+    m.ppu.writeByte = (a, v) => { if (a === 0xFF40) seen.push([dots, v]); wb(a, v); };
+    for (let i = 0; i < 6; i++) m.cpu.step(); // nop; jp; ld; ldh; ld; ldh
+    // first write: 91 -> 90: BG_EN off; first step keeps BG_EN (91), second at +1 dot writes 90
+    assert.deepEqual(seen.slice(0, 2).map(([, v]) => v), [0x91, 0x90]);
+    assert.equal(seen[1][0] - seen[0][0], 1);
+    // second write: 90 -> 99: map bit at once with the old BG_EN (98), BG_EN one dot later
+    assert.deepEqual(seen.slice(2).map(([, v]) => v), [0x98, 0x99]);
+    assert.equal(seen[3][0] - seen[2][0], 1);
+    assert.equal(seen[2][0] - seen[0][0], 20, 'both first steps at -2 of their M-cycle');
+});
+
+test('gbaMode: mooneye misc/boot_regs-A passes on CGB hardware with cpu.gbaMode, fails without', { skip: !existsSync(BOOT_REGS_A) && 'tests/roms not downloaded' }, () => {
+    const run = (gba) => quiet(() => {
+        const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+        const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+        mmu.verbose = false;
+        mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu, apu, io });
+        mmu.loadRom(new Uint8Array(readFileSync(BOOT_REGS_A)));
+        mmu.cgbHardware = true; // the ROM has a DMG header: compatibility mode on CGB hardware
+        cpu.gbaMode = gba;
+        cpu.reset(true, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        for (let i = 0; i < 2000000; i++) {
+            if (mmu.readByte(cpu.pc) === 0x40) break; // LD B,B: done
+            cpu.step();
+        }
+        return [cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l].join(',');
+    });
+    assert.equal(run(true), '3,5,8,13,21,34');
+    assert.notEqual(run(false), '3,5,8,13,21,34');
 });
 
 test('IF write: the CPU write lands one T-cycle after the M-cycle edge (PPU one T-cycle ahead)', () => {
