@@ -508,11 +508,14 @@ export class CPU {
                 // prefetching the next opcode; SameBoy halt(): GB_advance_cycles(gb, 4) before checking):
                 // a request raised in that M-cycle still gives the HALT bug (IME=0) or a dispatch without
                 // the wake M-cycle (IME=1). Gambatte halt/late_m0irq_halt_dec_scx2_2/_scx3_2, AGE
-                // halt-m0-interrupt.
+                // halt-m0-interrupt. With IME=1 the dispatch pushes the address of the HALT itself, which
+                // runs again after the handler (SameBoy halt(): gb->pc-- when IME is set; Gambatte
+                // halt/late_m0int_halt_m0stat_scx2_3a, _scx3_3a, _scx3_3b).
                 this.special &= ~S_HALTED;
                 this.justHalted = false;
                 this.hdmaLatch = false;
                 if (!this.ime) this.special |= S_HALT_BUG;
+                else this.pc = (this.pc - 1) & 0xFFFF;
             }
         }
         if (this.special & S_HALTED) {

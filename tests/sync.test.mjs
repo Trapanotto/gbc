@@ -141,10 +141,13 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
         return ppu.writePhase(addr, val) - ppu.writePhase0(addr, val);
     };
     // writePhase = the table + PIPE_WP (1 T-cycle, 2 in double speed; FITTED, see ppu.js) for
-    // the registers the pixel pipeline reads; not for STAT, LY, LYC, WY and the LCD enable bit
+    // the registers the pixel pipeline reads; not for STAT, LY, LYC, WY and the LCD enable bit,
+    // nor for SCY in CGB double speed (FITTED exception, see ppu.js)
     for (const ds of [false, true]) for (const cgb of [false, true]) {
         if (ds && !cgb) continue;
-        for (const a of [0xFF42, 0xFF43, 0xFF47, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
+        for (const a of [0xFF43, 0xFF47, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
+        assert.equal(q(cgb, ds, 0xFF42, 1), ds ? 0 : 1);
+        assert.equal(q(cgb, ds, 0xFF40, 0x95), ds ? 0 : 1); // OBJ size alone
         assert.equal(q(cgb, ds, 0xFF40, 0x93), ds ? 2 : 1);
         for (const a of [0xFF41, 0xFF44, 0xFF45, 0xFF4A]) assert.equal(q(cgb, ds, a, 1), 0);
         assert.equal(q(cgb, ds, 0xFF40, 0x11), 0);

@@ -426,7 +426,8 @@ test('LY=153 quirk: LY reads 153 for 4 dots (CGB-D: 8), then 0; LYC=0 matches on
     const rows = (spec) => spec.flatMap(([n, ly, f]) => Array.from({ length: n }, () => [ly, f]));
     assert.deepEqual(seq(false, 153, 12), rows([[4, 153, 0], [2, 0, 1], [4, 0, 0], [2, 0, 0]]));
     assert.deepEqual(seq(false, 0, 12), rows([[4, 153, 0], [2, 0, 0], [4, 0, 0], [2, 0, 1]]));
-    assert.deepEqual(seq(true, 153, 12), rows([[2, 153, 0], [4, 153, 1], [4, 0, 1], [2, 0, 0]]));
+    // (CGB: the first read, in the dot LY becomes 153, returns 152 & 153 - PPU.lyRead, AGE lcd-align-ly)
+    assert.deepEqual(seq(true, 153, 12), rows([[1, 152, 0], [1, 153, 0], [4, 153, 1], [4, 0, 1], [2, 0, 0]]));
     // LYC = 0: the interrupt comes from line 153 (V + 12, requested a dot later: LYC_IRQ_LAG); line 0 gives no new edge
     const { ppu, mmu } = makePpu();
     ppu.writeByte(0xFF45, 0);

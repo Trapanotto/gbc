@@ -815,6 +815,14 @@ const HDMA_AFTER_IRQ = 1;      // HBlank DMA request, dots after the mode-0 requ
 // old line start, sees writes one dot early; 0 fails 177 ROMs (Mealybug ppu, gambatte
 // bgtiledata/bgtilemap/scy/scx_during_m3). The real fix is one dot in the line model's dot
 // numbering (dot 0 = L + 81 here, SameBoy's fetcher starts at L + 86 with a 6-dot first fetch).
+// Exception, FITTED: in CGB double speed the two registers that only select a tile row - SCY
+// and the OBJ size bit (an LCDC write changing nothing else) - reach the line model at SameBoy's
+// phase itself (cgb_double map: SCY READ_OLD 0, LCDC_CGB_DOUBLE -2) without this correction.
+// With it, all 15 Gambatte scy/scy_during_m3*_ds_* (first and last tile column, writes 2 dots
+// apart) and the 7 sprites/late_sizechange*_ds_1 are one double-speed M-cycle late (half the
+// correction passes them as well). Everything else (SCX, LCDC map / tile data / window bits, WX,
+// palettes) needs the full correction in double speed too (bgtiledata, bgtilemap, scx_during_m3,
+// window, cgbpal_m3 fail without it).
 const PIPE_WP = 1;
 const SPD_SHIFT = 1;
 const C153 = 4;
@@ -1052,7 +1060,7 @@ class PPU {
         this.spOrder = new Uint8Array(10);    // priority order, winner first
         this.spH16 = false;                   // object height at scan time
         this.penOrder = new Uint8Array(10);   // scratch for computeMode3Len
-        this.penSeen = new Int16Array(10);
+        this.penSeen = new Int16Array(11);
 
         // Line state
         this.lineScx7 = 0;         // SCX & 7 latched at the start of mode 3
@@ -1337,7 +1345,7 @@ class PPU {
                 return this.stat | 0x80;
             case 0xFF42: return this.scy;
             case 0xFF43: return this.scx;
-            case 0xFF44: return this.ly;
+            case 0xFF44: return this.lyRead();
             case 0xFF45: return this.lyc;
             case 0xFF47: return this.bgp;
             case 0xFF48: return this.obp0;
@@ -1351,6 +1359,28 @@ class PPU {
             case 0xFF6B: return this.palBlocked() ? 0xFF : this.cgbObjPal[this.obpi & 0x3F];
         }
         return 0xFF;
+    }
+
+    // LY read. CGB: LY changes bit by bit, so a read in the dots just before the change returns the old
+    // AND the new value (LY & (LY + 1)). Measured against AGE lcd-align-ly (its expected rows "glitch:
+    // LY & (LY + 1)"; SameBoy has no such glitch, it changes LY with one write). On this timeline (L = the
+    // start of the next line on the 456-dot grid; the LY register of lines 1-143 changes at L, that of
+    // lines 144-153 at V + 2 = L - 1): the glitch covers the reads at L - 1 (CGB-D/E in single speed, all
+    // models in double speed) and at L - 2 and L - 1 (CGB-B/C in single speed); L - 3 reads the old, L the
+    // new value (lines 144-153: V + 3 - w .. V + 2). Not on the DMG (no data).
+    lyRead() {
+        const ly = this.ly;
+        if (!this.mmu.cgbHardware || !(this.lcdc & 0x80)) return ly;
+        const w = !this.dsNow() && this.cgbRevision === 'C' ? 2 : 1;
+        if (this.inV) {
+            const c = this.cycles;
+            return (c >= 3 - w && c <= 2 && this.vstep <= 1) ? ((this.vline - 1) & this.vline) : ly;
+        }
+        if (this.mode === 0 && !this.lcdOnLine && ly < 143) {
+            const rem = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hbAdj - this.cycles; // dots to L
+            if (rem >= 1 && rem <= w) return ly & (ly + 1);
+        }
+        return ly;
     }
 
     // At the start of lines 1-153 (see lineStart / vbLine) the PPU compares no line with LYC (SameBoy display.c:
@@ -1405,6 +1435,10 @@ class PPU {
         // LCD-on line: SameBoy sets oam_write_blocked 2 dots before STAT shows mode 3 (display
         // states 2/34: MODE2_LENGTH - 4 dots after the LCD start, then a 2-dot sleep).
         if (this.lcdOnLine && m === 0) return this.cycles >= LCD_ON_M3 - 2;
+        // DMG: oam_write_blocked is only set by display state 7 (L + 1); at L itself (state 6, STAT already
+        // 0) a write still lands (gbmicrotest oam_write_l0_e, mooneye lcdon_write_timing-GS). The CGB blocks
+        // from state 35, 2 dots before L (not changed here).
+        if (m === 2 && this.m2a && !this.mmu.cgbHardware) return false;
         return m === 3 || (m === 2 && this.cycles < MODE2_DOTS - 4);
     }
 
@@ -1465,7 +1499,11 @@ class PPU {
         if (i < 0 || i >= 0x30) return 0;
         if (i === 1 || i === 4 || i === 5 || i === 0x0A || (i === 0 && ((val ^ this.lcdc) & 0x80))) return this.writePhase0(addr, val);
         const io = this.mmu.ioHandler;
-        return this.writePhase0(addr, val) + PIPE_WP * (io && io.doubleSpeed ? 2 : 1);
+        if (io && io.doubleSpeed) {
+            const rowReg = i === 2 || (i === 0 && (val ^ this.lcdc) === 0x04); // SCY, OBJ size alone
+            return this.writePhase0(addr, val) + (rowReg && this.mmu.cgbHardware ? 0 : 2 * PIPE_WP);
+        }
+        return this.writePhase0(addr, val) + PIPE_WP;
     }
 
     writePhase0(addr, val) {
@@ -2315,11 +2353,22 @@ class PPU {
         // is active), it keeps testing the pair the bus held last - the last entry read before
         // the DMA (or, for the first lines, entry 39 of the previous scan). A halted CPU stops the
         // DMA and the scan adds nothing (CGB before E, see above).
-        const dma = this.mmu.dmaActive && this.mmu.dmaOamWord() >= 0;
-        const cpu = dma ? this.mmu.ioHandler && this.mmu.ioHandler.cpu : null;
+        // The DMA takes the bus from 2 T-cycles into the M-cycle after the one that wrote FF46
+        // (its setup M-cycle, dmaStart 1; the CPU clocks the PPU M-cycle by M-cycle then, so
+        // that M-cycle ends now), for the OAM read of an entry at SCAN_CGB + 2i on both models
+        // (the DMG tests it 2 dots later, SCAN_DMG). Gambatte oamdma/late_sp{00,01,02,39}{x,y}_*
+        // (single and double speed, DMG and CGB) pin it: read 1 T after the write's M-cycle: not
+        // taken, 3 T after: taken (double speed: 2 T after: taken).
+        const mmu = this.mmu;
+        const ds = !!(mmu.ioHandler && mmu.ioHandler.doubleSpeed);
+        const dmaFrom = (mmu.dmaActive && mmu.dmaOamWord() >= 0) ? -999
+            : (mmu.dmaStart === 1 ? this.cycles - (ds ? 1 : 2) : 999);
+        const dma0 = dmaFrom < 999;
+        const cpu = dma0 ? mmu.ioHandler && mmu.ioHandler.cpu : null;
         const halted = !!(cpu && cpu.halted);
         for (; i < n; i++) {
             let by, bx;
+            const dma = dma0 && SCAN_CGB + 2 * i >= dmaFrom;
             if (dma && !halted) { by = this.busY; bx = this.busX; } else {
                 by = this.busY = oam[i << 2]; bx = this.busX = oam[(i << 2) + 1];
                 if (dma) continue;
@@ -2660,16 +2709,21 @@ class PPU {
                 continue;
             }
             // Objects starting at this pixel (while the fine scroll is discarded: OAM X = 0 matches
-            // at the pixel that ends the discard)
+            // at the pixel that ends the discard). CGB: fetched whether or not OBJ_EN is set
+            // (SameBoy display.c: OBJ_EN || GB_is_cgb; the mixer hides them, see lmPixel).
             const ox = m.lx < -8 ? m.lx + 8 - (this.scx & 7) : m.lx;
             while (m.sprIdx < count && spX[ord[m.sprIdx]] < ox) m.sprIdx++;
             if (m.sprIdx < count && spX[ord[m.sprIdx]] === ox) {
                 const s = ord[m.sprIdx++];
-                if (lcdc & 0x02) {
+                if ((lcdc & 0x02) || !dmg) {
                     let st;
                     if (ox === -8) { // OAM X = 0
                         st = m.x0Used ? 6 : 11;
                         m.x0Used = true;
+                        // The object fetch leaves the BG fetcher past its tile-data step (SameBoy display.c: the
+                        // fetch waits until fetcher_state >= GET_TILE_DATA_HIGH_T2), so a later object on this
+                        // tile (X = 1..7 after X = 0) pays only the 6 dots, like a second object on any tile.
+                        m.tileUsed = true;
                     } else {
                         const j = 8 - m.fifoN;
                         st = (m.tileUsed || j >= 5) ? 6 : 11 - j;
@@ -2752,7 +2806,7 @@ class PPU {
                 const spX = this.spX, ord = m.ord, cnt = this.spCount;
                 const ox = m.lx < -8 ? m.lx + 8 - (this.scx & 7) : m.lx;
                 while (k < cnt && spX[ord[k]] < ox) k++;
-                const obj = (lcdc & 0x02) && k < cnt && spX[ord[k]] === ox && m.fifoN > 0;
+                const obj = ((lcdc & 0x02) || mmu.cgbHardware) && k < cnt && spX[ord[k]] === ox && m.fifoN > 0;
                 const pos = m.lx + (obj || m.fifoN === 0 ? 0 : 1);
                 const tx = pos < -8 ? (this.scx >> 3) : ((this.scx + pos + 8 - (!obj && mmu.cgbHardware ? 1 : 0)) >> 3);
                 m.bgX++;
@@ -2925,7 +2979,7 @@ class PPU {
             winStart = wx - 7; // < 0 for WX < 7: objects left of the screen see window tiles too
         }
         const count = this.spCount;
-        if (count && (lcdc & 0x02)) {
+        if (count && ((lcdc & 0x02) || this.mmu.cgbHardware)) { // CGB: fetched with OBJ_EN clear too (runLine)
             // objects in X order (insertion sort of <= 10 entries)
             const spX = this.spX, ord = this.penOrder, seen = this.penSeen;
             for (let i = 0; i < count; i++) {
@@ -2958,6 +3012,9 @@ class PPU {
                 if (!dup) {
                     seen[nSeen++] = key;
                     if (rem > 2) len += rem - 2;
+                    // OAM X = 0: its fetch leaves the tile then in the FIFO (BG X SCX - 8 .. SCX - 1)
+                    // fetched (see runLine); objects at X 1-7 still on it pay 6 dots
+                    if (x === -8) seen[nSeen++] = -8 >= winStart ? 0x100 | (((-1 - wx) >> 3) & 0xFF) : ((scx - 8) >> 3) & 0xFF;
                 }
                 len += 6;
                 drawn = true;
@@ -3907,11 +3964,14 @@ class CPU {
                 // prefetching the next opcode; SameBoy halt(): GB_advance_cycles(gb, 4) before checking):
                 // a request raised in that M-cycle still gives the HALT bug (IME=0) or a dispatch without
                 // the wake M-cycle (IME=1). Gambatte halt/late_m0irq_halt_dec_scx2_2/_scx3_2, AGE
-                // halt-m0-interrupt.
+                // halt-m0-interrupt. With IME=1 the dispatch pushes the address of the HALT itself, which
+                // runs again after the handler (SameBoy halt(): gb->pc-- when IME is set; Gambatte
+                // halt/late_m0int_halt_m0stat_scx2_3a, _scx3_3a, _scx3_3b).
                 this.special &= ~S_HALTED;
                 this.justHalted = false;
                 this.hdmaLatch = false;
                 if (!this.ime) this.special |= S_HALT_BUG;
+                else this.pc = (this.pc - 1) & 0xFFFF;
             }
         }
         if (this.special & S_HALTED) {

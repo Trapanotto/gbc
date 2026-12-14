@@ -1306,8 +1306,14 @@ export class MMU {
     unhaltHdma(dispatch = false) {
         const h = this.hdmaHalt;
         this.hdmaHalt = HDMA_HALT_LOW;
-        // a request the PPU still has to make for this HBlank is left to it
-        if (h === HDMA_HALT_REQ || (h === HDMA_HALT_LOW && this.hdmaLine() && !this.ppu.hdmaDue)) {
+        // The line is sampled at the wake: in the HBlank DMA period (mode 0) the block is requested now,
+        // also when the PPU has yet to raise its own request for this HBlank, which it then no longer
+        // makes (Gambatte Memory::event intevent_interrupts/intevent_unhalt: flagHdmaReq if
+        // isHdmaPeriod(cc) = from the line's mode-0 time on). With an interrupt to dispatch the copy
+        // comes first (there: if (cc >= eventTime(intevent_dma)) break; before interrupt()).
+        // Gambatte irq_precedence/hdma_vs_m0_scx2_halt, late_hdma_vs_tima_scx2_halt_1.
+        if (h === HDMA_HALT_REQ || (h === HDMA_HALT_LOW && this.hdmaLine())) {
+            if (this.ppu.hdmaDue) this.ppu.hdmaDue = false;
             this.hdmaRun = true;
             this.runHdma(h === HDMA_HALT_REQ && !dispatch);
         }

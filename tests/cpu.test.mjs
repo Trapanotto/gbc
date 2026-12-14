@@ -506,7 +506,7 @@ test('EI; HALT with an interrupt already pending: serviced at once, returns to t
     assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x101);
 });
 
-test('HALT with IME=1 and an interrupt already pending services it, returning after the HALT', () => {
+test('HALT with IME=1 and an interrupt pending at its decision services it, returning to the HALT', () => {
     const { cpu, mmu } = mk([0xFB, 0x00, 0x76, 0x00]); // EI; NOP; HALT
     cpu.step(); cpu.step(); // IME=1 now
     mmu.ie = 0x00; mmu.io[0x0F] = 0x01; // requested but masked by IE
@@ -514,10 +514,11 @@ test('HALT with IME=1 and an interrupt already pending services it, returning af
     assert.equal(cpu.halted, true);
     mmu.ie = 0x01; // now pending, in the M-cycle after HALT's fetch, where HALT decides (Gambatte
     // HALT checks pendingIrqs after prefetching; SameBoy halt() advances 4 T first): no halt, no
-    // wake M-cycle, a plain 5-M-cycle dispatch
+    // wake M-cycle, a plain 5-M-cycle dispatch; it pushes the HALT's own address (SameBoy halt():
+    // pc-- with IME set), so the HALT runs again after RETI
     assert.equal(cpu.step(), 20);
     assert.equal(cpu.pc, 0x40);
-    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x103);
+    assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x102);
 });
 
 // ---- STOP / CGB speed switch ----

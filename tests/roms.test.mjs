@@ -298,6 +298,12 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             if (letters.includes('E') || letters.includes('D')) out.push({ model: 'cgb', rev: 'E', k: 'cgb-e' });
             return out;
         };
+        // AGE ROMs whose DMG-C run depends on uncontrolled LCD state: the (*) rows of EXPECTED_TIMING_RESULTS in
+        // oam/oam-write.inc ("This line seems to depend on when the LCD was last switched off"). Only the single-speed
+        // (*) rows mismatch here; the double-speed rows are not measured on DMG.
+        const AGE_LCD_STATE_DEPENDENT = new Map([
+            ['age-test-roms/oam/oam-write-dmgC.gb', 'DMG-C (*) rows depend on when the LCD was last switched off (AGE oam-write.inc)'],
+        ]);
         const byDir = new Map();
         for (const f of walk(age)) {
             const base = path.basename(f).replace(/\.gb$/, '');
@@ -308,6 +314,12 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             const cs = [];
             for (const [tag] of items) if (!runsFor(tag).length) exclude('age-test-roms', `${rel(f)}@${tag}`, 'CGB revision not modelled');
             for (const [tag, ref] of items) for (const r of runsFor(tag)) {
+                // AGE oam/oam-write.inc, EXPECTED_TIMING_RESULTS: "(*) DMG-C: This line seems to depend on when the LCD was
+                // last switched off." Only the DMG-C run of this ROM is excluded; the CGB runs of other ROMs are unaffected.
+                if (AGE_LCD_STATE_DEPENDENT.has(rel(f)) && tag === 'dmgC') {
+                    exclude('age-test-roms', `${rel(f)}@${r.k}`, AGE_LCD_STATE_DEPENDENT.get(rel(f)));
+                    continue;
+                }
                 cs.push({
                     key: `${rel(f)}@${r.k}`, file: f, ref: ref || undefined,
                     opts: { model: r.model, cgbRevision: r.rev, maxFrames: 600, stopOnLdBB: true, captureFrame: !!ref, clock: 'emulated' },
