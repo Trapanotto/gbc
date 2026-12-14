@@ -118,8 +118,11 @@ test('DMG boot ROM: power-on state at PC 0', () => {
     assert.equal(m.mmu.readByte(0xFF00), 0xCF);
     assert.equal(m.io.serialCycles, 0);
     assert.equal(m.mmu.readByte(0xFF02) & 0x81, 0);
-    // memory cleared
-    assert.ok(m.mmu.vram.every((v) => v === 0) && m.mmu.wram.every((v) => v === 0) && m.mmu.hram.every((v) => v === 0));
+    // VRAM and HRAM cleared; WRAM holds the DMG power-on pattern (FF where address bit 8 is clear, 00 where set)
+    assert.ok(m.mmu.vram.every((v) => v === 0) && m.mmu.hram.every((v) => v === 0));
+    assert.ok(m.mmu.wram.every((v) => v === 0x00 || v === 0xFF));
+    assert.equal(m.mmu.readByte(0xDE00), 0xFF);
+    assert.equal(m.mmu.readByte(0xDF00), 0x00);
 });
 
 test('DMG boot ROM: visible below 0100 until FF50, cartridge after', () => {

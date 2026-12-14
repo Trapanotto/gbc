@@ -68,6 +68,7 @@ const S_HALTED = 1;    // in HALT, waiting for an interrupt
 const S_EI = 2;        // EI executed: IME turns on after the next instruction
 const S_HALT_BUG = 4;  // next opcode fetch does not increment PC
 const S_LOCKED = 8;    // executed an illegal opcode: the CPU hangs until reset()
+const S_PREFETCH = 16; // the next opcode was fetched before a VRAM DMA (see prefetch)
 
 // T-cycle positions inside an M-cycle (see the header comment).
 const MCYCLE = 4;
@@ -134,6 +135,7 @@ export class CPU {
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
         this.justHalted = false; // in the first M-cycle of HALT (see haltExtra)
         this.hdmaLatch = false;  // HALT has not latched the HBlank DMA line yet (see latchHdma)
+        this.prefetchOp = 0;     // the opcode fetched before a VRAM DMA (S_PREFETCH, see prefetch)
         // OAM DMA is paused while the CPU is halted (Gambatte updateOamDma copies nothing while
         // halted): it runs through the M-cycle after HALT's opcode fetch (Memory::halt:
         // updateOamDma(cc + 4)) and stands still through the wake M-cycle (intevent_interrupts:
@@ -179,8 +181,9 @@ export class CPU {
     // see IO.bootLocked for the latch when FF50 is written).
     reset(isCGB = false, cgbFeatures = isCGB) {
         const mmu = this.mmu;
-        // First reset after the memory was powered on (MMU.powerOnState): CGB work RAM comes up with noise.
-        if (mmu.wramPristine) { mmu.wramPristine = false; if (isCGB || mmu.cgbHardware) mmu.randomizeWram(); }
+        // First reset after the memory was powered on (MMU.powerOnState): CGB work RAM comes up with
+        // noise, DMG work RAM with its bit-8 pattern (MMU.dmgWram).
+        if (mmu.wramPristine) { mmu.wramPristine = false; if (isCGB || mmu.cgbHardware) mmu.randomizeWram(); else mmu.dmgWram(); }
         const headerCgb = () => {
             const r = mmu.rom, c = r && r.length > 0x143 ? r[0x143] : 0;
             return c === 0x80 || c === 0xC0;
@@ -500,6 +503,19 @@ export class CPU {
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
 
         if (this.special & S_HALTED) {
+            if (this.justHalted && pending !== 0) {
+                // HALT decides one M-cycle after its opcode fetch (Gambatte HALT: pendingIrqs(cc) after
+                // prefetching the next opcode; SameBoy halt(): GB_advance_cycles(gb, 4) before checking):
+                // a request raised in that M-cycle still gives the HALT bug (IME=0) or a dispatch without
+                // the wake M-cycle (IME=1). Gambatte halt/late_m0irq_halt_dec_scx2_2/_scx3_2, AGE
+                // halt-m0-interrupt.
+                this.special &= ~S_HALTED;
+                this.justHalted = false;
+                this.hdmaLatch = false;
+                if (!this.ime) this.special |= S_HALT_BUG;
+            }
+        }
+        if (this.special & S_HALTED) {
             if (this.hdmaLatch) this.latchHdma();
             if (pending === 0) {
                 this.dmaFrozen = true; // OAM DMA pauses (see dmaFrozen)
@@ -518,6 +534,7 @@ export class CPU {
         }
 
         if (this.ime && pending !== 0) {
+            this.special &= ~S_PREFETCH; // the fetched opcode is discarded
             // EI; HALT with an interrupt pending: the HALT bug meets the dispatch, which
             // pushes the address of the HALT itself (it runs again after RETI).
             if (this.special & S_HALT_BUG) {
@@ -534,7 +551,16 @@ export class CPU {
         if (ei) this.special &= ~S_EI;
 
         const pc = this.pc;
-        const opcode = this.rd(pc);
+        let opcode;
+        if (this.special & S_PREFETCH) { // fetched before a VRAM DMA: its M-cycle is still counted here
+            this.special &= ~S_PREFETCH;
+            opcode = this.prefetchOp;
+            if (opcode > 0xFF) { // VRAM lock as of the fetch (see prefetch)
+                const mmu = this.mmu;
+                opcode = mmu.ppuBlocks && this.ppu !== null && this.ppu.vramBlocked() ? 0xFF : opcode & 0xFF;
+            }
+            this.pend += 4;
+        } else opcode = this.rd(pc);
         if (this.special & S_HALT_BUG) {
             this.special &= ~S_HALT_BUG; // HALT bug: PC is not incremented for this fetch
         } else {
@@ -561,11 +587,11 @@ export class CPU {
     // GB_cpu_run: a halted CGB samples IE & IF before its 4-T-cycle step, a halted DMG after 2 of
     // them, but in its first halted M-cycle (just_halted) like the CGB; Gambatte Memory::event
     // intevent_interrupts: cc += 4 * (isCgb() || cc - irqTime < 2)): always on CGB and in the
-    // first halted M-cycle; on the DMG otherwise when the request was raised in the last
+    // first halted M-cycle (a request there ends HALT before this, see stepSpecial); on the DMG otherwise when the request was raised in the last
     // HALT_LATE_T + 1 T-cycles up to the sample (this core samples at the end of the M-cycle,
     // SameBoy 2 T-cycles into it). The timer, serial and joypad raise IF on the M-cycle edge.
     haltExtra(pending) {
-        if (this.mmu.cgbHardware || this.justHalted || (pending & ~0x03) !== 0) return true;
+        if (this.mmu.cgbHardware || (pending & ~0x03) !== 0) return true;
         const ppu = this.ppu; // no PPU timing (unit-test buses): an LCD request raised long ago
         return ppu !== null && typeof ppu.irqAge === 'function' && ppu.irqAge() <= HALT_LATE_T;
     }
@@ -588,6 +614,26 @@ export class CPU {
         if (this.bus === null || typeof this.mmu.unhaltHdma !== 'function') return;
         this.sync();
         if (this.mmu.unhaltHdma(dispatch)) this.special |= S_HALT_BUG;
+    }
+
+    // A VRAM DMA (MMU.runHdma) runs between the opcode fetch of the next instruction and its
+    // execution (SameBoy GB_cpu_run: GB_hdma_run after cycle_read of the opcode; Gambatte
+    // intevent_dma: interrupter_.prefetch before Memory::dma): the opcode is read before the copy,
+    // its operands after it. Only visible when the CPU executes from VRAM (Gambatte
+    // dma/hdma_pc_7ffe, late_gdma_pc_7ffe). Called by the MMU before it copies. An opcode already
+    // fetched is kept (Gambatte Interrupter::prefetch: if (!prefetched_)): HALT that withdraws an HBlank
+    // DMA request latches the opcode after it at its decision (halt = true, from MMU.haltHdma; Gambatte HALT reads
+    // opcode_ and Memory::halt returns prefetched; hdma_transition_7fffhalt_inc_m3unhalt).
+    prefetch(halt = false) {
+        if ((this.special & S_PREFETCH) !== 0 || (this.pc & 0xE000) !== 0x8000) return;
+        if ((this.special & S_LOCKED) !== 0 || (!halt && (this.special & S_HALTED) !== 0)) return;
+        const mmu = this.mmu;
+        // Before a copy (the M-cycle edge of the fetch is still ahead: the copy runs at the start of the
+        // advance that covers the fetch M-cycle) the byte is taken now and the VRAM lock applied at the
+        // fetch (prefetchLock); HALT's latch is at its own time.
+        if (halt || !mmu.vram) this.prefetchOp = mmu.readByte(this.pc);
+        else this.prefetchOp = mmu.vram[(mmu.vramBank | 0) * 8192 + (this.pc & 0x1FFF)] | 0x100;
+        this.special |= S_PREFETCH;
     }
 
     // Interrupt dispatch, 5 M-cycles: two idle cycles, push PC high, push PC
@@ -878,12 +924,18 @@ export class CPU {
         if (hd) {
             if (mmu.hdmaRun) mmu.runHdma(); // requested before STOP: copied first
             this.latchHdma();
+            this.special &= ~S_PREFETCH; // STOP keeps its own opcode latch (the operand, see below)
             const p0 = this.pend;
             prefetched = mmu.stopHdma(up);
             // a block copied during the pause does not stall the CPU beyond it
             this.pend = p0;
         }
         if (divReset) io.speedSwitchDivReset(); else io.resetDiv();
+        // OAM DMA stands still from the operand read to the end of the pause, as in HALT (Gambatte
+        // Memory::stop(cc) with cc the start of the operand M-cycle: updateOamDma(cc + 4), i.e. through
+        // this core's operand access at the M-cycle's end, then intreq_.halt(); see dmaFrozen). Gambatte
+        // oamdmasrcC0_speedchange_readC000, hdma_transition_speedchange_oamdma.
+        this.dmaFrozen = true;
         if (up) { this.pend += 8; left -= 8; this.sync(); }
         if (divReset) io.setDoubleSpeed(up); else io.doubleSpeed = up;
         while (left > 0) {
@@ -892,6 +944,8 @@ export class CPU {
             left -= 4;
             this.sync();
         }
+        this.sync();
+        this.dmaFrozen = false;
         if (hd) {
             this.special &= ~S_HALTED;
             this.sync();
@@ -1351,6 +1405,7 @@ export class CPU {
             locked: this.locked,
             justHalted: this.justHalted,
             dmaFrozen: this.dmaFrozen,
+            prefetchOp: (this.special & S_PREFETCH) !== 0 ? this.prefetchOp : -1,
             gbaMode: this.gbaMode
         };
     }
@@ -1375,6 +1430,8 @@ export class CPU {
         this.locked = !!data.locked;
         this.justHalted = !!data.justHalted; // absent in older states: false
         this.dmaFrozen = !!data.dmaFrozen && this.halted;
+        const pf = data.prefetchOp; // absent in older states: none
+        if (typeof pf === 'number' && pf >= 0) { this.prefetchOp = pf & 0x1FF; this.special |= S_PREFETCH; }
         this.gbaMode = !!data.gbaMode; // absent in older states: CGB
     }
 }

@@ -512,9 +512,10 @@ test('HALT with IME=1 and an interrupt already pending services it, returning af
     mmu.ie = 0x00; mmu.io[0x0F] = 0x01; // requested but masked by IE
     cpu.step();    // HALT really halts
     assert.equal(cpu.halted, true);
-    mmu.ie = 0x01; // now pending, in the first halted M-cycle: wake and dispatch one M-cycle
-    // later (SameBoy GB_cpu_run just_halted: that M-cycle samples like a CGB, see CPU.haltExtra)
-    assert.equal(cpu.step(), 24);
+    mmu.ie = 0x01; // now pending, in the M-cycle after HALT's fetch, where HALT decides (Gambatte
+    // HALT checks pendingIrqs after prefetching; SameBoy halt() advances 4 T first): no halt, no
+    // wake M-cycle, a plain 5-M-cycle dispatch
+    assert.equal(cpu.step(), 20);
     assert.equal(cpu.pc, 0x40);
     assert.equal(mmu.mem[0xDFEE] | (mmu.mem[0xDFEF] << 8), 0x103);
 });

@@ -427,13 +427,13 @@ test('LY=153 quirk: LY reads 153 for 4 dots (CGB-D: 8), then 0; LYC=0 matches on
     assert.deepEqual(seq(false, 153, 12), rows([[4, 153, 0], [2, 0, 1], [4, 0, 0], [2, 0, 0]]));
     assert.deepEqual(seq(false, 0, 12), rows([[4, 153, 0], [2, 0, 0], [4, 0, 0], [2, 0, 1]]));
     assert.deepEqual(seq(true, 153, 12), rows([[2, 153, 0], [4, 153, 1], [4, 0, 1], [2, 0, 0]]));
-    // LYC = 0: the interrupt comes from line 153 (V + 12); line 0 gives no new edge
+    // LYC = 0: the interrupt comes from line 153 (V + 12, requested a dot later: LYC_IRQ_LAG); line 0 gives no new edge
     const { ppu, mmu } = makePpu();
     ppu.writeByte(0xFF45, 0);
     ppu.writeByte(0xFF41, 0x40);
     stepUntil(ppu, () => ppu.ly === 153);
     mmu.io[0x0F] = 0;
-    ppu.step(9);
+    ppu.step(10);
     assert.equal(mmu.io[0x0F] & 2, 0);
     ppu.step(1);
     assert.equal(mmu.io[0x0F] & 2, 2);

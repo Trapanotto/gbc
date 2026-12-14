@@ -65,7 +65,9 @@ test('PPU.tick: CPU T-cycles in, dots out; double speed keeps the half dot', () 
     const a = mk(false), b = mk(false);
     for (let i = 0; i < 1000; i++) a.tick(1 + (i % 7));
     b.step(Array.from({ length: 1000 }, (_, i) => 1 + (i % 7)).reduce((s, v) => s + v, 0));
-    assert.deepEqual(a.save(), b.save());
+    const sa = a.save(), sb = b.save();
+    delete sa.dsLast; delete sb.dsLast; // only tick() follows the speed (see PPU.speedChanged)
+    assert.deepEqual(sa, sb);
 
     const c = mk(true), d = mk(true);
     c.tick(3);
@@ -77,6 +79,7 @@ test('PPU.tick: CPU T-cycles in, dots out; double speed keeps the half dot', () 
     assert.equal(c.halfT, t & 1);
     const sc = c.save(), sd = d.save();
     sc.halfT = sd.halfT = 0;
+    delete sc.dsLast; delete sd.dsLast;
     assert.deepEqual(sc, sd);
 });
 
