@@ -1231,7 +1231,7 @@ describe('pulse start delay (SameBoy NRx4 trigger, lf_div)', () => {
     function start(clk, wasActive, cgb = true, rev = 'E', ds = false) {
         const apu = powerOnModel(cgb);
         apu.cgbRevision = rev;
-        if (ds) apu.mmu = { cgbMode: cgb, ioHandler: { doubleSpeed: true } };
+        if (ds) { apu.mmu = { cgbMode: cgb, ioHandler: { doubleSpeed: true } }; apu.gridOdd = false; } // powered on in double speed
         apu.writeByte(0xFF17, 0xF0);
         apu.writeByte(0xFF18, 0x00);
         if (wasActive) apu.writeByte(0xFF19, 0x87);
@@ -1309,5 +1309,73 @@ describe('frame sequencer event inside the M-cycle', () => {
         apu.step(4);
         apu.divReset();                           // DIV reset cancels the pending edge (it clocks its own)
         assert.equal(apu.fsPending, false);
+    });
+});
+
+describe('odd tick grid in double speed (AGE spsw-ch2-lc-delay)', () => {
+    function expiry(odd) {
+        const apu = new APU();
+        const io = { doubleSpeed: true };
+        apu.mmu = { cgbMode: true, cgbHardware: true, ioHandler: io };
+        apu.writeByte(0xFF26, 0x80);
+        apu.gridOdd = odd;
+        apu.fsTimer = 8192 - 6;
+        apu.fsPending = false;
+        apu.step(2); apu.step(2);   // fsTimer 8190, then 8192 -> 0
+        const before = apu.fsStep;
+        apu.step(2);                // the M-cycle after the falling edge
+        const mid = apu.fsStep;
+        apu.step(2);
+        return [before, mid, apu.fsStep];
+    }
+    test('the DIV-APU event is one M-cycle later while the grid is odd', () => {
+        const even = expiry(false), odd = expiry(true);
+        assert.equal(even[1], (even[0] + 1) & 7);   // event due in the M-cycle after fsTimer reached 8190
+        assert.equal(odd[1], odd[0]);               // one M-cycle later
+        assert.equal(odd[2], (odd[0] + 1) & 7);
+    });
+    test('power-on parity, and every switch back to normal speed flips it', () => {
+        const apu = new APU();
+        const io = { doubleSpeed: false };
+        apu.mmu = { cgbMode: true, cgbHardware: true, ioHandler: io };
+        apu.writeByte(0xFF26, 0x80);
+        assert.equal(apu.gridOdd, true);
+        io.doubleSpeed = true; apu.step(4);
+        assert.equal(apu.gridOdd, true);
+        io.doubleSpeed = false; apu.step(4);
+        assert.equal(apu.gridOdd, false);
+        io.doubleSpeed = true; apu.step(4);
+        assert.equal(apu.gridOdd, false);
+        apu.writeByte(0xFF26, 0x00); apu.writeByte(0xFF26, 0x80); // power-on in double speed
+        assert.equal(apu.gridOdd, false);
+    });
+});
+
+describe('lf_div with an odd tick grid', () => {
+    test('double speed with an odd grid sees the other 1 MHz phase; normal speed and an even grid do not', () => {
+        const apu = new APU();
+        const io = { doubleSpeed: false };
+        apu.mmu = { cgbMode: true, cgbHardware: true, ioHandler: io };
+        apu.writeByte(0xFF26, 0x80);
+        apu.clk = 0;
+        const base = apu.lfDiv();
+        io.doubleSpeed = true;
+        apu.gridOdd = false;
+        assert.equal(apu.lfDiv(), base);
+        apu.gridOdd = true;
+        assert.equal(apu.lfDiv(), base ^ 1);
+        io.doubleSpeed = false;
+        assert.equal(apu.lfDiv(), base);
+    });
+    test('the grid parity is saved and restored (old states: even)', () => {
+        const apu = new APU();
+        apu.gridOdd = true;
+        const s = apu.save();
+        const b = new APU();
+        b.load(s);
+        assert.equal(b.gridOdd, true);
+        delete s.gridOdd;
+        b.load(s);
+        assert.equal(b.gridOdd, false);
     });
 });

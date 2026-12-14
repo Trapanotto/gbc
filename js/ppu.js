@@ -366,6 +366,7 @@ export class PPU {
         // the other renderer's timing).
         this.accuracy = 'accurate';
         this.scanIdx = 0;          // accurate: next OAM entry the mode-2 scan looks at (40 = done)
+        this.busY = 0; this.busX = 0; // mode-2 bus: Y/X of the last OAM entry the scan read
 
         // SGB State
         this.sgbMask = 0; // 0=Cancel, 1=Freeze, 2=Black, 3=Color0
@@ -906,6 +907,25 @@ export class PPU {
                     this.m2v144 = !late || (this.stat & val & 0x20) !== 0;
                     if (late) this.hold144 = this.hold144 || this.statLine;
                 }
+                // CGB: enabling the LY=LYC source just before a comparison that ends the current match
+                // does not request an interrupt (Gambatte LCD::statChangeTriggersStatIrqCgb: lycperiod
+                // needs lycCmp.timeToNextLy > 2).
+                // Gambatte's comparison point is a dot after ours (see FF45): timeToNextLy <= 2 cc is
+                // our last dot in single speed and nothing in double speed.
+                if (this.mmu.cgbHardware && this.lycLine && (val & ~this.stat & 0x40) && !this.dsNow()) {
+                    const n = this.nextCmp();
+                    if (n !== null && n.line !== this.lyc && n.dots <= 1) this.lycLine = false;
+                }
+                // CGB: HBlank enable cleared just before the mode-0 source rises: that rise still sees it
+                // (Gambatte MStatIrqEvent: statReg_ is only replaced if cc + 2 * cgb < the next event;
+                // doM0Event ORs both). Single speed: 2 cc less our 1-dot offset to Gambatte's event (see
+                // FF45) = 1 dot. Double speed: FITTED 2 T (the same rule gives 0; m0enable
+                // disable_scx5_ds_2 needs 2 or 3, 4 breaks disable_ds_1).
+                if (this.mmu.cgbHardware && (this.stat & ~val & 0x48) && this.toM0(2, 1)) {
+                    if (this.stat & ~val & 0x08) this.statKeep |= 0x08;
+                    // LY=LYC source switched off: it still blocks the mode-0 request (doM0Event uses statReg_)
+                    if ((this.stat & ~val & 0x40) && this.lycLine) this.statHold = true;
+                }
                 this.stat = (this.stat & 0x07) | (val & 0x78);
                 this.updateStatLine(true);
                 break;
@@ -922,7 +942,20 @@ export class PPU {
             case 0xFF45:
                 this.lyc = val;
                 if (this.lcdc & 0x80) {
+                    const was = this.lycLine;
                     this.updateLycFlag();
+                    // CGB: LYC changed within 5 + 1 - ds cc of the mode-0 event: the old match still blocks
+                    // the mode-0 request (Gambatte MStatIrqEvent::lycRegChange; less our 1-dot offset: double
+                    // speed 3 T). Single speed: FITTED 4 dots, not 5 - m0enable lycdisable_ff45_scx1_1 breaks
+                    // with 5 (likely the SCX = 1 mode-3 end, cf. cgbpal_m3 SCX 3/5).
+                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.toM0(3, 4)) this.statHold = true;
+                    if (this.lycLine && !was) {
+                        const n = this.nextCmp(true), ds = this.dsNow();
+                        // Gambatte lycRegChangeTriggersStatIrq: timeToNextLy <= 4 + 4 * ds + 2 * cgb (cc) compares the
+                        // next line; that comparison point is a dot after ours (nextCmp), hence the - 1 dot.
+                        const w = (4 + (ds ? 4 : 0) + (this.mmu.cgbHardware ? 2 : 0)) - (ds ? 2 : 1);
+                        if (n !== null && n.line !== val && (ds ? 2 * n.dots - (this.halfT ? 1 : 0) : n.dots) <= w) { this.lycLine = false; this.stat &= ~0x04; }
+                    }
                     this.updateStatLine(true);
                 }
                 break;
@@ -1030,9 +1063,13 @@ export class PPU {
             this.statLine = (this.stat & 0x40) !== 0 && this.lycLine;
             return;
         }
-        const s = this.stat;
-        line = (s & this.irqSources()) !== 0;
+        const src = this.irqSources();
+        if (this.statHold && (this.mode !== 3 || (src & 0x08))) this.statHold = false;
+        const s = this.stat | (this.statKeep & src);
+        if (this.statKeep & src) this.statKeep = 0;
+        line = (s & src) !== 0;
         if (!line && (s & 0x40) && this.lycLine) line = true;
+        if (this.statHold) line = line || this.statLine;
         if (line && !this.statLine && raise) this.raise(2);
         this.statLine = line;
     }
@@ -1064,6 +1101,8 @@ export class PPU {
         this.hdmaAt = 0;
         this.wyAt = -1;
         this.m2edge = false; // see updateStatLine
+        this.statHold = false; // CGB: the line stays as it is until the mode-0 source rises (see FF41/FF45)
+        this.statKeep = 0;   // CGB: STAT enable bits a late write cleared, still seen by the next source rise (see FF41)
         this.wx166 = false;  // DMG: this line starts in window mode (see step, mode 3 end)
         if (this.lycLine === undefined) this.lycLine = false; // LY=LYC interrupt source (see updateLycFlag)
         if (this.clk === undefined) { this.clk = 0; this.irqT = -100; this.late = 0; }
@@ -1291,7 +1330,11 @@ export class PPU {
         if (s === 0) return 2;
         if (s === 1) return this.mmu.cgbHardware && this.cgbRevision !== 'C' ? 4 : 6;
         if (s === 2) return 8;
-        if (s === 3) return 12;
+        // FITTED: CGB double speed compares line 0 with LYC one dot later (V + 13). SameBoy (V + 12 in
+        // both speeds) and Gambatte (lyc_irq.cpp schedule: frame cycle 153*456 + 6, scaled by the speed)
+        // have no such step; Gambatte ly0/lycint152_lyc0irq_late_retrigger_ds_1 needs it together with
+        // the five-M-cycle dispatch (cpu.js), and nothing else moves.
+        if (s === 3) return 12 + (this.dsNow() ? 1 : 0);
         return LINE_DOTS + VB_EARLY;             // line 0's L
     }
 
@@ -1303,6 +1346,35 @@ export class PPU {
         if (this.mode === 3) return this.cycles >= PB3;
         if (this.mode === 0 && !this.inV) return this.cycles < this.m0Lag() + (this.dsNow() ? PB0D : PB0);
         return false;
+    }
+
+    // The next LY=LYC comparison that changes the compared line: { line, dots until it } or null.
+    nextCmp(m0 = false) {
+        if (!(this.lcdc & 0x80)) return null;
+        if (!this.inV) {
+            if (this.mode === 2 && this.m2a) return { line: this.ly, dots: M2_LAG - this.cycles };
+            if (m0 && this.mode === 0 && !this.lcdOnLine) {
+                const r = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hbAdj - this.cycles;
+                return this.ly === 143 ? { line: 144, dots: r - VB_EARLY + 4 } : { line: this.ly + 1, dots: r + M2_LAG };
+            }
+            return null;
+        }
+        const s = this.vstep, v = this.vline;
+        if (v < 153) return s <= 1 ? { line: v, dots: 4 - this.cycles } : null;
+        if (s <= 1) return { line: 153, dots: this.vbDueAt(1) - this.cycles };
+        return { line: 0, dots: this.vbDueAt(3) - this.cycles };
+    }
+
+    vbDueAt(st) { const s = this.vstep; this.vstep = st; const d = this.vbDue(); this.vstep = s; return d; }
+
+    // CGB: true if the mode-0 STAT source rises within ds T-cycles (double speed) / ss dots (single speed).
+    toM0(ds, ss) {
+        if (this.mode !== 3 || !(this.lcdc & 0x80)) return false;
+        let len = this.accuracy === 'fast' ? this.mode3Len : this.m3End();
+        if (len < 0) len = this.predictMode3Len();
+        if (len < 0) return false;
+        const d = len - this.cycles;
+        return this.dsNow() ? 2 * d - (this.halfT ? 1 : 0) <= ds : d <= ss;
     }
 
     dsNow() { const io = this.mmu.ioHandler; return !!(io && io.doubleSpeed); }
@@ -1468,20 +1540,33 @@ export class PPU {
         // OAM DMA in progress: every entry read now is off-screen (Pan Docs "OAM DMA Transfer").
         // The CPU clocks the PPU M-cycle by M-cycle while a DMA runs, so it applies per entry.
         // Likewise while a speed-switch stall keeps OAM locked (speedStall).
-        if ((this.mmu.dmaActive && this.mmu.dmaOamWord() >= 0) || this.stallLock !== 0) { this.scanIdx = n; return; }
+        if (this.stallLock !== 0) { this.scanIdx = n; return; }
         const oam = this.mmu.oam, y = this.ly;
         const spO = this.spO, spX = this.spX, spRow = this.spRow;
         let count = this.spCount;
-        for (; i < n && count < 10; i++) {
-            const o = i << 2;
-            const sy = oam[o] - 16;
+        // OAM DMA running (CPU not halted): the scan does not fetch the entry's Y and X bytes
+        // (SameBoy add_object_from_index: mode2_y_bus / mode2_x_bus are only reloaded when no DMA
+        // is active), it keeps testing the pair the bus held last - the last entry read before
+        // the DMA (or, for the first lines, entry 39 of the previous scan). A halted CPU stops the
+        // DMA and the scan adds nothing (CGB before E, see above).
+        const dma = this.mmu.dmaActive && this.mmu.dmaOamWord() >= 0;
+        const cpu = dma ? this.mmu.ioHandler && this.mmu.ioHandler.cpu : null;
+        const halted = !!(cpu && cpu.halted);
+        for (; i < n; i++) {
+            let by, bx;
+            if (dma && !halted) { by = this.busY; bx = this.busX; } else {
+                by = this.busY = oam[i << 2]; bx = this.busX = oam[(i << 2) + 1];
+                if (dma) continue;
+            }
+            if (count >= 10) continue; // the entries are still read: they load the bus
+            const sy = by - 16;
             if (y < sy || y >= sy + ((this.lcdc & 0x04) ? 16 : 8)) continue;
-            spO[count] = o;
-            spX[count] = oam[o + 1] - 8;
+            spO[count] = i << 2;
+            spX[count] = bx - 8;
             spRow[count] = y - sy;
             count++;
         }
-        this.scanIdx = count < 10 ? i : 40;
+        this.scanIdx = i;
         this.spCount = count;
     }
 
@@ -1967,6 +2052,7 @@ export class PPU {
         const attr = mmu.oam[o + 3];
         const h16 = (this.lcdc & 0x04) !== 0;
         let t = mmu.oam[o + 2];
+        if (!hi) this.busY = t; // the tile byte travels over the scan's Y bus (SameBoy display.c, object fetch: mode2_y_bus)
         let py = this.spRow[s] & (h16 ? 15 : 7);
         if (attr & 0x40) py ^= h16 ? 15 : 7;
         if (h16) t &= 0xFE;
@@ -2358,13 +2444,14 @@ export class PPU {
                 ? this.predictMode3Len() : this.mode3Len,
             accuracy: this.accuracy,
             scanIdx: this.scanIdx,
+            busY: this.busY, busX: this.busX,
             lineScx7: this.lineScx7,
             selGlitch: this.selGlitch,
             hdmaDue: this.hdmaDue,
             lm: this.lm.slow ? this.saveLineModel() : null,
             linePending: this.linePending,
             winTriggered: this.winTriggered,
-            wx166: this.wx166,
+            wx166: this.wx166, statKeep: this.statKeep, statHold: this.statHold,
             skipFrame: this.skipFrame,
             lyCmp: this.lyCmp,
             lcdOnLine: this.lcdOnLine,
@@ -2471,6 +2558,8 @@ export class PPU {
         this.selGlitch = 0;
         this.hdmaDue = !!data.hdmaDue && this.mode === 0;
         this.wx166 = !!data.wx166; // absent in older states
+        this.statKeep = (data.statKeep | 0) & 0x08;
+        this.statHold = !!data.statHold;
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;
             this.lineScx7 = data.lineScx7 || 0;
@@ -2504,6 +2593,7 @@ export class PPU {
         }
         // Accurate mode's OAM scan position (absent in older and in fast-mode states: a scan
         // in progress starts over; spO.. then hold the previous line's objects).
+        this.busY = (data.busY | 0) & 0xFF; this.busX = (data.busX | 0) & 0xFF; // absent in older states: 0 (nothing on the bus)
         if (typeof data.scanIdx === 'number' && (data.accuracy !== 'fast' || this.accuracy === 'fast' || this.mode !== 2)) {
             this.scanIdx = Math.max(0, Math.min(40, data.scanIdx | 0));
         } else if (this.mode === 2) {

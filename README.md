@@ -69,7 +69,7 @@ node tools/fetch-test-roms.mjs
 Das Skript lädt außerdem dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite, rtc3test sowie Gambatte, wilbertpol, GBMicrotest, AGE und weitere Suiten (teils Bildvergleiche
 gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/main.js`) mit einem nachgebauten DOM.
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 5844 von 6234 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 5914 von 6234 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 ## Genauigkeit

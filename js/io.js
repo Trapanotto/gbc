@@ -13,7 +13,7 @@ const TAC_BIT = [9, 3, 5, 7];
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
 const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
-const ACK_WINDOW = 4;   // T-cycles after the interrupt acknowledge in which a request of the same timer/serial source is merged with it (+4 on CGB)
+const ACK_WINDOW = 2;   // T-cycles after the IF clear in which a request of the same timer/serial source is merged with it (+2 on CGB)
 const MCYCLE = 4;       // T-cycles per CPU M-cycle
 const RELOAD_DELAY = 4; // T-cycles from a TIMA overflow to the TMA reload + interrupt (one M-cycle)
 const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div)
@@ -668,13 +668,12 @@ export class IO {
     // just before the clear). A request of the same source that is raised within the next ACK_WINDOW
     // T-cycles (one M-cycle more on CGB) is merged with the acknowledged one: Gambatte Memory::ackIrq
     // runs the serial and timer events slightly ahead of the clear (cc + 3 + cgb / cc + 2 + cgb in its
-    // clock). The window here is measured from the dispatch's IE & IF sample point (the end of the
-    // low-byte push M-cycle, CPU.dispatch) and bracketed by Gambatte
+    // clock). The window here is measured from the CPU's clear point and bracketed by Gambatte
     // tima/tc00_irq_late_retrigger_{1,2,3,ds_1,ds_2} and serial/start_wait_trigger_int8_read_if_*
     // (it does not shrink in double speed).
     ackIrq(bit) {
         this.ackTimer = this.ackSerial = false;
-        const w = ACK_WINDOW + (this.cgbHardware ? MCYCLE : 0);
+        const w = ACK_WINDOW + (this.cgbHardware ? 2 : 0);
         if (bit === 0x04) {
             this.ackTimer = this.timerIrqIn() <= w;
         } else if (bit === 0x08) {

@@ -85,13 +85,15 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  *   at PC=0 in power-on state (mmu.startBoot). Without it the post-boot register state is set directly.
  * @param {boolean} [opts.gba] CGB hardware as a Game Boy Advance (cpu.gbaMode); implied for Mooneye '-A' ROMs, which
  *   also run as model 'cgb' unless a model is given.
+ * @param {Array<[number, number]>} [opts.patch] byte patches [fileOffset, value] applied to the ROM image before loading
+ *   (the Blargg oam_bug 7-timing_effect mirror patch, see tests/roms.test.mjs; the file on disk is not changed).
  * @param {'accurate'|'fast'} [opts.accuracy] PPU renderer (ppu.accuracy); default: env ROM_ACCURACY, else 'accurate'.
  * @returns {Promise<{status:'pass'|'fail'|'timeout'|'crash'|'break'|'done', detail:string, frames:number,
  *   serial:string, cgbMode?:boolean, frame?:Uint8Array}>}
  */
 export async function runRom(romPath, {
     maxFrames = 3600, model = 'auto', stopOnLdBB = false, stopOnED = false, hramResult = false, audioProbe = false, runFrames = 0, captureFrame = false, inputs = [], clock = 'wall',
-    cgbRevision = 'D', apuRevision = '', accuracy = '', bootRom = null, gba = undefined,
+    cgbRevision = 'D', apuRevision = '', accuracy = '', bootRom = null, gba = undefined, patch = null,
 } = {}) {
     const savedLog = console.log, savedWarn = console.warn, savedInfo = console.info;
     console.log = console.warn = console.info = () => {};
@@ -111,7 +113,9 @@ export async function runRom(romPath, {
         if (agbRom && model === 'auto') model = 'cgb';
         if ('gbaMode' in cpu) cpu.gbaMode = gba !== undefined ? !!gba : agbRom;
         if (bootRom) { const r = mmu.loadBootRom(bootRom); if (!r.ok) throw new Error(r.reason); }
-        mmu.loadRom(new Uint8Array(readFileSync(romPath)));
+        const image = new Uint8Array(readFileSync(romPath));
+        if (patch) for (const [off, v] of patch) image[off] = v;
+        mmu.loadRom(image);
         if (model === 'dmg') mmu.cgbMode = mmu.cgbHardware = false;
         // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
         if (model === 'cgb') mmu.cgbHardware = true;

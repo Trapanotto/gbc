@@ -77,6 +77,14 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     const cgbHardwareTest = (file) => /^mooneye\//.test(rel(file)) && /-(C|cgb|cgbABCDE)\.gbc?$/.test(file);
     const dmgHardwareTest = (file) => /-(dmg\w*|G|GS)\.gbc?$/.test(file);
 
+    // Per-ROM byte patches [fileOffset, value] applied to the image in memory (runRom opts.patch), same mechanism as
+    // tests/oam-bug-timing.test.mjs. blargg oam_bug 7-timing_effect: the shell mirrors all its text into cartridge RAM
+    // from $A004 with no bound. The text is 8188 bytes long (it fills A004-BFFF at ~frame 798), then the mirror pointer
+    // leaves cartridge RAM and overwrites the ROM's own WRAM code, so the status byte never reaches a verdict (no CRC
+    // line, Passed or Failed is in the mirrored text at all). 0x43E7 = write_text_out in bank 1 -> RET disables the
+    // mirror only; the ROM's own CRC check and its status byte (0 = Passed) are then the verdict (~1309 frames).
+    const ROM_PATCHES = { 'blargg/oam_bug/rom_singles/7-timing_effect.gb': [[0x43E7, 0xC9]] };
+
     // [group, maxFrames, files, model?] (model as in runRom: default 'auto' = from the header)
     const blargg = path.join(romsDir, 'blargg');
     const mooneye = path.join(romsDir, 'mooneye');
@@ -120,7 +128,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // (the ROM path, plus '#subtest' / '@model' when one ROM is run several ways) and ref a reference
     // screenshot that the final frame must match exactly.
     const suites = groups.map(([name, maxFrames, files, groupModel]) => [name, files.map((f) => ({
-        key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : dmgHardwareTest(f) && /^mooneye\//.test(rel(f)) ? 'dmg' : 'auto') },
+        key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : dmgHardwareTest(f) && /^mooneye\//.test(rel(f)) ? 'dmg' : 'auto'), ...(ROM_PATCHES[rel(f)] ? { patch: ROM_PATCHES[rel(f)] } : {}) },
     }))]);
     const exists = (f) => existsSync(f) ? f : null;
     const shot = (file, model, ref, maxFrames = 300, cgbRevision = 'D', keyModel = model) => ({

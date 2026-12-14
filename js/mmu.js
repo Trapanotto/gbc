@@ -272,6 +272,21 @@ export class MMU {
         }
     }
 
+    /**
+     * CGB work RAM has no defined power-on contents: the chips come up with noise (BullyGB's InitRAMTest
+     * fails an emulator whose WRAM holds nothing but $00 / $FF; SameBoy reset_ram fills it with random
+     * bytes). A fixed-seed xorshift32 keeps runs repeatable. DMG work RAM stays cleared (Gambatte's
+     * oamdma_srcFF00_* tests, DMA from the WRAM echo, only hold for zeroes there).
+     */
+    randomizeWram() {
+        let x = 0x2545F491;
+        const w = this.wram;
+        for (let i = 0; i < w.length; i++) {
+            x ^= x << 13; x ^= x >>> 17; x ^= x << 5;
+            w[i] = (x >>> 11) & 0xFF;
+        }
+    }
+
     /** Power-on values of the mapper registers and all memory except ROM, cartridge RAM and the RTC. */
     powerOnState() {
         this.ramEnabled = false;
@@ -291,6 +306,7 @@ export class MMU {
         this.oam.fill(0);
         this.extraOam.fill(0);
         this.wram.fill(0);
+        this.wramPristine = true; // CPU.reset() fills it with noise on CGB hardware (randomizeWram)
         this.hram.fill(0);
         this.io.fill(0);
 
@@ -1363,6 +1379,7 @@ export class MMU {
             dmaStart: this.dmaStart,
             dmaPendingSrc: this.dmaPendingSrc,
             dmaActive: this.dmaActive,
+            wramPristine: this.wramPristine,
             dmaSrc: this.dmaSrc,
             dmaIndex: this.dmaIndex
         };
@@ -1445,6 +1462,7 @@ export class MMU {
         this.dmaStart = d(data.dmaStart, 0) & 3;
         this.dmaPendingSrc = d(data.dmaPendingSrc, 0) & 0xFF00;
         this.dmaActive = !!data.dmaActive;
+        this.wramPristine = !!data.wramPristine; // absent in older states: the memory was in use
         this.dmaSrc = d(data.dmaSrc, 0) & 0xFF00;
         this.dmaIndex = Math.min(160, Math.max(0, d(data.dmaIndex, 0) | 0));
         this.hdmaStall = Math.min(4096, Math.max(0, d(data.hdmaStall, 0) | 0));

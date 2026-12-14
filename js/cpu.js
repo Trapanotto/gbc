@@ -85,6 +85,8 @@ const T_IRQ = 4;
 const LOOKAHEAD = T_IRQ;
 // PPU phase of a CPU write to IF (FF0F), see wr()
 const IF_WRITE_PHASE = 1;
+// T-cycles from the dispatch's IE & IF sample to the IF clear (see dispatch)
+const ACK_DELAY = 2;
 const APU_BATCH = 128; // see advance()
 // DMG HALT wake (haltExtra): a PPU request raised up to this many T-cycles before the sample
 const HALT_LATE_T = 1;
@@ -177,6 +179,8 @@ export class CPU {
     // see IO.bootLocked for the latch when FF50 is written).
     reset(isCGB = false, cgbFeatures = isCGB) {
         const mmu = this.mmu;
+        // First reset after the memory was powered on (MMU.powerOnState): CGB work RAM comes up with noise.
+        if (mmu.wramPristine) { mmu.wramPristine = false; if (isCGB || mmu.cgbHardware) mmu.randomizeWram(); }
         const headerCgb = () => {
             const r = mmu.rom, c = r && r.length > 0x143 ? r[0x143] : 0;
             return c === 0x80 || c === 0xC0;
@@ -593,9 +597,13 @@ export class CPU {
     // dispatch is cancelled and PC becomes 0000.
     dispatch() {
         const mmu = this.mmu;
+        // Five M-cycles (SameBoy GB_cpu_run "Call interrupt", Gambatte Interrupter::interrupt
+        // cc += 12): the discarded opcode fetch (already run as the lookahead), PC decrement, SP
+        // decrement, PC high push, PC low push.
         this.ime = false;
         this.pend += 4;
         this.idu(this.sp);
+        this.pend += 4;
         const pc = this.pc;
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, pc >> 8);
@@ -610,8 +618,10 @@ export class CPU {
         this.sp = sp;
         if (pending !== 0) {
             const bit = pending & -pending; // lowest set bit = highest priority
-            // A timer/serial request raised right after the acknowledge merges with it (IO.ackIrq;
-            // Gambatte Memory::ackIrq updates those sources a few cycles past the ack first).
+            // The IF bit is cleared ACK_DELAY T-cycles past the sample point: a PPU request raised
+            // in between merges with the acknowledged one (SameBoy: pending_cycles -= 2 before the
+            // clear; Gambatte Memory::ackIrq: lcd_.update(cc + 2)). Timer and serial: IO.ackIrq.
+            if (this.ppu !== null && this.bus !== null) { this.sync(); this.syncPpu(ACK_DELAY); }
             if (this.io !== null) this.io.ackIrq(bit);
             mmu.io[0x0F] &= ~bit;
             // bit 1,2,4,8,16 -> vector 0x40,0x48,0x50,0x58,0x60
@@ -619,7 +629,6 @@ export class CPU {
         } else {
             this.pc = 0;
         }
-        this.pend += 4;
     }
 
     // ---- Memory helpers ----

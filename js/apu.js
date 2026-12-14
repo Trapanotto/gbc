@@ -103,6 +103,12 @@ export class APU {
         this.fsStep = 0;
         this.fsSkip = false;
         this.fsPending = false; // DIV-APU event due before the next APU tick (see stepChunk)
+        // The 2 MHz tick grid is odd relative to the CPU's M-cycles (CGB double speed): the DIV-APU event
+        // then reaches the APU one M-cycle later (AGE spsw-ch2-lc-delay: "length counter ticks are delayed
+        // by 1 m-cycle" after the first, third, ... switch to double speed, not after the second).
+        // Gambatte keeps this as the parity of PSG::lastUpdate_: odd after a power-on in normal speed,
+        // even after one in double speed, and flipped by every switch back to normal speed.
+        this.gridOdd = true;
         this.mLen = 4;          // system cycles per CPU M-cycle (2 in CGB double speed), set by step()
         this.clk = 0; // system cycles since power-on, mod CLK_MASK + 1 (lfDiv, noise alignment)
         this.duringDivWrite = false; // a DIV write is clocking the frame sequencer (SameBoy during_div_write)
@@ -365,9 +371,13 @@ export class APU {
         return !!(io && io.doubleSpeed);
     }
 
-    // SameBoy apu.lf_div: the 1 MHz phase, 1 at power-on, toggled every 2 MHz tick.
+    // SameBoy apu.lf_div: the 1 MHz phase, 1 at power-on, toggled every 2 MHz tick. With an odd tick
+    // grid in double speed (gridOdd) the CPU's accesses fall on the other 1 MHz phase: a channel
+    // triggered from off after a switch to double speed starts one tick later (Gambatte
+    // speedchange_ch1_nr4init_duty0_pos6_to_pos7_timing_1/2, hardware). Normal speed is unaffected here:
+    // its accesses are at lf_div = 1 as SameBoy has them.
     lfDiv() {
-        return ((this.clk >> 1) & 1) ^ 1;
+        return (((this.clk >> 1) & 1) ^ 1) ^ (this.doubleSpeed && this.gridOdd ? 1 : 0);
     }
 
     // SameBoy apu.noise_channel.alignment & 3: 2 MHz ticks since power-on, mod 4.
@@ -428,6 +438,7 @@ export class APU {
         this.fsStep = 0;
         this.fsSkip = false;
         this.fsPending = false;
+        this.gridOdd = true;
         this.clk = 0;
         this.enabled = true;
 
@@ -493,9 +504,12 @@ export class APU {
         // calculation is processed before the restart hold counts down.
         const io = this.mmu !== null ? this.mmu.ioHandler : null;
         const m = io && io.doubleSpeed ? 2 : 4;
-        if (m !== this.mLen) { this.ch1.switched = true; this.ch2.switched = true; } // speed switch (see pulseNearStep)
+        if (m !== this.mLen) { // speed switch
+            this.ch1.switched = true; this.ch2.switched = true; // (see pulseNearStep)
+            if (m === 4) this.gridOdd = !this.gridOdd;
+        }
         this.mLen = m;
-        const fsAt = 8192 - m; // see stepChunk
+        const fsAt = this.fsAt(); // see stepChunk
         while (cycles > 0) {
             let n = cycles > 16 ? 16 : cycles;
             const ft = this.fsTimer;
@@ -512,6 +526,12 @@ export class APU {
         }
     }
 
+    // fsTimer at which the DIV-APU event becomes due (see stepChunk): the end of the M-cycle that
+    // contains the falling edge, one M-cycle later while the tick grid is odd in double speed.
+    fsAt() {
+        return (this.mLen === 2 && this.gridOdd ? 8192 : 8192 - this.mLen) & 0x1FFF;
+    }
+
     stepChunk(cycles) {
         // Frame Sequencer (512 Hz, DIV-APU): GB Clock = 4194304 Hz, 512 Hz = every
         // 8192 cycles. Free-running (like DIV) even while powered off, so its
@@ -526,7 +546,7 @@ export class APU {
             if (this.enabled) this.stepFrameSequencer();
         }
         if (!this.divStopped) {
-            const fsAt = 8192 - this.mLen;
+            const fsAt = this.fsAt();
             const before = this.fsTimer;
             let t = before + cycles;
             if (before < fsAt ? t >= fsAt : t >= 8192 + fsAt) this.fsPending = true;
@@ -721,11 +741,14 @@ export class APU {
     // nr4Change (the step is period + 4 ticks after the access, - 2 for a running channel,
     // aligned to the 1 MHz grid) against the hardware results of gambatte/sound/
     // ch1_duty0_pos6_to_pos7_timing_ds_1..6 (CGB-C); SameSuite channel_1_freq_change_timing-cgb0BC
-    // keeps the SameBoy start delay of a trigger from off, so the first step is not moved. FITTED:
-    // not after a speed switch (STOP) since the last trigger - the speedchange*_ch1_duty0_pos6_to_pos7
-    // results then sit one tick the other way, which cpu.js's STOP timing / this core cannot tell apart yet.
+    // keeps the SameBoy start delay of a trigger from off, so the first step is not moved.
+    // FITTED (not derived): the same 2-tick window also applies in normal speed once the speed has
+    // switched since the channel's last trigger (gambatte speedchange2/4_ch1_duty0_pos6_to_pos7_timing_2,
+    // speedchange_..._ds_2, hardware); without a switch normal speed has none (gambatte/sound). After a
+    // single switch to double speed the window sits one tick smaller (speedchange_ch1_duty0_pos6_to_pos7_timing_1,
+    // still failing): that case, and the origin of the window, is open.
     pulseNearStep(ch, wasActive) {
-        if (wasActive && this.model < MODEL_CGB_D && this.doubleSpeed && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
+        if (wasActive && this.model < MODEL_CGB_D && (this.doubleSpeed || ch.switched) && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
     }
 
     // A channel trigger in the step before an envelope event, up to 2 ticks (4 cycles) short of
@@ -1116,6 +1139,7 @@ export class APU {
                     }
                 } else if (!this.enabled) { // Power on
                     this.enabled = true;
+                    this.gridOdd = !this.doubleSpeed;
                     this.clk = 0;
                     this.clearRegisters(); // duty positions and wave sample buffer start at 0
                     this.fsStep = 0;       // next DIV-APU event is step 0 (but see fsSkip)
@@ -1148,6 +1172,7 @@ export class APU {
             fsStep: this.fsStep,
             fsSkip: this.fsSkip,
             fsPending: this.fsPending,
+            gridOdd: this.gridOdd,
             clk: this.clk,
             sweep: {
                 countdown: this.sweepCountdown, calc: this.sweepCalc, reload: this.sweepReload,
@@ -1187,6 +1212,7 @@ export class APU {
         this.fsSkip = !!data.fsSkip;
         // (Older savestates clocked the event at fsTimer = 8192: one within the last M-cycle is due.)
         this.fsPending = 'fsPending' in data ? !!data.fsPending : this.fsTimer >= 8192 - 4;
+        this.gridOdd = 'gridOdd' in data ? !!data.gridOdd : false;
         this.clk = (data.clk | 0) & CLK_MASK;
         this.flush();
         if (data.ch1) this.ch1.load(data.ch1);
