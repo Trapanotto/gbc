@@ -1379,3 +1379,42 @@ describe('lf_div with an odd tick grid', () => {
         assert.equal(b.gridOdd, false);
     });
 });
+
+describe('Gambatte PSG clock for pulse retriggers (APU.pulseNearStep)', () => {
+    test('NR52 power-on aligns lastUpdate_ to the M-cycle grid (PSG::reset)', () => {
+        const apu = new APU();
+        apu.writeByte(0xFF26, 0x00);
+        apu.step(48);
+        apu.writeByte(0xFF26, 0x80);
+        assert.equal(apu.gLast, 47); // ((L + 3) & -4) - 1 in normal speed
+        assert.equal(apu.ch1.gNext, -1);
+    });
+
+    test('a retrigger takes a duty step the PSG has already counted, not one still pending', () => {
+        const apu = powerOn();
+        apu.cgbMode = true; apu.cgbRevision = 'C';
+        apu.writeByte(0xFF12, 0xF0);
+        apu.writeByte(0xFF13, 0x00);
+        apu.writeByte(0xFF14, 0x87); // from off
+        const pos0 = apu.ch1.dutyPos;
+        // Gambatte's next step lands now, this core's countdown is still running
+        apu.ch1.gNext = apu.gCount; apu.ch1.timer = 2;
+        apu.writeByte(0xFF14, 0x87);
+        assert.equal(apu.ch1.dutyPos, (pos0 + 1) & 7);
+        // the step is due one tick later: the position is held
+        apu.ch1.gNext = apu.gCount + 1; apu.ch1.timer = 2;
+        apu.writeByte(0xFF14, 0x87);
+        assert.equal(apu.ch1.dutyPos, (pos0 + 1) & 7);
+    });
+
+    test('the PSG clock state is saved', () => {
+        const apu = powerOn();
+        apu.step(1000);
+        apu.writeByte(0xFF12, 0xF0);
+        apu.writeByte(0xFF14, 0x80);
+        const b = new APU();
+        b.load(apu.save());
+        assert.deepEqual([b.gcc, b.gLast, b.gCount, b.ch1.gNext, b.ch1.gPos, b.ch1.gPeriod],
+            [apu.gcc, apu.gLast, apu.gCount, apu.ch1.gNext, apu.ch1.gPos, apu.ch1.gPeriod]);
+    });
+});

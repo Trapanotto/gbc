@@ -766,7 +766,7 @@ const LINE_DOTS = 456;
 // Origin L of a line: its mode-2 interrupt (SameBoy display state 6, which also writes LY).
 // SameBoy accesses the bus at the start of an M-cycle and this core at its end, so a SameBoy
 // event e dots after its state 6 is the same as one here e dots after L. Relative to L:
-//   0      LY = n, mode-2 STAT request (line 0: at +1), LY=LYC compares no line (lines 1-143)
+//   0      LY = n, mode-2 STAT request (line 0: source at +1, interrupt at +2), LY=LYC compares no line (lines 1-143)
 //   +1     STAT reads mode 2, LY=LYC compares n (state 7)
 //   +1+2i  OAM entry i read (CGB; DMG one entry later: add_object_from_index after the sleep)
 //   +81    STAT reads mode 3 (end of the 40 x 2-dot scan); the fetcher starts 5 dots later
@@ -779,6 +779,7 @@ const MODE2_DOTS = 81;
 const M2_LAG = 1;              // STAT mode 2 / LY=LYC of the new line, dots after L
 const SCAN_DMG = 3, SCAN_CGB = 1; // first OAM entry read, dots after L
 const VB_EARLY = 3;            // lines 144-153 begin this many dots before their L
+const VB_CMP_CLR = VB_EARLY;   // lines 144-152: the previous line compares with LYC until here (dots from V, see vbLine)
 // LCD-on line: mode 3 starts this many dots after the write (SameBoy: DMG 79, CGB 78 - no
 // display state 23 on CGB). FITTED on CGB: 78 fails 41 Mealybug CGB ROMs that pass with 79
 // (their LCD-on line-0 timing), unresolved; so both models use the DMG value.
@@ -807,7 +808,19 @@ const WIN_EOL = 3, WIN_EOL_2X = 3;
 // Gambatte an LYC write in the last cycles before the request no longer changes it. Double speed: none
 // (with 1 or 2 T-cycles, Gambatte double-speed cases fail).
 const LYC_IRQ_LAG = 1;
-const HDMA_AFTER_IRQ = 1;      // HBlank DMA request, dots after the mode-0 request (SameBoy states 22 -> 33: 2 dots after STAT mode 0)
+// Mode-2 interrupt of line 0 and of line 144, dots after the STAT line rises (line 0: L + 1 via
+// the mode-2 source's last dot; line 144: V + 2 as LY becomes 144, SameBoy state 26). Gambatte
+// video.cpp: mode2_irq_line_cycle_ly0 = 456 - 2 (line 0 at L + 2), and doMode2IrqEvent flags line
+// 144 at mode2_irq_line_cycle = 456 - 4 like lines 1-143 (L = V + 3). Both models, both speeds.
+// The CPU only sees the difference when the LCD is offset by a speed switch (Gambatte
+// lcd_offset/offset1/3_lyc99int_m2irq_count_*: reads of IF one dot before / after these requests)
+// and in lyc153int_m2irq_ifw_1, late_retrigger_ds_1, window late_enable_afterVblank_ds_lcdoffset1_2.
+// The STAT line itself (and what a STAT read or write sees) is unchanged.
+// CGB VRAM open at the start of mode 3 (dots; see m3Open)
+const VRAM_OPEN_CGB = 2, VRAM_OPEN_CGB_2X = 1;
+const M2_IRQ_LAG_LY0 = 1;
+const M2_IRQ_LAG_144 = 1;
+const HDMA_AFTER_IRQ = 1;     // HBlank DMA request, dots after the mode-0 request (SameBoy states 22 -> 33: 2 dots after STAT mode 0)
 // Pixel-pipeline write phase: a CPU write to a register the fetcher / pixel mixer reads (all
 // but STAT, LY, LYC, WY (read by the WY checks only) and the LCD enable bit) reaches the line model PIPE_WP T-cycles (x2 in
 // double speed) after the phase of WP_* / prePhase. FITTED: with the timeline anchored on
@@ -1428,8 +1441,15 @@ class PPU {
     // LCD-on line, CGB in single speed: VRAM (read and write) stays open for the first 5 dots of
     // mode 3 (SameBoy display states 37/38: vram_*_blocked = cgb_double_speed as STAT shows mode 3,
     // true 2 + 3 dots later; the DMG and double speed block at once).
+    // Other lines, CGB: VRAM (read and write) stays open for the first VRAM_OPEN_CGB dots of mode 3
+    // (Gambatte vramReadable / vramWritable: lineCycles + ds < 79, i.e. up to G + 79 = L + 83 single
+    // speed, L + 82 double speed). Gambatte vram_m3/preread/prewrite_lcdoffset2_1 and _ds_lcdoffset1_1,
+    // dma/hdma_late_enable_lcdoffset3_1 (the CPU access lands one or two dots into mode 3 only when
+    // the LCD is offset by a speed switch).
     m3Open() {
-        return this.m3First && this.mmu.cgbHardware && this.cycles < 5 && !this.dsNow();
+        if (!this.mmu.cgbHardware) return false;
+        if (!this.m3First) return this.cycles < (this.dsNow() ? VRAM_OPEN_CGB_2X : VRAM_OPEN_CGB);
+        return this.cycles < 5 && !this.dsNow();
     }
 
     // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
@@ -1930,7 +1950,14 @@ class PPU {
         if (line && !this.statLine && raise) {
             // Single speed: a rise caused by an LY=LYC comparison alone requests the interrupt a dot
             // after the comparison (LYC_IRQ_LAG).
-            if (cmp && !(s & src) && (!this.dsNow() || LYDD)) {
+            // Line 0's mode-2 source (L + 1) and line 144's (V + 2) request one dot later (M2_IRQ_LAG_*).
+            const k = this.m2edge && this.ly === 0 ? M2_IRQ_LAG_LY0
+                : (this.inV && this.vline === 144 && this.vstep === 1 ? M2_IRQ_LAG_144 : 0);
+            if (k !== 0 && !(cmp && !(s & src))) {
+                const due = this.clk - this.late + k;
+                if (due <= this.clk) { const l = this.late; this.late = this.clk - due; this.raise(2); this.late = l; }
+                else this.lycIrqAt = due;
+            } else if (cmp && !(s & src) && (!this.dsNow() || LYDD)) {
                 const due = this.clk - this.late + LYC_IRQ_LAG;
                 if (due <= this.clk) { const l = this.late; this.late = this.clk - due; this.raise(2); this.late = l; }
                 else this.lycIrqAt = due;
@@ -1976,6 +2003,7 @@ class PPU {
         this.m2Hold = false;  // CGB: an LY=LYC line held over the next mode-2 source (see FF45)
         this.l0m1 = false;    // CGB: mode-1 enable at line 0's L (see updateStatLine)
         this.w166Off = false; // DMG: window switched off while wx166 is pending (see FF40)
+        this.vClr = -1;      // lines 144-152: dot (from V) at which LY=LYC stops comparing the previous line (see vbLine)
         this.lycIrqAt = -1;  // single speed: clk at which a comparison's LY=LYC interrupt is requested (see LYC_IRQ_LAG)
         if (this.lycLine === undefined) this.lycLine = false; // LY=LYC interrupt source (see updateLycFlag)
         if (this.clk === undefined) { this.clk = 0; this.irqT = -100; this.late = 0; }
@@ -2200,11 +2228,18 @@ class PPU {
     }
 
     // V of VBlank line v (144-153): nothing compared with LYC yet (SameBoy: ly_for_comparison
-    // = -1 at the start of lines 144-153).
+    // = -1 at the start of lines 144-153). Lines 144-152: the previous line still compares until
+    // V + VB_CMP_CLR (= L, the mode-2 interrupt dot): Gambatte getLycCmpLy / getStat keep the LYC
+    // flag of line n-1 while timeToNextLy > 4, i.e. up to line cycle 452 (G - 4 = V + 3).
+    // Gambatte lcd_offset/offset1/2_lyc8fint_m1stat_1 read STAT at V + 2 / V + 1 (flag set),
+    // offset3_..._1 at V + 4 (clear). Line 153 keeps the SameBoy clear at V (lycEnable
+    // lyc153_late_ff45_enable_2 / _ds_2 break otherwise).
     vbLine(v) {
         this.inV = true;
         this.vline = v;
         this.vstep = 0;
+        if (v < 153) { this.vClr = VB_CMP_CLR; return; }
+        this.vClr = -1;
         this.lyCmp = -1;
         this.checkLYC();
     }
@@ -2232,6 +2267,12 @@ class PPU {
         // the five-M-cycle dispatch (cpu.js), and nothing else moves.
         if (s === 4) return 12 + (this.dsNow() ? Z0D : (cgbSs ? Z0S : 0));
         return LINE_DOTS + VB_EARLY;             // line 0's L
+    }
+
+    // Dot (from V) of the next VBlank-line event: vbDue or the compare clear (vbLine).
+    vbNext() {
+        const d = this.vbDue();
+        return this.vClr >= 0 && this.vClr < d ? this.vClr : d;
     }
 
     // CGB palette data (BCPD/OCPD) blocked: reads $FF, writes ignored (the index still advances).
@@ -2289,6 +2330,14 @@ class PPU {
     vbStep() {
         for (;;) {
             const due = this.vbDue();
+            if (this.vClr >= 0 && this.vClr <= due) { // see vbLine
+                if (this.cycles < this.vClr) return false;
+                this.late = this.cycles - this.vClr;
+                this.vClr = -1;
+                this.lyCmp = -1;
+                this.checkLYC();
+                continue;
+            }
             if (this.cycles < due) return false;
             this.late = this.cycles - due;
             const s = this.vstep++;
@@ -2568,11 +2617,11 @@ class PPU {
             case 0:
                 if (this.m0a) { r = 1 - this.cycles; break; }
                 if (this.hdmaDue) { r = this.hdmaAt - this.cycles; break; }
-                if (this.inV) { r = this.vbDue() - this.cycles; break; }
+                if (this.inV) { r = this.vbNext() - this.cycles; break; }
                 if (this.lcdOnLine) { r = LCD_ON_M3 - this.cycles; break; }
                 r = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hbAdj - (this.ly === 143 ? VB_EARLY : 0) - this.cycles;
                 break;
-            default: r = this.vbDue() - this.cycles; break;
+            default: r = this.vbNext() - this.cycles; break;
         }
         return r > 0 ? r : 1;
     }
@@ -2702,7 +2751,9 @@ class PPU {
     // palette reads as old | new (SameBoy GB_CONFLICT_PALETTE_DMG).
     m3PalWrite(which, val) {
         this.m3Sync();
-        if (this.mmu.cgbHardware || !(this.lcdc & 0x80)) return;
+        // No OR before pixel 0 is output: the line's first pixel takes the new value at once.
+        // Empirical, measured against AGE m3-bg-bgp (DMG-C rows 9 and 21, write at lx 0).
+        if (this.mmu.cgbHardware || !(this.lcdc & 0x80) || this.lm.lx <= 0) return;
         const old = which === 0 ? this.bgp : (which === 1 ? this.obp0 : this.obp1);
         if (which === 0) this.bgp = old | val; else if (which === 1) this.obp0 = old | val; else this.obp1 = old | val;
         this.updateDmgPalette(which);
@@ -3445,6 +3496,7 @@ class PPU {
             winTriggered: this.winTriggered,
             wx166: this.wx166, w166Off: this.w166Off, l0m1: this.l0m1, m2Hold: this.m2Hold, statKeep: this.statKeep, statHold: this.statHold, statLate: this.statLate,
             lycIrqAt: this.lycIrqAt >= 0 ? this.lycIrqAt - this.clk : -1, // dots from now
+            vClr: this.vClr,
             wyLs: this.wyLs,
             dsLast: this.dsLast,
             skipFrame: this.skipFrame,
@@ -3568,6 +3620,7 @@ class PPU {
         this.statHold = !!data.statHold;
         const li = data.lycIrqAt | 0; // absent in older states
         this.lycIrqAt = li > 0 && li <= LYC_IRQ_LAG ? this.clk + li : -1;
+        this.vClr = this.inV && typeof data.vClr === 'number' && data.vClr >= 0 && data.vClr <= VB_CMP_CLR ? data.vClr : -1; // absent in older states
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;
             this.lineScx7 = data.lineScx7 || 0;
@@ -7967,6 +8020,12 @@ class APU {
         // even after one in double speed, and flipped by every switch back to normal speed.
         this.gridOdd = true;
         this.mLen = 4;          // system cycles per CPU M-cycle (2 in CGB double speed), set by step()
+        // Gambatte's PSG clock bookkeeping (sound.cpp), kept to time a pulse retrigger against a duty
+        // step that is just due (see pulseNearStep): gcc = CPU T-cycles (Gambatte's cpu cycle counter, 4
+        // per M-cycle in either speed), gLast = PSG::lastUpdate_, gCount = PSG::cycleCounter_ (2 MHz ticks).
+        this.gcc = 0;
+        this.gLast = 0;
+        this.gCount = 0;
         this.clk = 0; // system cycles since power-on, mod CLK_MASK + 1 (lfDiv, noise alignment)
         this.duringDivWrite = false; // a DIV write is clocking the frame sequencer (SameBoy during_div_write)
 
@@ -8296,6 +8355,9 @@ class APU {
         this.fsSkip = false;
         this.fsPending = false;
         this.gridOdd = true;
+        // Gambatte initstate: lastUpdate_ one CPU cycle before the counter's start, no duty step pending
+        this.gcc = 0; this.gLast = -1; this.gCount = 0;
+        for (const ch of [this.ch1, this.ch2]) { ch.gNext = -1; ch.gPos = 0; ch.gPeriod = 4096; }
         this.clk = 0;
         this.enabled = true;
 
@@ -8362,10 +8424,11 @@ class APU {
         const io = this.mmu !== null ? this.mmu.ioHandler : null;
         const m = io && io.doubleSpeed ? 2 : 4;
         if (m !== this.mLen) { // speed switch
-            this.ch1.switched = true; this.ch2.switched = true; // (see pulseNearStep)
+            this.gSpeedChange(this.mLen === 2);
             if (m === 4) this.gridOdd = !this.gridOdd;
         }
         this.mLen = m;
+        this.gcc += m === 2 ? cycles * 2 : cycles;
         const fsAt = this.fsAt(); // see stepChunk
         while (cycles > 0) {
             let n = cycles > 16 ? 16 : cycles;
@@ -8444,6 +8507,7 @@ class APU {
     // DIV was written (or STOP executed): the divider counter restarts at 0, which is a
     // falling edge of the DIV-APU bit if it was set (second half of the 8192-cycle period).
     divReset() {
+        this.gDivReset();
         if (this.enabled && this.fsTimer >= 4096) {
             this.duringDivWrite = true; // SameBoy during_div_write (see sweepTick)
             this.stepFrameSequencer();
@@ -8593,19 +8657,90 @@ class APU {
         return (ch.freq ^ 0x7FF) * 2 + delay + 1;
     }
 
-    // CGB-C and older, retrigger of a running channel in double speed: a duty step due within the
-    // next 2 ticks still happens first (the position is not held). Source: Gambatte duty_unit.cpp
-    // nr4Change (the step is period + 4 ticks after the access, - 2 for a running channel,
-    // aligned to the 1 MHz grid) against the hardware results of gambatte/sound/
-    // ch1_duty0_pos6_to_pos7_timing_ds_1..6 (CGB-C); SameSuite channel_1_freq_change_timing-cgb0BC
-    // keeps the SameBoy start delay of a trigger from off, so the first step is not moved.
-    // FITTED (not derived): the same 2-tick window also applies in normal speed once the speed has
-    // switched since the channel's last trigger (gambatte speedchange2/4_ch1_duty0_pos6_to_pos7_timing_2,
-    // speedchange_..._ds_2, hardware); without a switch normal speed has none (gambatte/sound). After a
-    // single switch to double speed the window sits one tick smaller (speedchange_ch1_duty0_pos6_to_pos7_timing_1,
-    // still failing): that case, and the origin of the window, is open.
+    // ---- Gambatte PSG clock (sound.cpp, duty_unit.cpp) ----
+    // The PSG counts 2 MHz ticks (cycleCounter_) up to the CPU time of the last update (lastUpdate_,
+    // CPU cycles, 2 per tick in normal speed, 4 in double speed). Each pulse channel keeps the tick of
+    // its next duty step (DutyUnit::nextPosUpdate_, gNext, -1 = none), its position and period.
+    gSync() {
+        const sh = this.mLen === 2 ? 2 : 1;
+        const n = Math.floor((this.gcc - this.gLast) / (1 << sh));
+        if (n > 0) { this.gLast += n << sh; this.gCount += n; }
+    }
+
+    // DutyUnit::updatePos: the steps due by the PSG's tick count have happened.
+    gUpdatePos(ch) {
+        if (ch.gNext >= 0 && this.gCount >= ch.gNext) {
+            const inc = Math.floor((this.gCount - ch.gNext) / ch.gPeriod) + 1;
+            ch.gNext += ch.gPeriod * inc;
+            ch.gPos = (ch.gPos + inc) & 7;
+        }
+    }
+
+    // DutyUnit::resetCc: the tick count moves from `old` to gCount; pending steps keep their distance.
+    gResetCc(old) {
+        const now = this.gCount;
+        for (const ch of [this.ch1, this.ch2]) {
+            if (ch.gNext < 0) continue;
+            this.gCount = old;
+            this.gUpdatePos(ch);
+            this.gCount = now;
+            ch.gNext -= old - now;
+        }
+    }
+
+    // PSG::divReset: the tick counter's bits below the frame sequencer restart with DIV.
+    gDivReset() {
+        this.gSync();
+        const off = this.mLen === 2 ? this.gLast & 1 : 0;
+        const c = this.gCount + off;
+        const old = this.gCount;
+        this.gCount = (c - (c & 0xFFF)) + 2 * (c & 0x800) - off;
+        this.gResetCc(old);
+    }
+
+    // PSG::speedChange, `ds` = the speed being left (Gambatte calls it before KEY1 flips): an
+    // up-switch takes back half the ticks counted since the DIV reset of the switch and the odd tick.
+    gSpeedChange(ds) {
+        this.gSync();
+        if (ds) { this.gLast -= 1; return; }
+        const c = this.gCount;
+        this.gCount = c - ((c & 0xFFF) >> 1) - (this.gLast & 1);
+        this.gResetCc(c);
+    }
+
+    // PSG::reset (NR52 power-on): the counter keeps its frame-sequencer phase, lastUpdate_ is
+    // re-aligned to the M-cycle grid; channels start with no duty step pending at position 0.
+    gPowerOn() {
+        this.gSync();
+        const ds = this.mLen === 2 ? 1 : 0;
+        const c = this.gCount + (this.gLast & ds);
+        this.gCount = (c & 0xFFF) + 2 * (~(c + 1 + (ds ^ 1)) & 0x800);
+        this.gLast = ((this.gLast + 3) & -4) - (ds ^ 1);
+        for (const ch of [this.ch1, this.ch2]) { ch.gNext = -1; ch.gPos = 0; ch.gPeriod = 4096; }
+    }
+
+    // A frequency write (DutyUnit::setFreq): steps up to now at the old period.
+    gFreq(ch, f) {
+        this.gSync();
+        this.gUpdatePos(ch);
+        ch.gPeriod = (2048 - f) * 2;
+    }
+
+    // CGB-C and older (Gambatte's CGB model; DMG behaves alike: no speed switch), retrigger of a
+    // running channel: a duty step the PSG has already counted still happens first (the position is
+    // not held), although this core's own countdown has not reached it yet. Gambatte DutyUnit::
+    // nr4Change: updatePos(cc) at the access, then the next step at cc - (cc - ref) % 2 + period + 4
+    // - 2 * master, ref = !(lastUpdate_ & doubleSpeed) - so a step lands up to two ticks before this
+    // core's (SameBoy) countdown, depending on the tick count's parity and lastUpdate_'s phase, which
+    // DIV resets, NR52 power-ons and speed switches move (PSG::divReset/reset/speedChange).
+    // Hardware: gambatte/sound/ch1_duty0_pos6_to_pos7_timing_*, gambatte/speedchange*_ch1_duty0_*.
+    // `ch.gPos` is resynchronised at every trigger, so only that one step can differ.
     pulseNearStep(ch, wasActive) {
-        if (wasActive && this.model < MODEL_CGB_D && (this.doubleSpeed || ch.switched) && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
+        if (wasActive && this.model < MODEL_CGB_D && ch.gNext >= 0 && ch.timer > 0 && ch.gPos === ((ch.dutyPos + 1) & 7)) ch.forceStep();
+        const ref = this.mLen === 2 ? (this.gLast & 1) ^ 1 : 1;
+        const p = this.gCount;
+        ch.gNext = p - ((p - ref) & 1) + ch.gPeriod + 4 - (wasActive ? 2 : 0);
+        ch.gPos = ch.dutyPos;
     }
 
     // A channel trigger in the step before an envelope event, up to 2 ticks (4 cycles) short of
@@ -8923,10 +9058,11 @@ class APU {
             case 0xFF10: this.writeNr10(val); break;
             case 0xFF11: this.nr11 = val; this.ch1.len = 64 - (val & 0x3F); this.ch1.duty = (val >> 6) & 3; break;
             case 0xFF12: this.nr12 = val; this.ch1.updateEnvelope(val); break;
-            case 0xFF13: this.nr13 = val; this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
+            case 0xFF13: this.nr13 = val; this.gFreq(this.ch1, (this.ch1.freq & 0x700) | val); this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
             case 0xFF14: {
                 this.nr14 = val;
                 const ch1 = this.ch1;
+                this.gFreq(ch1, (ch1.freq & 0x0FF) | ((val & 7) << 8));
                 ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
                 const wasActive = ch1.enabled;
                 if (this.writeLenTrigger(ch1, val, 64)) {
@@ -8939,10 +9075,11 @@ class APU {
 
             case 0xFF16: this.nr21 = val; this.ch2.len = 64 - (val & 0x3F); this.ch2.duty = (val >> 6) & 3; break;
             case 0xFF17: this.nr22 = val; this.ch2.updateEnvelope(val); break;
-            case 0xFF18: this.nr23 = val; this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
+            case 0xFF18: this.nr23 = val; this.gFreq(this.ch2, (this.ch2.freq & 0x700) | val); this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
             case 0xFF19: {
                 this.nr24 = val;
                 const ch2 = this.ch2;
+                this.gFreq(ch2, (ch2.freq & 0x0FF) | ((val & 7) << 8));
                 ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
                 const wasActive = ch2.enabled;
                 if (this.writeLenTrigger(ch2, val, 64)) {
@@ -8996,6 +9133,7 @@ class APU {
                     }
                 } else if (!this.enabled) { // Power on
                     this.enabled = true;
+                    this.gPowerOn();
                     this.gridOdd = !this.doubleSpeed;
                     this.clk = 0;
                     this.clearRegisters(); // duty positions and wave sample buffer start at 0
@@ -9030,6 +9168,7 @@ class APU {
             fsSkip: this.fsSkip,
             fsPending: this.fsPending,
             gridOdd: this.gridOdd,
+            gcc: this.gcc, gLast: this.gLast, gCount: this.gCount,
             clk: this.clk,
             sweep: {
                 countdown: this.sweepCountdown, calc: this.sweepCalc, reload: this.sweepReload,
@@ -9071,6 +9210,7 @@ class APU {
         this.fsPending = 'fsPending' in data ? !!data.fsPending : this.fsTimer >= 8192 - 4;
         this.gridOdd = 'gridOdd' in data ? !!data.gridOdd : false;
         this.clk = (data.clk | 0) & CLK_MASK;
+        this.gcc = +data.gcc || 0; this.gLast = +data.gLast || 0; this.gCount = +data.gCount || 0;
         this.flush();
         if (data.ch1) this.ch1.load(data.ch1);
         if (data.ch2) this.ch2.load(data.ch2);
@@ -9113,7 +9253,8 @@ class PulseChannel {
         this.len = 0;
         this.lenEnabled = false;
 
-        this.switched = false; // the speed changed since the last trigger (APU.pulseNearStep)
+        // Gambatte DutyUnit (APU.pulseNearStep): tick of the next duty step (-1 none), position, period
+        this.gNext = -1; this.gPos = 0; this.gPeriod = 4096;
         this.pcmGlitch = false; // the last duty step landed on the last cycle stepped, from a zero output (not saved)
         this.timer = 0;
         this.dutyPos = 0;
@@ -9170,7 +9311,6 @@ class PulseChannel {
     // channel was running, which is what keeps every duty step on the 1 MHz grid).
     trigger(envSkip, startTicks) {
         const wasEnabled = this.enabled;
-        this.switched = false;
         this.enabled = true;
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
@@ -9283,7 +9423,7 @@ class PulseChannel {
             dutyPos: this.dutyPos,
             suppressed: this.suppressed,
             dutyLatch: this.dutyLatch,
-            switched: this.switched,
+            gNext: this.gNext, gPos: this.gPos, gPeriod: this.gPeriod,
             vol: this.vol,
             envVol: this.envVol,
             envDir: this.envDir,
@@ -9306,7 +9446,10 @@ class PulseChannel {
         this.dutyPos = data.dutyPos;
         this.suppressed = !!data.suppressed;
         this.dutyLatch = data.dutyLatch ?? data.duty;
-        this.switched = !!data.switched;
+        // (older savestates: no Gambatte duty step pending, see APU.pulseNearStep)
+        this.gNext = typeof data.gNext === 'number' ? data.gNext : -1;
+        this.gPos = (data.gPos | 0) & 7;
+        this.gPeriod = data.gPeriod > 0 ? data.gPeriod : 4096;
         this.vol = data.vol;
         this.envVol = data.envVol;
         this.envDir = data.envDir;

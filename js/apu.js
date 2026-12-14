@@ -110,6 +110,12 @@ export class APU {
         // even after one in double speed, and flipped by every switch back to normal speed.
         this.gridOdd = true;
         this.mLen = 4;          // system cycles per CPU M-cycle (2 in CGB double speed), set by step()
+        // Gambatte's PSG clock bookkeeping (sound.cpp), kept to time a pulse retrigger against a duty
+        // step that is just due (see pulseNearStep): gcc = CPU T-cycles (Gambatte's cpu cycle counter, 4
+        // per M-cycle in either speed), gLast = PSG::lastUpdate_, gCount = PSG::cycleCounter_ (2 MHz ticks).
+        this.gcc = 0;
+        this.gLast = 0;
+        this.gCount = 0;
         this.clk = 0; // system cycles since power-on, mod CLK_MASK + 1 (lfDiv, noise alignment)
         this.duringDivWrite = false; // a DIV write is clocking the frame sequencer (SameBoy during_div_write)
 
@@ -439,6 +445,9 @@ export class APU {
         this.fsSkip = false;
         this.fsPending = false;
         this.gridOdd = true;
+        // Gambatte initstate: lastUpdate_ one CPU cycle before the counter's start, no duty step pending
+        this.gcc = 0; this.gLast = -1; this.gCount = 0;
+        for (const ch of [this.ch1, this.ch2]) { ch.gNext = -1; ch.gPos = 0; ch.gPeriod = 4096; }
         this.clk = 0;
         this.enabled = true;
 
@@ -505,10 +514,11 @@ export class APU {
         const io = this.mmu !== null ? this.mmu.ioHandler : null;
         const m = io && io.doubleSpeed ? 2 : 4;
         if (m !== this.mLen) { // speed switch
-            this.ch1.switched = true; this.ch2.switched = true; // (see pulseNearStep)
+            this.gSpeedChange(this.mLen === 2);
             if (m === 4) this.gridOdd = !this.gridOdd;
         }
         this.mLen = m;
+        this.gcc += m === 2 ? cycles * 2 : cycles;
         const fsAt = this.fsAt(); // see stepChunk
         while (cycles > 0) {
             let n = cycles > 16 ? 16 : cycles;
@@ -587,6 +597,7 @@ export class APU {
     // DIV was written (or STOP executed): the divider counter restarts at 0, which is a
     // falling edge of the DIV-APU bit if it was set (second half of the 8192-cycle period).
     divReset() {
+        this.gDivReset();
         if (this.enabled && this.fsTimer >= 4096) {
             this.duringDivWrite = true; // SameBoy during_div_write (see sweepTick)
             this.stepFrameSequencer();
@@ -736,19 +747,90 @@ export class APU {
         return (ch.freq ^ 0x7FF) * 2 + delay + 1;
     }
 
-    // CGB-C and older, retrigger of a running channel in double speed: a duty step due within the
-    // next 2 ticks still happens first (the position is not held). Source: Gambatte duty_unit.cpp
-    // nr4Change (the step is period + 4 ticks after the access, - 2 for a running channel,
-    // aligned to the 1 MHz grid) against the hardware results of gambatte/sound/
-    // ch1_duty0_pos6_to_pos7_timing_ds_1..6 (CGB-C); SameSuite channel_1_freq_change_timing-cgb0BC
-    // keeps the SameBoy start delay of a trigger from off, so the first step is not moved.
-    // FITTED (not derived): the same 2-tick window also applies in normal speed once the speed has
-    // switched since the channel's last trigger (gambatte speedchange2/4_ch1_duty0_pos6_to_pos7_timing_2,
-    // speedchange_..._ds_2, hardware); without a switch normal speed has none (gambatte/sound). After a
-    // single switch to double speed the window sits one tick smaller (speedchange_ch1_duty0_pos6_to_pos7_timing_1,
-    // still failing): that case, and the origin of the window, is open.
+    // ---- Gambatte PSG clock (sound.cpp, duty_unit.cpp) ----
+    // The PSG counts 2 MHz ticks (cycleCounter_) up to the CPU time of the last update (lastUpdate_,
+    // CPU cycles, 2 per tick in normal speed, 4 in double speed). Each pulse channel keeps the tick of
+    // its next duty step (DutyUnit::nextPosUpdate_, gNext, -1 = none), its position and period.
+    gSync() {
+        const sh = this.mLen === 2 ? 2 : 1;
+        const n = Math.floor((this.gcc - this.gLast) / (1 << sh));
+        if (n > 0) { this.gLast += n << sh; this.gCount += n; }
+    }
+
+    // DutyUnit::updatePos: the steps due by the PSG's tick count have happened.
+    gUpdatePos(ch) {
+        if (ch.gNext >= 0 && this.gCount >= ch.gNext) {
+            const inc = Math.floor((this.gCount - ch.gNext) / ch.gPeriod) + 1;
+            ch.gNext += ch.gPeriod * inc;
+            ch.gPos = (ch.gPos + inc) & 7;
+        }
+    }
+
+    // DutyUnit::resetCc: the tick count moves from `old` to gCount; pending steps keep their distance.
+    gResetCc(old) {
+        const now = this.gCount;
+        for (const ch of [this.ch1, this.ch2]) {
+            if (ch.gNext < 0) continue;
+            this.gCount = old;
+            this.gUpdatePos(ch);
+            this.gCount = now;
+            ch.gNext -= old - now;
+        }
+    }
+
+    // PSG::divReset: the tick counter's bits below the frame sequencer restart with DIV.
+    gDivReset() {
+        this.gSync();
+        const off = this.mLen === 2 ? this.gLast & 1 : 0;
+        const c = this.gCount + off;
+        const old = this.gCount;
+        this.gCount = (c - (c & 0xFFF)) + 2 * (c & 0x800) - off;
+        this.gResetCc(old);
+    }
+
+    // PSG::speedChange, `ds` = the speed being left (Gambatte calls it before KEY1 flips): an
+    // up-switch takes back half the ticks counted since the DIV reset of the switch and the odd tick.
+    gSpeedChange(ds) {
+        this.gSync();
+        if (ds) { this.gLast -= 1; return; }
+        const c = this.gCount;
+        this.gCount = c - ((c & 0xFFF) >> 1) - (this.gLast & 1);
+        this.gResetCc(c);
+    }
+
+    // PSG::reset (NR52 power-on): the counter keeps its frame-sequencer phase, lastUpdate_ is
+    // re-aligned to the M-cycle grid; channels start with no duty step pending at position 0.
+    gPowerOn() {
+        this.gSync();
+        const ds = this.mLen === 2 ? 1 : 0;
+        const c = this.gCount + (this.gLast & ds);
+        this.gCount = (c & 0xFFF) + 2 * (~(c + 1 + (ds ^ 1)) & 0x800);
+        this.gLast = ((this.gLast + 3) & -4) - (ds ^ 1);
+        for (const ch of [this.ch1, this.ch2]) { ch.gNext = -1; ch.gPos = 0; ch.gPeriod = 4096; }
+    }
+
+    // A frequency write (DutyUnit::setFreq): steps up to now at the old period.
+    gFreq(ch, f) {
+        this.gSync();
+        this.gUpdatePos(ch);
+        ch.gPeriod = (2048 - f) * 2;
+    }
+
+    // CGB-C and older (Gambatte's CGB model; DMG behaves alike: no speed switch), retrigger of a
+    // running channel: a duty step the PSG has already counted still happens first (the position is
+    // not held), although this core's own countdown has not reached it yet. Gambatte DutyUnit::
+    // nr4Change: updatePos(cc) at the access, then the next step at cc - (cc - ref) % 2 + period + 4
+    // - 2 * master, ref = !(lastUpdate_ & doubleSpeed) - so a step lands up to two ticks before this
+    // core's (SameBoy) countdown, depending on the tick count's parity and lastUpdate_'s phase, which
+    // DIV resets, NR52 power-ons and speed switches move (PSG::divReset/reset/speedChange).
+    // Hardware: gambatte/sound/ch1_duty0_pos6_to_pos7_timing_*, gambatte/speedchange*_ch1_duty0_*.
+    // `ch.gPos` is resynchronised at every trigger, so only that one step can differ.
     pulseNearStep(ch, wasActive) {
-        if (wasActive && this.model < MODEL_CGB_D && (this.doubleSpeed || ch.switched) && ch.timer > 0 && ch.timer <= 2 * APU_TICK) ch.forceStep();
+        if (wasActive && this.model < MODEL_CGB_D && ch.gNext >= 0 && ch.timer > 0 && ch.gPos === ((ch.dutyPos + 1) & 7)) ch.forceStep();
+        const ref = this.mLen === 2 ? (this.gLast & 1) ^ 1 : 1;
+        const p = this.gCount;
+        ch.gNext = p - ((p - ref) & 1) + ch.gPeriod + 4 - (wasActive ? 2 : 0);
+        ch.gPos = ch.dutyPos;
     }
 
     // A channel trigger in the step before an envelope event, up to 2 ticks (4 cycles) short of
@@ -1066,10 +1148,11 @@ export class APU {
             case 0xFF10: this.writeNr10(val); break;
             case 0xFF11: this.nr11 = val; this.ch1.len = 64 - (val & 0x3F); this.ch1.duty = (val >> 6) & 3; break;
             case 0xFF12: this.nr12 = val; this.ch1.updateEnvelope(val); break;
-            case 0xFF13: this.nr13 = val; this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
+            case 0xFF13: this.nr13 = val; this.gFreq(this.ch1, (this.ch1.freq & 0x700) | val); this.ch1.setFreq((this.ch1.freq & 0x700) | val); break;
             case 0xFF14: {
                 this.nr14 = val;
                 const ch1 = this.ch1;
+                this.gFreq(ch1, (ch1.freq & 0x0FF) | ((val & 7) << 8));
                 ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
                 const wasActive = ch1.enabled;
                 if (this.writeLenTrigger(ch1, val, 64)) {
@@ -1082,10 +1165,11 @@ export class APU {
 
             case 0xFF16: this.nr21 = val; this.ch2.len = 64 - (val & 0x3F); this.ch2.duty = (val >> 6) & 3; break;
             case 0xFF17: this.nr22 = val; this.ch2.updateEnvelope(val); break;
-            case 0xFF18: this.nr23 = val; this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
+            case 0xFF18: this.nr23 = val; this.gFreq(this.ch2, (this.ch2.freq & 0x700) | val); this.ch2.setFreq((this.ch2.freq & 0x700) | val); break;
             case 0xFF19: {
                 this.nr24 = val;
                 const ch2 = this.ch2;
+                this.gFreq(ch2, (ch2.freq & 0x0FF) | ((val & 7) << 8));
                 ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
                 const wasActive = ch2.enabled;
                 if (this.writeLenTrigger(ch2, val, 64)) {
@@ -1139,6 +1223,7 @@ export class APU {
                     }
                 } else if (!this.enabled) { // Power on
                     this.enabled = true;
+                    this.gPowerOn();
                     this.gridOdd = !this.doubleSpeed;
                     this.clk = 0;
                     this.clearRegisters(); // duty positions and wave sample buffer start at 0
@@ -1173,6 +1258,7 @@ export class APU {
             fsSkip: this.fsSkip,
             fsPending: this.fsPending,
             gridOdd: this.gridOdd,
+            gcc: this.gcc, gLast: this.gLast, gCount: this.gCount,
             clk: this.clk,
             sweep: {
                 countdown: this.sweepCountdown, calc: this.sweepCalc, reload: this.sweepReload,
@@ -1214,6 +1300,7 @@ export class APU {
         this.fsPending = 'fsPending' in data ? !!data.fsPending : this.fsTimer >= 8192 - 4;
         this.gridOdd = 'gridOdd' in data ? !!data.gridOdd : false;
         this.clk = (data.clk | 0) & CLK_MASK;
+        this.gcc = +data.gcc || 0; this.gLast = +data.gLast || 0; this.gCount = +data.gCount || 0;
         this.flush();
         if (data.ch1) this.ch1.load(data.ch1);
         if (data.ch2) this.ch2.load(data.ch2);
@@ -1256,7 +1343,8 @@ class PulseChannel {
         this.len = 0;
         this.lenEnabled = false;
 
-        this.switched = false; // the speed changed since the last trigger (APU.pulseNearStep)
+        // Gambatte DutyUnit (APU.pulseNearStep): tick of the next duty step (-1 none), position, period
+        this.gNext = -1; this.gPos = 0; this.gPeriod = 4096;
         this.pcmGlitch = false; // the last duty step landed on the last cycle stepped, from a zero output (not saved)
         this.timer = 0;
         this.dutyPos = 0;
@@ -1313,7 +1401,6 @@ class PulseChannel {
     // channel was running, which is what keeps every duty step on the 1 MHz grid).
     trigger(envSkip, startTicks) {
         const wasEnabled = this.enabled;
-        this.switched = false;
         this.enabled = true;
         this.vol = this.envVol;
         this.envTimer = this.envPeriod || 8;
@@ -1426,7 +1513,7 @@ class PulseChannel {
             dutyPos: this.dutyPos,
             suppressed: this.suppressed,
             dutyLatch: this.dutyLatch,
-            switched: this.switched,
+            gNext: this.gNext, gPos: this.gPos, gPeriod: this.gPeriod,
             vol: this.vol,
             envVol: this.envVol,
             envDir: this.envDir,
@@ -1449,7 +1536,10 @@ class PulseChannel {
         this.dutyPos = data.dutyPos;
         this.suppressed = !!data.suppressed;
         this.dutyLatch = data.dutyLatch ?? data.duty;
-        this.switched = !!data.switched;
+        // (older savestates: no Gambatte duty step pending, see APU.pulseNearStep)
+        this.gNext = typeof data.gNext === 'number' ? data.gNext : -1;
+        this.gPos = (data.gPos | 0) & 7;
+        this.gPeriod = data.gPeriod > 0 ? data.gPeriod : 4096;
         this.vol = data.vol;
         this.envVol = data.envVol;
         this.envDir = data.envDir;

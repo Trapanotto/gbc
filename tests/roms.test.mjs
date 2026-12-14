@@ -270,12 +270,19 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // tests show stripes/black) and never store to HRAM 0xFF82. They are detected from the ROM image: no
     // `LDH ($82),A` (E0 82) and no `LD ($FF82),A` (EA 82 FF) anywhere -> excluded, not failed.
     if (hasDir('gbmicrotest')) {
+        // Expected values that the test's own source cannot produce (verified twice, independently, from the GBMicrotest
+        // sources at github.com/aappleby/GBMicrotest; the author's reference runner GateBoyTests.cpp does not list them).
+        const GBMICROTEST_EXPECTED_UNREACHABLE = new Map([
+            ['gbmicrotest/stat_write_glitch_l154_d.gb', 'expected $E0 contradicts the test\'s own source: no clear_if after frame-1 VBlank, sibling _c differs only by clear_if (GBMicrotest)'],
+            ['gbmicrotest/halt_op_dupe_delay.gb', 'expected DIV $55 is unreachable from the test\'s own source (read ~63 M-cycles after the DIV reset) (GBMicrotest)'],
+        ]);
         const cases = [];
         for (const f of walk(path.join(romsDir, 'gbmicrotest'))) {
             const b = readFileSync(f);
             let writes = false;
             for (let i = 0; i + 1 < b.length && !writes; i++) writes = (b[i] === 0xE0 && b[i + 1] === 0x82) || (b[i] === 0xEA && b[i + 1] === 0x82 && b[i + 2] === 0xFF);
             if (!writes) { exclude('gbmicrotest', f, 'not self-checking (never writes HRAM 0xFF82)'); continue; }
+            if (GBMICROTEST_EXPECTED_UNREACHABLE.has(rel(f))) { exclude('gbmicrotest', f, GBMICROTEST_EXPECTED_UNREACHABLE.get(rel(f))); continue; }
             cases.push({ key: rel(f), file: f, opts: { model: 'dmg', hramResult: true, maxFrames: /is_if_set_during_ime0/.test(f) ? 40 : 6 } });
         }
         suites.push(['gbmicrotest', cases]);
