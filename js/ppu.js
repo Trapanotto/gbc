@@ -235,6 +235,7 @@ function newLineModel() {
         svFLo: 0, svFHi: 0, svFAttr: 0, svFRow: 0, svFTile: 0, svUsed: false,
         end: -1,       // dot after the last pixel
         scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
+        scxNow: 0, scxPrev: 0, // SCX in the current / previous dot
         // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
         // until the next pixel-affecting register write (m3Sync clears it).
         pEnd: -1, pDrawn: false,
@@ -263,7 +264,7 @@ function lmToDry(m) {
     d.winPre = m.winPre; d.svLo = m.svLo; d.svHi = m.svHi; d.svAttr = m.svAttr; d.svN = m.svN;
     d.svStage = m.svStage; d.svP = m.svP; d.svBgX = m.svBgX; d.svFLo = m.svFLo; d.svFHi = m.svFHi;
     d.svFAttr = m.svFAttr; d.svFRow = m.svFRow; d.svFTile = m.svFTile; d.svUsed = m.svUsed;
-    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
+    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.scxNow = m.scxNow; d.scxPrev = m.scxPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
     d.ord = m.ord; d.oCol = m.oCol; d.oAttr = m.oAttr; d.oIdx = m.oIdx;
     return d;
 }
@@ -908,7 +909,7 @@ export class PPU {
                 if (this.inPx() && val !== this.scx) {
                     this.m3Sync();
                     this.scx = val;
-                    if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
+                    if (this.lm.lx < -8) this.m3Retime(); // fine scroll still being discarded
                 }
                 this.scx = val;
                 break;
@@ -1382,7 +1383,7 @@ export class PPU {
                 end = m.pEnd; drawn = m.pDrawn;
             } else {
                 const until = lim + END_WINDOW;
-                if (m.dot + 160 - m.lx > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
+                if (m.dot + 160 - (m.lx < -8 ? -8 : m.lx) > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
                 this.lm = lmToDry(m);
                 this.runLine(until, true);
                 this.lm = m;
@@ -1633,7 +1634,7 @@ export class PPU {
         const m = this.lm;
         m.slow = true;
         m.dot = 0;
-        m.lx = -8 - this.lineScx7;
+        m.lx = -16;
         m.fifoN = 0;
         m.p = PX0 - 8 - FETCH_DOTS; // dummy tile is pushed at PX0 - 8
         m.stage = 3;
@@ -1655,6 +1656,7 @@ export class PPU {
         m.pEnd = -1;
         m.pDrawn = false;
         m.scyNow = m.scyPrev = this.scy;
+        m.scxNow = m.scxPrev = this.scx;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
         const ord = m.ord, spX = this.spX, n = this.spCount;
@@ -1680,6 +1682,7 @@ export class PPU {
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
             m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
+            m.scxPrev = m.scxNow; m.scxNow = this.scx; // SCX in the previous dot (DMG fine scroll)
             const lcdc = this.lcdc;
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
             m.outLcdc = lcdc;
@@ -1729,7 +1732,7 @@ export class PPU {
                 if (m.win) m.winPre = false;
                 let ins = false;
                 if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
-                    m.lx = -8 - (this.scx & 7);
+                    m.lx = -16;
                     if (!dry) this.lineScx7 = this.scx & 7;
                 } else if (dmg && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
                     this.wx === (m.lx < -7 ? 0 : m.lx + 7)) {
@@ -1755,13 +1758,15 @@ export class PPU {
                 if (m.lx === 160) m.end = d + 1;
                 continue;
             }
-            // Objects starting at this pixel
-            while (m.sprIdx < count && spX[ord[m.sprIdx]] < m.lx) m.sprIdx++;
-            if (m.sprIdx < count && spX[ord[m.sprIdx]] === m.lx) {
+            // Objects starting at this pixel (while the fine scroll is discarded: OAM X = 0 matches
+            // at the pixel that ends the discard)
+            const ox = m.lx < -8 ? m.lx + 8 - (this.scx & 7) : m.lx;
+            while (m.sprIdx < count && spX[ord[m.sprIdx]] < ox) m.sprIdx++;
+            if (m.sprIdx < count && spX[ord[m.sprIdx]] === ox) {
                 const s = ord[m.sprIdx++];
                 if (lcdc & 0x02) {
                     let st;
-                    if (m.lx === -8) { // OAM X = 0
+                    if (ox === -8) { // OAM X = 0
                         st = m.x0Used ? 6 : 11;
                         m.x0Used = true;
                     } else {
@@ -1781,6 +1786,23 @@ export class PPU {
                 if (!dry) this.lmPixel(x, -1, lcdc);
                 if (m.lx === 160) m.end = d + 1;
                 continue;
+            }
+            // Fine scroll (SameBoy render_pixel_if_possible): from the dummy tile on, pixels are
+            // dropped until the position's low 3 bits equal SCX's, compared with SCX live at every
+            // pop; no match by position -9: the count restarts (8 pixels more, mode 3 longer).
+            // FITTED: the DMG compares SCX as of the previous dot (one T-cycle later than its other
+            // SCX reads, whose -2 write phase is SameBoy's): Gambatte enable_display/
+            // ly0_late_scx7_m3stat_scx3_2 (DMG out84 vs CGB, same write cycle), scx_during_m3/
+            // scx_0761c0_2/3 and scx_m3_extend_1 (DMG only) need it; nothing fails with it.
+            if (m.lx < -8) {
+                if ((m.lx & 7) === ((dmg ? m.scxPrev : this.scx) & 7)) {
+                    m.lx = -8;
+                    if (!dry) this.lineScx7 = this.scx & 7;
+                } else if (m.lx === -9) {
+                    m.fifoN--;
+                    m.lx = -16;
+                    continue;
+                }
             }
             // Pop one pixel (DMG: BG_EN / OBJ_EN reach the mixer a T-cycle after the other
             // LCDC bits, see preWrite).
@@ -1819,7 +1841,21 @@ export class PPU {
                 m.fRow = wl & 7;
             } else {
                 const y = (this.ly + this.scy) & 0xFF;
-                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (((this.scx >> 3) + m.bgX++) & 0x1F);
+                // Tile column from the whole SCX and the pixel position (SameBoy fetcher, GET_TILE_T1:
+                // (SCX + position_in_line + 8 - (CGB && no object fetch)) / 8; position < -8, i.e. the
+                // first tile: SCX / 8). Its T1 is a dot after the push here, so one pixel more has been
+                // popped, unless an object starts at this pixel. So an SCX write whose low bits differ
+                // from the latched fine scroll can move the next tile by one column (Gambatte
+                // scx_during_m3, AGE m3-bg-scx); with SCX unchanged this is SCX / 8 + tile number.
+                let k = m.sprIdx;
+                const spX = this.spX, ord = m.ord, cnt = this.spCount;
+                const ox = m.lx < -8 ? m.lx + 8 - (this.scx & 7) : m.lx;
+                while (k < cnt && spX[ord[k]] < ox) k++;
+                const obj = (lcdc & 0x02) && k < cnt && spX[ord[k]] === ox && m.fifoN > 0;
+                const pos = m.lx + (obj || m.fifoN === 0 ? 0 : 1);
+                const tx = pos < -8 ? (this.scx >> 3) : ((this.scx + pos + 8 - (!obj && mmu.cgbHardware ? 1 : 0)) >> 3);
+                m.bgX++;
+                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (tx & 0x1F);
                 m.fRow = y & 7;
             }
             m.fTile = vram[a];

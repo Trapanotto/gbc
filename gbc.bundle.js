@@ -918,6 +918,7 @@ function newLineModel() {
         svFLo: 0, svFHi: 0, svFAttr: 0, svFRow: 0, svFTile: 0, svUsed: false,
         end: -1,       // dot after the last pixel
         scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
+        scxNow: 0, scxPrev: 0, // SCX in the current / previous dot
         // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
         // until the next pixel-affecting register write (m3Sync clears it).
         pEnd: -1, pDrawn: false,
@@ -946,7 +947,7 @@ function lmToDry(m) {
     d.winPre = m.winPre; d.svLo = m.svLo; d.svHi = m.svHi; d.svAttr = m.svAttr; d.svN = m.svN;
     d.svStage = m.svStage; d.svP = m.svP; d.svBgX = m.svBgX; d.svFLo = m.svFLo; d.svFHi = m.svFHi;
     d.svFAttr = m.svFAttr; d.svFRow = m.svFRow; d.svFTile = m.svFTile; d.svUsed = m.svUsed;
-    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
+    d.scyNow = m.scyNow; d.scyPrev = m.scyPrev; d.scxNow = m.scxNow; d.scxPrev = m.scxPrev; d.pEnd = m.pEnd; d.pDrawn = m.pDrawn;
     d.ord = m.ord; d.oCol = m.oCol; d.oAttr = m.oAttr; d.oIdx = m.oIdx;
     return d;
 }
@@ -1591,7 +1592,7 @@ class PPU {
                 if (this.inPx() && val !== this.scx) {
                     this.m3Sync();
                     this.scx = val;
-                    if (this.lm.dot < PX0 - 8) this.m3Retime(); // SCX % 8 not latched yet
+                    if (this.lm.lx < -8) this.m3Retime(); // fine scroll still being discarded
                 }
                 this.scx = val;
                 break;
@@ -2065,7 +2066,7 @@ class PPU {
                 end = m.pEnd; drawn = m.pDrawn;
             } else {
                 const until = lim + END_WINDOW;
-                if (m.dot + 160 - m.lx > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
+                if (m.dot + 160 - (m.lx < -8 ? -8 : m.lx) > until) return lim >= MODE3_MAX ? MODE3_MAX : -1; // >= 1 dot per pixel
                 this.lm = lmToDry(m);
                 this.runLine(until, true);
                 this.lm = m;
@@ -2316,7 +2317,7 @@ class PPU {
         const m = this.lm;
         m.slow = true;
         m.dot = 0;
-        m.lx = -8 - this.lineScx7;
+        m.lx = -16;
         m.fifoN = 0;
         m.p = PX0 - 8 - FETCH_DOTS; // dummy tile is pushed at PX0 - 8
         m.stage = 3;
@@ -2338,6 +2339,7 @@ class PPU {
         m.pEnd = -1;
         m.pDrawn = false;
         m.scyNow = m.scyPrev = this.scy;
+        m.scxNow = m.scxPrev = this.scx;
         m.oCol.fill(0);
         // objects in X order, ties by OAM index (spO is in OAM order)
         const ord = m.ord, spX = this.spX, n = this.spCount;
@@ -2363,6 +2365,7 @@ class PPU {
         let d = m.dot;
         for (; d < until && m.lx < 160; d++) {
             m.scyPrev = m.scyNow; m.scyNow = this.scy; // SCY in the previous dot (CGB-C, see lmFetch)
+            m.scxPrev = m.scxNow; m.scxNow = this.scx; // SCX in the previous dot (DMG fine scroll)
             const lcdc = this.lcdc;
             m.prevLcdc = m.outLcdc; // LCDC in the previous dot
             m.outLcdc = lcdc;
@@ -2412,7 +2415,7 @@ class PPU {
                 if (m.win) m.winPre = false;
                 let ins = false;
                 if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
-                    m.lx = -8 - (this.scx & 7);
+                    m.lx = -16;
                     if (!dry) this.lineScx7 = this.scx & 7;
                 } else if (dmg && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
                     this.wx === (m.lx < -7 ? 0 : m.lx + 7)) {
@@ -2438,13 +2441,15 @@ class PPU {
                 if (m.lx === 160) m.end = d + 1;
                 continue;
             }
-            // Objects starting at this pixel
-            while (m.sprIdx < count && spX[ord[m.sprIdx]] < m.lx) m.sprIdx++;
-            if (m.sprIdx < count && spX[ord[m.sprIdx]] === m.lx) {
+            // Objects starting at this pixel (while the fine scroll is discarded: OAM X = 0 matches
+            // at the pixel that ends the discard)
+            const ox = m.lx < -8 ? m.lx + 8 - (this.scx & 7) : m.lx;
+            while (m.sprIdx < count && spX[ord[m.sprIdx]] < ox) m.sprIdx++;
+            if (m.sprIdx < count && spX[ord[m.sprIdx]] === ox) {
                 const s = ord[m.sprIdx++];
                 if (lcdc & 0x02) {
                     let st;
-                    if (m.lx === -8) { // OAM X = 0
+                    if (ox === -8) { // OAM X = 0
                         st = m.x0Used ? 6 : 11;
                         m.x0Used = true;
                     } else {
@@ -2464,6 +2469,23 @@ class PPU {
                 if (!dry) this.lmPixel(x, -1, lcdc);
                 if (m.lx === 160) m.end = d + 1;
                 continue;
+            }
+            // Fine scroll (SameBoy render_pixel_if_possible): from the dummy tile on, pixels are
+            // dropped until the position's low 3 bits equal SCX's, compared with SCX live at every
+            // pop; no match by position -9: the count restarts (8 pixels more, mode 3 longer).
+            // FITTED: the DMG compares SCX as of the previous dot (one T-cycle later than its other
+            // SCX reads, whose -2 write phase is SameBoy's): Gambatte enable_display/
+            // ly0_late_scx7_m3stat_scx3_2 (DMG out84 vs CGB, same write cycle), scx_during_m3/
+            // scx_0761c0_2/3 and scx_m3_extend_1 (DMG only) need it; nothing fails with it.
+            if (m.lx < -8) {
+                if ((m.lx & 7) === ((dmg ? m.scxPrev : this.scx) & 7)) {
+                    m.lx = -8;
+                    if (!dry) this.lineScx7 = this.scx & 7;
+                } else if (m.lx === -9) {
+                    m.fifoN--;
+                    m.lx = -16;
+                    continue;
+                }
             }
             // Pop one pixel (DMG: BG_EN / OBJ_EN reach the mixer a T-cycle after the other
             // LCDC bits, see preWrite).
@@ -2502,7 +2524,21 @@ class PPU {
                 m.fRow = wl & 7;
             } else {
                 const y = (this.ly + this.scy) & 0xFF;
-                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (((this.scx >> 3) + m.bgX++) & 0x1F);
+                // Tile column from the whole SCX and the pixel position (SameBoy fetcher, GET_TILE_T1:
+                // (SCX + position_in_line + 8 - (CGB && no object fetch)) / 8; position < -8, i.e. the
+                // first tile: SCX / 8). Its T1 is a dot after the push here, so one pixel more has been
+                // popped, unless an object starts at this pixel. So an SCX write whose low bits differ
+                // from the latched fine scroll can move the next tile by one column (Gambatte
+                // scx_during_m3, AGE m3-bg-scx); with SCX unchanged this is SCX / 8 + tile number.
+                let k = m.sprIdx;
+                const spX = this.spX, ord = m.ord, cnt = this.spCount;
+                const ox = m.lx < -8 ? m.lx + 8 - (this.scx & 7) : m.lx;
+                while (k < cnt && spX[ord[k]] < ox) k++;
+                const obj = (lcdc & 0x02) && k < cnt && spX[ord[k]] === ox && m.fifoN > 0;
+                const pos = m.lx + (obj || m.fifoN === 0 ? 0 : 1);
+                const tx = pos < -8 ? (this.scx >> 3) : ((this.scx + pos + 8 - (!obj && mmu.cgbHardware ? 1 : 0)) >> 3);
+                m.bgX++;
+                a = ((lcdc & 0x08) ? 0x1C00 : 0x1800) + ((y >> 3) << 5) + (tx & 0x1F);
                 m.fRow = y & 7;
             }
             m.fTile = vram[a];
@@ -3259,6 +3295,12 @@ class CPU {
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
         this.justHalted = false; // in the first M-cycle of HALT (see haltExtra)
+        this.hdmaLatch = false;  // HALT has not latched the HBlank DMA line yet (see latchHdma)
+        // OAM DMA is paused while the CPU is halted (Gambatte updateOamDma copies nothing while
+        // halted): it runs through the M-cycle after HALT's opcode fetch (Memory::halt:
+        // updateOamDma(cc + 4)) and stands still through the wake M-cycle (intevent_interrupts:
+        // cc += 4 while still halted). Gambatte oamdma_late_halt_stat_1, oamdmasrc80_halt_*irq_read8000.
+        this.dmaFrozen = false;
 
         // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
         // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
@@ -3421,17 +3463,37 @@ class CPU {
     // `c` is whole M-cycles of the other peripherals (the PPU may stand ppuLag off them).
     stepDmaPpu(c) {
         const mmu = this.mmu, ppu = this.ppu;
-        if (mmu.hdmaRun) mmu.stepDma(0);
+        // a VRAM DMA started here (at the end of an instruction) stalls the CPU after this advance
+        let free = 0;
+        if (mmu.hdmaRun) { const s0 = mmu.hdmaStall; mmu.stepDma(0); if (mmu.hdmaStall !== s0) free = c; }
         let lag = this.ppuLag;
         this.ppuLag = 0;
-        while (c >= 4 && (mmu.dmaStart > 0 || mmu.dmaActive)) {
-            ppu.tick(4 + lag);
+        while (c >= 4 && (mmu.dmaStart > 0 || mmu.dmaActive) && !this.dmaFrozen) {
+            if (mmu.hdmaStall > 0 && free <= 0) this.tickHdma(4 + lag); else ppu.tick(4 + lag);
+            free -= 4;
             lag = 0;
             c -= 4;
             mmu.stepOamDma(1);
         }
-        if (mmu.dmaStart === 0 && !mmu.dmaActive && !mmu.hdmaRun) mmu.dmaState = 0;
-        if (c + lag !== 0) ppu.tick(c + lag);
+        if (c + lag !== 0) {
+            if (mmu.hdmaStall > 0 && free < c) {
+                if (free > 0) { ppu.tick(free + lag); c -= free; lag = 0; }
+                this.tickHdma(c + lag);
+            } else ppu.tick(c + lag);
+        }
+        if (mmu.dmaStart === 0 && !mmu.dmaActive && !mmu.hdmaRun && mmu.hdmaStall === 0) mmu.dmaState = 0;
+    }
+
+    // Clock the PPU by `t` T-cycles of which the first ones fall into a VRAM DMA transfer
+    // (mmu.hdmaStall): it requests no HBlank DMA meanwhile (MMU.stepHDMA).
+    tickHdma(t) {
+        const mmu = this.mmu;
+        const k = t < mmu.hdmaStall ? t : mmu.hdmaStall;
+        mmu.hdmaBusy = true;
+        this.ppu.tick(k);
+        mmu.hdmaBusy = false;
+        mmu.hdmaStall -= k;
+        if (t > k) this.ppu.tick(t - k);
     }
 
     // `c` CPU T-cycles during which the system counter (DIV) is stopped: no timer,
@@ -3598,7 +3660,9 @@ class CPU {
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
 
         if (this.special & S_HALTED) {
+            if (this.hdmaLatch) this.latchHdma();
             if (pending === 0) {
+                this.dmaFrozen = true; // OAM DMA pauses (see dmaFrozen)
                 this.justHalted = false;
                 this.pend += 4;
                 return this.endStep();
@@ -3609,6 +3673,8 @@ class CPU {
             this.special &= ~S_HALTED;
             if (this.haltExtra(pending)) this.pend += 4;
             this.justHalted = false;
+            if (this.dmaFrozen) { this.sync(); this.dmaFrozen = false; }
+            if (mmu.hdmaActive || mmu.hdmaHalt !== 0) this.wakeHdma(this.ime);
         }
 
         if (this.ime && pending !== 0) {
@@ -3643,6 +3709,8 @@ class CPU {
     // Equivalent to cycles/4 halted step() calls in which no interrupt became
     // pending; the caller guarantees that (see IO.cyclesUntilNextIrq()).
     idle(cycles) {
+        if (this.hdmaLatch) this.latchHdma();
+        this.dmaFrozen = true;
         this.justHalted = false;
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
@@ -3662,6 +3730,26 @@ class CPU {
         return ppu !== null && typeof ppu.irqAge === 'function' && ppu.irqAge() <= HALT_LATE_T;
     }
 
+    // HALT latches the HBlank DMA line one M-cycle after its opcode fetch (Gambatte Memory::halt at
+    // the prefetch of the next opcode), i.e. at the end of HALT's LOOKAHEAD: an HBlank DMA requested
+    // up to then still counts as requested before HALT (MMU.stepHDMA, MMU.haltHdma).
+    latchHdma() {
+        this.hdmaLatch = false;
+        if (typeof this.mmu.haltHdma === 'function') this.mmu.haltHdma();
+    }
+
+    // Leaving HALT with an HBlank DMA armed: the block that HALT held back runs now (MMU.unhaltHdma).
+    // A withdrawn request (MMU.haltHdma) is copied without the setup M-cycle and the opcode after
+    // HALT then runs twice, as with the HALT bug (Gambatte: HALT's prefetched opcode is kept with PC
+    // not incremented; Memory::event intevent_dma: cc -= 4). Before an interrupt dispatch neither
+    // (setMinIntTime keeps the full stall; the dispatch pushes the address after HALT: Gambatte
+    // hdma_late_ei_m3halt_m2unhalt_pc/_ly).
+    wakeHdma(dispatch) {
+        if (this.bus === null || typeof this.mmu.unhaltHdma !== 'function') return;
+        this.sync();
+        if (this.mmu.unhaltHdma(dispatch)) this.special |= S_HALT_BUG;
+    }
+
     // Interrupt dispatch, 5 M-cycles: two idle cycles, push PC high, push PC
     // low, jump. The interrupt to service is chosen between the two pushes:
     // an interrupt that became pending meanwhile can win, and if the high-byte
@@ -3675,9 +3763,13 @@ class CPU {
         const pc = this.pc;
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, pc >> 8);
+        // IE & IF are sampled with the low-byte push (Gambatte: pendingIrqs at the PCL write;
+        // SameBoy: IF read after it): bring the machine to that M-cycle's end first
+        sp = (sp - 1) & 0xFFFF;
+        this.pend += 4;
         this.sync();
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
-        sp = (sp - 1) & 0xFFFF;
+        this.pend -= 4; // the write below counts its M-cycle again
         this.wr(sp, pc & 0xFF);
         this.sp = sp;
         if (pending !== 0) {
@@ -3863,6 +3955,7 @@ class CPU {
         if (pending === 0) {
             this.special |= S_HALTED;
             this.justHalted = true;
+            if (this.mmu.cgbHardware && typeof this.mmu.haltMark === 'function') { this.hdmaLatch = true; this.mmu.haltMark(); }
         } else if (!this.ime) {
             // HALT bug: HALT is skipped and the following byte is read twice.
             this.special |= S_HALT_BUG;
@@ -3922,13 +4015,30 @@ class CPU {
             io.setDoubleSpeed(!io.doubleSpeed);
             return;
         }
+        // HBlank DMA: the pause is a HALT (see latchHdma), latched at the operand read
+        const hd = mmu.cgbHardware && typeof mmu.stopHdma === 'function';
+        if (hd) {
+            this.sync();
+            mmu.haltMark();
+            this.special |= S_HALTED;
+            this.hdmaLatch = true;
+        }
         const pc = this.pc;
-        this.rd(pc); // the operand
+        const op = this.rd(pc); // the operand
         this.pc = (pc + 1) & 0xFFFF;
         this.sync();
-        if (divReset) io.speedSwitchDivReset(); else io.resetDiv();
         const up = !io.doubleSpeed;
         let left = SPEED_SWITCH_T - 4; // to the start of the next opcode fetch M-cycle
+        let prefetched = false;
+        if (hd) {
+            if (mmu.hdmaRun) mmu.runHdma(); // requested before STOP: copied first
+            this.latchHdma();
+            const p0 = this.pend;
+            prefetched = mmu.stopHdma(up);
+            // a block copied during the pause does not stall the CPU beyond it
+            this.pend = p0;
+        }
+        if (divReset) io.speedSwitchDivReset(); else io.resetDiv();
         if (up) { this.pend += 8; left -= 8; this.sync(); }
         if (divReset) io.setDoubleSpeed(up); else io.doubleSpeed = up;
         while (left > 0) {
@@ -3936,6 +4046,17 @@ class CPU {
             this.pend += 4;
             left -= 4;
             this.sync();
+        }
+        if (hd) {
+            this.special &= ~S_HALTED;
+            this.sync();
+            mmu.unhaltHdma(false);
+            // a block requested in STOP's last M-cycle: the operand byte was taken as the next
+            // opcode (Gambatte Memory::stop 'prefetched': the opcode latch holds the operand)
+            if (prefetched && !(this.ime && (mmu.ie & mmu.io[0x0F] & 0x1F) !== 0)) {
+                this.pend += 4;
+                this.execute(op);
+            }
         }
     }
 
@@ -4384,6 +4505,7 @@ class CPU {
             haltBug: this.haltBug,
             locked: this.locked,
             justHalted: this.justHalted,
+            dmaFrozen: this.dmaFrozen,
             gbaMode: this.gbaMode
         };
     }
@@ -4407,6 +4529,7 @@ class CPU {
         this.haltBug = !!data.haltBug;
         this.locked = !!data.locked;
         this.justHalted = !!data.justHalted; // absent in older states: false
+        this.dmaFrozen = !!data.dmaFrozen && this.halted;
         this.gbaMode = !!data.gbaMode; // absent in older states: CGB
     }
 }
@@ -4444,6 +4567,21 @@ function dmaBus(addr, cgb) {
 // ---- CGB VRAM DMA (HDMA/GDMA) cycle stealing (see MMU.runHdma) ----
 const HDMA_SETUP_CPU_T = 4;  // one CPU M-cycle before the first byte
 const HDMA_BLOCK_SYS_T = 32; // 16 bytes at 2 bytes per 4 system T-cycles
+// An HBlank DMA request is lost while a block is copied (Gambatte Memory::dma acknowledges the
+// request after its last byte): up to this many CPU T-cycles after the copy time, counted from the
+// stall start. FITTED: bracketed by Gambatte hdma_transition_halt_late_unhalt_scx1_1 (> 6) and
+// hdma_transition_ei_halt_late_unhalt_scx1_2 / _ldaaimm_hdma_scx1_2 (< 10). Gambatte's copy starts
+// one M-cycle after this core's stall start and its request comes 1 dot before the PPU's here.
+const HDMA_ACK_T = 8;
+// HBlank DMA line level latched by HALT (see MMU.haltHdma)
+const HDMA_HALT_LOW = 0;
+const HDMA_HALT_HIGH = 1;
+const HDMA_HALT_REQ = 2;  // a block was requested but not copied yet
+// Requests up to hdmaEarlyT() after HALT are still copied before it; later ones up to 4 T-cycles
+// more are withdrawn (HDMA_HALT_REQ). Gambatte: requests up to HALT's opcode fetch / up to
+// its prefetch of the next opcode one M-cycle later; its request is 1 dot before the PPU's here.
+// In CPU T-cycles: HDMA_HALT_EARLY_DOTS dot(s), i.e. 2 T-cycles in double speed, + 4 for the late end.
+const HDMA_HALT_EARLY_DOTS = 1;
 
 // ---- base64 helpers (work in browsers and Node, no Buffer) ----
 function u8ToB64(u8) {
@@ -4591,6 +4729,11 @@ class MMU {
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
+        this.hdmaHalt = 0;      // HDMA line level when the CPU halted (HDMA_HALT_*, see haltHdma)
+        this.hdmaHaltT = 0;     // ppuT() when HALT executed
+        this.hdmaHaltLine = false; // hdmaLine() then
+        this.hdmaStall = 0;     // CPU T-cycles of the running VRAM DMA still to come (see CPU.stepDmaPpu)
+        this.hdmaBusy = false;  // the PPU is being clocked through a VRAM DMA transfer
 
         // OAM DMA (FF46), stepped per M-cycle by stepDma()
         this.dmaState = 0;      // 0 = idle (fast check for the CPU), 1 = starting and/or transferring
@@ -4708,6 +4851,11 @@ class MMU {
         this.hdmaSource = 0;
         this.hdmaDest = 0x8000;
         this.hdmaLength = 0;
+        this.hdmaHalt = 0;      // HDMA line level when the CPU halted (HDMA_HALT_*, see haltHdma)
+        this.hdmaHaltT = 0;     // ppuT() when HALT executed
+        this.hdmaHaltLine = false; // hdmaLine() then
+        this.hdmaStall = 0;     // CPU T-cycles of the running VRAM DMA still to come (see CPU.stepDmaPpu)
+        this.hdmaBusy = false;  // the PPU is being clocked through a VRAM DMA transfer
         this.resetDma();
 
         this.updateBanks();
@@ -5464,7 +5612,7 @@ class MMU {
             // A VRAM DMA waits for the end of the current instruction (see hdmaRequest()).
             const cpu = this.ioHandler && this.ioHandler.cpu;
             if (!cpu || cpu.pend < 0) this.runHdma();
-            if (this.dmaStart === 0 && !this.dmaActive) { this.dmaState = this.hdmaRun ? 1 : 0; return; }
+            if (this.dmaStart === 0 && !this.dmaActive) { this.dmaState = this.hdmaRun || this.hdmaStall > 0 ? 1 : 0; return; }
         }
         this.stepOamDma(mcycles);
     }
@@ -5490,7 +5638,7 @@ class MMU {
                 this.dmaActive = false; // released one M-cycle after the last byte
             }
         }
-        if (this.dmaStart === 0 && !this.dmaActive && !this.hdmaRun) this.dmaState = 0;
+        if (this.dmaStart === 0 && !this.dmaActive && !this.hdmaRun && this.hdmaStall === 0) this.dmaState = 0;
     }
 
     /** The PPU's view of OAM while an OAM DMA writes it (Pan Docs "OAM DMA Transfer"):
@@ -5555,10 +5703,98 @@ class MMU {
 
     /** The PPU calls this when an HBlank (mode 0) begins on lines 0-143. */
     stepHDMA() {
-        if (!this.hdmaActive) return;
+        // a request raised while a block is being copied is lost (Gambatte Memory::dma acknowledges
+        // the request after the copy, SameBoy GB_hdma_run clears hdma_on)
+        if (!this.hdmaActive || this.hdmaBusy) return;
         const cpu = this.ioHandler && this.ioHandler.cpu;
-        if (cpu && cpu.halted) return; // no transfer for an HBlank that starts during HALT
+        if (cpu && cpu.halted) {
+            // no transfer for an HBlank that starts during HALT; up to the latch (see haltHdma) a
+            // request just after HALT is withdrawn, one with HALT is still copied before it
+            if (!cpu.hdmaLatch) return;
+            if (this.hdmaReqT(0) - this.hdmaHaltT > this.hdmaEarlyT()) { this.hdmaHalt = HDMA_HALT_REQ; return; }
+        }
         this.hdmaRequest();
+    }
+
+    // HBlank DMA across HALT (Gambatte Memory::halt, Memory::event intevent_interrupts /
+    // intevent_unhalt / intevent_dma, haltHdmaState): HALT latches the line 'HBlank DMA enabled and
+    // in an HBlank of lines 0-143' (from the mode-0 interrupt on; Gambatte isHdmaPeriod is
+    // m0 time <= cc); a halted CPU ignores HBlank starts; when it wakes, a block is copied if the
+    // line is high then and was low at HALT. A block requested but not copied yet when HALT latches
+    // is withdrawn and copied when the CPU wakes, without the setup M-cycle (intevent_dma: cc -= 4).
+    hdmaLine() {
+        const p = this.ppu;
+        return this.hdmaActive && p !== null && typeof p.mode === 'number' && (p.lcdc & 0x80) !== 0 && p.mode === 0 && p.ly < 144;
+    }
+
+    // PPU time in CPU T-cycles (CGB double speed: 2 per dot)
+    ppuT() {
+        const p = this.ppu;
+        return this.ioHandler && this.ioHandler.doubleSpeed ? p.clk * 2 + (p.halfT | 0) : p.clk;
+    }
+
+    // Time of the PPU's HBlank DMA request: the current one (when = 0, called from stepHDMA) or the
+    // one still due (when = 1)
+    hdmaReqT(when) {
+        const p = this.ppu;
+        const ds = this.ioHandler && this.ioHandler.doubleSpeed ? 1 : 0;
+        return (p.clk + (when ? p.hdmaAt - p.cycles : p.hdmaAt - p.cycles)) << ds;
+    }
+
+    hdmaEarlyT() {
+        return this.ioHandler && this.ioHandler.doubleSpeed ? HDMA_HALT_EARLY_DOTS * 2 : HDMA_HALT_EARLY_DOTS;
+    }
+
+    /** HALT executes (CPU.halt): its time for haltHdma. */
+    haltMark() {
+        if (this.ppu && typeof this.ppu.clk === 'number') this.hdmaHaltT = this.ppuT();
+        this.hdmaHaltLine = this.hdmaLine();
+    }
+
+    /** The CPU enters HALT (CPU.latchHdma): latch the HBlank DMA line. */
+    haltHdma() {
+        if (!this.cgbHardware) return;
+        if (this.hdmaRun) { // requested, not copied yet
+            this.hdmaRun = false;
+            if (this.dmaStart === 0 && !this.dmaActive && this.hdmaStall === 0) this.dmaState = 0;
+            this.hdmaHalt = HDMA_HALT_REQ;
+        } else if (this.hdmaHalt !== HDMA_HALT_REQ) {
+            // the PPU's request for this HBlank comes in the next M-cycle: requested, withdrawn
+            const p = this.ppu;
+            if (this.hdmaLine() && p.hdmaDue && this.hdmaReqT(1) - this.hdmaHaltT <= this.hdmaEarlyT() + 4) this.hdmaHalt = HDMA_HALT_REQ;
+            else this.hdmaHalt = this.hdmaHaltLine || (this.hdmaLine() && !p.hdmaDue) ? HDMA_HALT_HIGH : HDMA_HALT_LOW;
+        }
+    }
+
+    // CGB speed switch (CPU.speedSwitch), after haltHdma at the operand read: a block requested in
+    // STOP's last M-cycle (HDMA_HALT_REQ) is, when switching to double speed, copied during the pause
+    // and ends the transfer with HDMA5 bit 7 set and its length unchanged (Gambatte Memory::stop
+    // leaves the request pending into HALT, Memory::dma sets bit 7 when halted); to normal speed it
+    // is withdrawn like HALT's. Returns whether there was one (the operand becomes the next opcode).
+    stopHdma(up) {
+        if (this.hdmaHalt !== HDMA_HALT_REQ) return false;
+        if (up) {
+            this.hdmaHalt = HDMA_HALT_LOW;
+            const len = this.hdmaLength;
+            this.hdmaRun = true;
+            this.runHdma(true);
+            this.hdmaActive = false;
+            this.hdmaLength = len;
+            this.updateHdma5();
+        }
+        return true;
+    }
+
+    /** The CPU leaves HALT: copy a block now if the HBlank DMA line rose meanwhile (see haltHdma). */
+    unhaltHdma(dispatch = false) {
+        const h = this.hdmaHalt;
+        this.hdmaHalt = HDMA_HALT_LOW;
+        // a request the PPU still has to make for this HBlank is left to it
+        if (h === HDMA_HALT_REQ || (h === HDMA_HALT_LOW && this.hdmaLine() && !this.ppu.hdmaDue)) {
+            this.hdmaRun = true;
+            this.runHdma(h === HDMA_HALT_REQ && !dispatch);
+        }
+        return h === HDMA_HALT_REQ && !dispatch;
     }
 
     /** LCDC write hook: turning the LCD off outside mode 0 copies one pending HBlank block. */
@@ -5580,7 +5816,7 @@ class MMU {
     }
 
     /** Perform the due transfer and stall the CPU for its duration. */
-    runHdma() {
+    runHdma(noSetup = false) {
         if (!this.hdmaRun) return;
         this.hdmaRun = false;
         const base = this.vramBank * 8192;
@@ -5608,7 +5844,11 @@ class MMU {
             // system clock: 2 bytes per single-speed M-cycle in either speed, so a block
             // costs twice as many CPU T-cycles in double speed). Pan Docs "LCD VRAM DMA".
             const ds = this.ioHandler.doubleSpeed ? 1 : 0;
-            cpu.pend += HDMA_SETUP_CPU_T + ((HDMA_BLOCK_SYS_T * blocks) << ds);
+            const copy = (HDMA_BLOCK_SYS_T * blocks) << ds;
+            cpu.pend += (noSetup ? 0 : HDMA_SETUP_CPU_T) + copy;
+            // the PPU's HBlank DMA requests are lost until the copy has been acknowledged (stepHDMA)
+            this.hdmaStall += copy + HDMA_ACK_T;
+            this.dmaState = 1;
         }
     }
 
@@ -5659,6 +5899,8 @@ class MMU {
             hdmaSource: this.hdmaSource,
             hdmaDest: this.hdmaDest,
             hdmaLength: this.hdmaLength,
+            hdmaHalt: this.hdmaHalt,
+            hdmaStall: this.hdmaStall,
             dmaStart: this.dmaStart,
             dmaPendingSrc: this.dmaPendingSrc,
             dmaActive: this.dmaActive,
@@ -5732,6 +5974,7 @@ class MMU {
         this.hdmaSource = d(data.hdmaSource, 0) & 0xFFFF;
         this.hdmaDest = d(data.hdmaDest, 0x8000) & 0xFFFF;
         this.hdmaLength = d(data.hdmaLength, 0);
+        this.hdmaHalt = Math.min(2, Math.max(0, d(data.hdmaHalt, 0) | 0));
         if (data.hdmaRun === undefined && !this.hdmaActive) {
             // older states latched HDMA1-4 only when a transfer started: rebuild the counters
             this.hdmaSource = ((this.hdma1 << 8) | (this.hdma2 & 0xF0)) & 0xFFFF;
@@ -5745,7 +5988,8 @@ class MMU {
         this.dmaActive = !!data.dmaActive;
         this.dmaSrc = d(data.dmaSrc, 0) & 0xFF00;
         this.dmaIndex = Math.min(160, Math.max(0, d(data.dmaIndex, 0) | 0));
-        this.dmaState = (this.dmaStart > 0 || this.dmaActive || this.hdmaRun) ? 1 : 0;
+        this.hdmaStall = Math.min(4096, Math.max(0, d(data.hdmaStall, 0) | 0));
+        this.dmaState = (this.dmaStart > 0 || this.dmaActive || this.hdmaRun || this.hdmaStall > 0) ? 1 : 0;
 
         this.updateBanks();
         this.setRumble(this.hasRumble && (this.ramBank & 8) !== 0);
@@ -8944,7 +9188,7 @@ const TAC_BIT = [9, 3, 5, 7];
 const SERIAL_CYCLES_NORMAL = 4096;
 const SERIAL_CYCLES_FAST = 128;
 const NEVER = 0x10000; // "nothing will fire" horizon for cyclesUntilNextIrq()
-const ACK_WINDOW = 8;   // T-cycles after the interrupt acknowledge in which a request of the same timer/serial source is merged with it (+4 on CGB)
+const ACK_WINDOW = 4;   // T-cycles after the interrupt acknowledge in which a request of the same timer/serial source is merged with it (+4 on CGB)
 const MCYCLE = 4;       // T-cycles per CPU M-cycle
 const RELOAD_DELAY = 4; // T-cycles from a TIMA overflow to the TMA reload + interrupt (one M-cycle)
 const DMG_BOOT_DIV = 0xABCC; // internal divider at PC=0100 after the DMG boot ROM (mooneye boot_div)
@@ -9599,7 +9843,8 @@ class IO {
     // just before the clear). A request of the same source that is raised within the next ACK_WINDOW
     // T-cycles (one M-cycle more on CGB) is merged with the acknowledged one: Gambatte Memory::ackIrq
     // runs the serial and timer events slightly ahead of the clear (cc + 3 + cgb / cc + 2 + cgb in its
-    // clock). The window here is measured from the CPU's clear point and bracketed by Gambatte
+    // clock). The window here is measured from the dispatch's IE & IF sample point (the end of the
+    // low-byte push M-cycle, CPU.dispatch) and bracketed by Gambatte
     // tima/tc00_irq_late_retrigger_{1,2,3,ds_1,ds_2} and serial/start_wait_trigger_int8_read_if_*
     // (it does not shrink in double speed).
     ackIrq(bit) {

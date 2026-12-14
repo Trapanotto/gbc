@@ -490,7 +490,9 @@ test('HDMA with a CPU attached: the block runs at the end of the instruction and
     io.cpu.pend = -4; // end of the instruction
     m.stepDma(1);
     assert.equal(m.hdmaRun, false);
-    assert.equal(m.dmaState, 0);
+    // the copy keeps the DMA path busy (the PPU's HBlank DMA requests are lost meanwhile)
+    assert.equal(m.dmaState, 1);
+    assert.equal(m.hdmaStall, 2 * 32 + 8);
     assert.equal(m.readByte(0xFF55), 0xFF);
     assert.equal(m.vram[0x10 + 31], (31 * 7 + 3) & 0xFF);
     assert.equal(io.cpu.pend, -4 + 4 + 2 * 32); // 8 M-cycles per block + 1

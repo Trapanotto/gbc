@@ -502,10 +502,11 @@ test('DIV write during a serial transfer: bit clocks follow the restarted counte
 
 test('serial: the interrupt acknowledge swallows a request raised right behind it (Gambatte ackIrq)', () => {
     const { io, mmu } = mk();
-    // timer: overflow in flight, IF raised 4 T-cycles later
+    // timer: TIMA overflowed, IF raised 4 T-cycles later (the reload delay)
     io.writeByte(0xFF07, 0x05); io.tima = 0xFF; io.divCounter = 12; // next falling edge in 4 cycles, IF 8 T away
+    run(io, 4);
     io.ackIrq(0x04);
-    run(io, 16);
+    run(io, 12);
     assert.equal(IF(mmu) & 4, 0, 'swallowed');
     assert.equal(io.readByte(0xFF05), io.tma);
     // too far away: not merged
@@ -516,9 +517,9 @@ test('serial: the interrupt acknowledge swallows a request raised right behind i
     // serial
     mmu.io[0x0F] = 0; setDiv(io, 0);
     io.writeByte(0xFF02, 0x81);
-    run(io, io.serialCycles - 8);
+    run(io, io.serialCycles - 4);
     io.ackIrq(0x08);
-    run(io, 8);
+    run(io, 4);
     assert.equal(IF(mmu) & 8, 0);
     assert.equal(io.readByte(0xFF02) & 0x80, 0);
 });

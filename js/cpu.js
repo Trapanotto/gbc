@@ -131,6 +131,12 @@ export class CPU {
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
         this.justHalted = false; // in the first M-cycle of HALT (see haltExtra)
+        this.hdmaLatch = false;  // HALT has not latched the HBlank DMA line yet (see latchHdma)
+        // OAM DMA is paused while the CPU is halted (Gambatte updateOamDma copies nothing while
+        // halted): it runs through the M-cycle after HALT's opcode fetch (Memory::halt:
+        // updateOamDma(cc + 4)) and stands still through the wake M-cycle (intevent_interrupts:
+        // cc += 4 while still halted). Gambatte oamdma_late_halt_stat_1, oamdmasrc80_halt_*irq_read8000.
+        this.dmaFrozen = false;
 
         // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
         // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
@@ -293,17 +299,37 @@ export class CPU {
     // `c` is whole M-cycles of the other peripherals (the PPU may stand ppuLag off them).
     stepDmaPpu(c) {
         const mmu = this.mmu, ppu = this.ppu;
-        if (mmu.hdmaRun) mmu.stepDma(0);
+        // a VRAM DMA started here (at the end of an instruction) stalls the CPU after this advance
+        let free = 0;
+        if (mmu.hdmaRun) { const s0 = mmu.hdmaStall; mmu.stepDma(0); if (mmu.hdmaStall !== s0) free = c; }
         let lag = this.ppuLag;
         this.ppuLag = 0;
-        while (c >= 4 && (mmu.dmaStart > 0 || mmu.dmaActive)) {
-            ppu.tick(4 + lag);
+        while (c >= 4 && (mmu.dmaStart > 0 || mmu.dmaActive) && !this.dmaFrozen) {
+            if (mmu.hdmaStall > 0 && free <= 0) this.tickHdma(4 + lag); else ppu.tick(4 + lag);
+            free -= 4;
             lag = 0;
             c -= 4;
             mmu.stepOamDma(1);
         }
-        if (mmu.dmaStart === 0 && !mmu.dmaActive && !mmu.hdmaRun) mmu.dmaState = 0;
-        if (c + lag !== 0) ppu.tick(c + lag);
+        if (c + lag !== 0) {
+            if (mmu.hdmaStall > 0 && free < c) {
+                if (free > 0) { ppu.tick(free + lag); c -= free; lag = 0; }
+                this.tickHdma(c + lag);
+            } else ppu.tick(c + lag);
+        }
+        if (mmu.dmaStart === 0 && !mmu.dmaActive && !mmu.hdmaRun && mmu.hdmaStall === 0) mmu.dmaState = 0;
+    }
+
+    // Clock the PPU by `t` T-cycles of which the first ones fall into a VRAM DMA transfer
+    // (mmu.hdmaStall): it requests no HBlank DMA meanwhile (MMU.stepHDMA).
+    tickHdma(t) {
+        const mmu = this.mmu;
+        const k = t < mmu.hdmaStall ? t : mmu.hdmaStall;
+        mmu.hdmaBusy = true;
+        this.ppu.tick(k);
+        mmu.hdmaBusy = false;
+        mmu.hdmaStall -= k;
+        if (t > k) this.ppu.tick(t - k);
     }
 
     // `c` CPU T-cycles during which the system counter (DIV) is stopped: no timer,
@@ -470,7 +496,9 @@ export class CPU {
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
 
         if (this.special & S_HALTED) {
+            if (this.hdmaLatch) this.latchHdma();
             if (pending === 0) {
+                this.dmaFrozen = true; // OAM DMA pauses (see dmaFrozen)
                 this.justHalted = false;
                 this.pend += 4;
                 return this.endStep();
@@ -481,6 +509,8 @@ export class CPU {
             this.special &= ~S_HALTED;
             if (this.haltExtra(pending)) this.pend += 4;
             this.justHalted = false;
+            if (this.dmaFrozen) { this.sync(); this.dmaFrozen = false; }
+            if (mmu.hdmaActive || mmu.hdmaHalt !== 0) this.wakeHdma(this.ime);
         }
 
         if (this.ime && pending !== 0) {
@@ -515,6 +545,8 @@ export class CPU {
     // Equivalent to cycles/4 halted step() calls in which no interrupt became
     // pending; the caller guarantees that (see IO.cyclesUntilNextIrq()).
     idle(cycles) {
+        if (this.hdmaLatch) this.latchHdma();
+        this.dmaFrozen = true;
         this.justHalted = false;
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
@@ -534,6 +566,26 @@ export class CPU {
         return ppu !== null && typeof ppu.irqAge === 'function' && ppu.irqAge() <= HALT_LATE_T;
     }
 
+    // HALT latches the HBlank DMA line one M-cycle after its opcode fetch (Gambatte Memory::halt at
+    // the prefetch of the next opcode), i.e. at the end of HALT's LOOKAHEAD: an HBlank DMA requested
+    // up to then still counts as requested before HALT (MMU.stepHDMA, MMU.haltHdma).
+    latchHdma() {
+        this.hdmaLatch = false;
+        if (typeof this.mmu.haltHdma === 'function') this.mmu.haltHdma();
+    }
+
+    // Leaving HALT with an HBlank DMA armed: the block that HALT held back runs now (MMU.unhaltHdma).
+    // A withdrawn request (MMU.haltHdma) is copied without the setup M-cycle and the opcode after
+    // HALT then runs twice, as with the HALT bug (Gambatte: HALT's prefetched opcode is kept with PC
+    // not incremented; Memory::event intevent_dma: cc -= 4). Before an interrupt dispatch neither
+    // (setMinIntTime keeps the full stall; the dispatch pushes the address after HALT: Gambatte
+    // hdma_late_ei_m3halt_m2unhalt_pc/_ly).
+    wakeHdma(dispatch) {
+        if (this.bus === null || typeof this.mmu.unhaltHdma !== 'function') return;
+        this.sync();
+        if (this.mmu.unhaltHdma(dispatch)) this.special |= S_HALT_BUG;
+    }
+
     // Interrupt dispatch, 5 M-cycles: two idle cycles, push PC high, push PC
     // low, jump. The interrupt to service is chosen between the two pushes:
     // an interrupt that became pending meanwhile can win, and if the high-byte
@@ -547,9 +599,13 @@ export class CPU {
         const pc = this.pc;
         let sp = (this.sp - 1) & 0xFFFF;
         this.wr(sp, pc >> 8);
+        // IE & IF are sampled with the low-byte push (Gambatte: pendingIrqs at the PCL write;
+        // SameBoy: IF read after it): bring the machine to that M-cycle's end first
+        sp = (sp - 1) & 0xFFFF;
+        this.pend += 4;
         this.sync();
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
-        sp = (sp - 1) & 0xFFFF;
+        this.pend -= 4; // the write below counts its M-cycle again
         this.wr(sp, pc & 0xFF);
         this.sp = sp;
         if (pending !== 0) {
@@ -735,6 +791,7 @@ export class CPU {
         if (pending === 0) {
             this.special |= S_HALTED;
             this.justHalted = true;
+            if (this.mmu.cgbHardware && typeof this.mmu.haltMark === 'function') { this.hdmaLatch = true; this.mmu.haltMark(); }
         } else if (!this.ime) {
             // HALT bug: HALT is skipped and the following byte is read twice.
             this.special |= S_HALT_BUG;
@@ -794,13 +851,30 @@ export class CPU {
             io.setDoubleSpeed(!io.doubleSpeed);
             return;
         }
+        // HBlank DMA: the pause is a HALT (see latchHdma), latched at the operand read
+        const hd = mmu.cgbHardware && typeof mmu.stopHdma === 'function';
+        if (hd) {
+            this.sync();
+            mmu.haltMark();
+            this.special |= S_HALTED;
+            this.hdmaLatch = true;
+        }
         const pc = this.pc;
-        this.rd(pc); // the operand
+        const op = this.rd(pc); // the operand
         this.pc = (pc + 1) & 0xFFFF;
         this.sync();
-        if (divReset) io.speedSwitchDivReset(); else io.resetDiv();
         const up = !io.doubleSpeed;
         let left = SPEED_SWITCH_T - 4; // to the start of the next opcode fetch M-cycle
+        let prefetched = false;
+        if (hd) {
+            if (mmu.hdmaRun) mmu.runHdma(); // requested before STOP: copied first
+            this.latchHdma();
+            const p0 = this.pend;
+            prefetched = mmu.stopHdma(up);
+            // a block copied during the pause does not stall the CPU beyond it
+            this.pend = p0;
+        }
+        if (divReset) io.speedSwitchDivReset(); else io.resetDiv();
         if (up) { this.pend += 8; left -= 8; this.sync(); }
         if (divReset) io.setDoubleSpeed(up); else io.doubleSpeed = up;
         while (left > 0) {
@@ -808,6 +882,17 @@ export class CPU {
             this.pend += 4;
             left -= 4;
             this.sync();
+        }
+        if (hd) {
+            this.special &= ~S_HALTED;
+            this.sync();
+            mmu.unhaltHdma(false);
+            // a block requested in STOP's last M-cycle: the operand byte was taken as the next
+            // opcode (Gambatte Memory::stop 'prefetched': the opcode latch holds the operand)
+            if (prefetched && !(this.ime && (mmu.ie & mmu.io[0x0F] & 0x1F) !== 0)) {
+                this.pend += 4;
+                this.execute(op);
+            }
         }
     }
 
@@ -1256,6 +1341,7 @@ export class CPU {
             haltBug: this.haltBug,
             locked: this.locked,
             justHalted: this.justHalted,
+            dmaFrozen: this.dmaFrozen,
             gbaMode: this.gbaMode
         };
     }
@@ -1279,6 +1365,7 @@ export class CPU {
         this.haltBug = !!data.haltBug;
         this.locked = !!data.locked;
         this.justHalted = !!data.justHalted; // absent in older states: false
+        this.dmaFrozen = !!data.dmaFrozen && this.halted;
         this.gbaMode = !!data.gbaMode; // absent in older states: CGB
     }
 }
