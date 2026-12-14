@@ -320,10 +320,11 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     const addShots = (dir, rom, refs, frames, extraOpts = {}, group = dir) => {
         const f = path.join(romsDir, dir, rom);
         if (!existsSync(f)) return;
-        for (const [model, ref, rev] of refs) {
+        for (const [model, ref, rev, refMap] of refs) {
             if (!existsSync(ref)) continue;
             misc.push([group, refShot(f, ref, {
                 key: `${rel(f)}@${model}`,
+                refMap,
                 opts: { model, runFrames: frames, cgbRevision: rev || 'D', ...extraOpts },
             })]);
         }
@@ -354,11 +355,15 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         }
     }
     // Scribbltests (reference images: '-cgb-dmg' = identical on both; statcount.gb / fairylake / winpos have none)
-    const scr = (rom, dmgRef, cgbRef, frames) => addShots('scribbltests', rom, [['dmg', png('scribbltests', dmgRef)], ['cgb', png('scribbltests', cgbRef)]], frames);
+    // scxly-cgb.png is coloured with the classic green DMG palette (0F380F / 98C00F) instead of the CGB boot ROM
+    // shades; it is the same two-shade picture as scxly-dmg.png (verified: identical pixel structure), so its
+    // colours are mapped to the black / white shades of the frame.
+    const SCXLY_GREEN_SHADES = new Map([[0x0F380F, 0x000000], [0x98C00F, 0xFFFFFF]]);
+    const scr = (rom, dmgRef, cgbRef, frames, cgbRefMap = undefined) => addShots('scribbltests', rom, [['dmg', png('scribbltests', dmgRef)], ['cgb', png('scribbltests', cgbRef), undefined, cgbRefMap]], frames);
     scr('lycscx/lycscx.gb', 'lycscx/lycscx-cgb-dmg.png', 'lycscx/lycscx-cgb-dmg.png', 30);
     scr('lycscy/lycscy.gb', 'lycscy/lycscy-cgb-dmg.png', 'lycscy/lycscy-cgb-dmg.png', 30);
     scr('palettely/palettely.gb', 'palettely/palettely-dmg.png', 'palettely/palettely-cgb.png', 30);
-    scr('scxly/scxly.gb', 'scxly/scxly-dmg.png', 'scxly/scxly-cgb.png', 30);
+    scr('scxly/scxly.gb', 'scxly/scxly-dmg.png', 'scxly/scxly-cgb.png', 30, SCXLY_GREEN_SHADES);
     scr('statcount/statcount-auto.gb', 'statcount/statcount_auto-cgb-dmg.png', 'statcount/statcount_auto-cgb-dmg.png', 330);
     const miscGroups = new Map();
     for (const [g, c] of misc) { if (!miscGroups.has(g)) miscGroups.set(g, []); miscGroups.get(g).push(c); }

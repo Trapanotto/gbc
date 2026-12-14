@@ -126,6 +126,9 @@ const HDMA_AFTER_IRQ = 2;      // HBlank DMA request, dots after the mode-0 requ
 // bgtiledata/bgtilemap/scy/scx_during_m3). The real fix is one dot in the line model's dot
 // numbering (dot 0 = L + 81 here, SameBoy's fetcher starts at L + 86 with a 6-dot first fetch).
 const PIPE_WP = 1;
+const PB3 = 3;
+const PB0 = 4;
+const PB0D = 2;
 // Post-boot PPU phase (no boot ROM run): the dots the PPU has run since LCD on, at PC = $0100,
 // on the timeline of this core (SameBoy event e = this core's e + 4, see above). DMG: the boot
 // ROM hands over in line 153, 396 dots in (Gambatte initstate / gbmicrotest poweron_*, "57..60
@@ -234,6 +237,7 @@ function newLineModel() {
         winPre: false, svLo: 0, svHi: 0, svAttr: 0, svN: 0, svStage: 0, svP: 0, svBgX: 0,
         svFLo: 0, svFHi: 0, svFAttr: 0, svFRow: 0, svFTile: 0, svUsed: false,
         end: -1,       // dot after the last pixel
+        g166: -1, g166Seen: false, // CGB WX = 166 early mode-0 source: its dot, taken (see step)
         scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
         scxNow: 0, scxPrev: 0, // SCX in the current / previous dot
         // accurate mode: `end` / `drawn` as found by a look-ahead of m3End (-1: none). Valid
@@ -629,9 +633,9 @@ export class PPU {
             case 0xFF4B: return this.wx;
 
             case 0xFF68: return this.bgpi;
-            case 0xFF69: return this.cgbBgPal[this.bgpi & 0x3F];
+            case 0xFF69: return this.palBlocked() ? 0xFF : this.cgbBgPal[this.bgpi & 0x3F];
             case 0xFF6A: return this.obpi;
-            case 0xFF6B: return this.cgbObjPal[this.obpi & 0x3F];
+            case 0xFF6B: return this.palBlocked() ? 0xFF : this.cgbObjPal[this.obpi & 0x3F];
         }
         return 0xFF;
     }
@@ -884,6 +888,7 @@ export class PPU {
                     this.initTimeline();
                     this.hbAdj = LCD_ON_HB_ADJ;
                     this.lcdOnLine = true;
+                    this.wx166 = false;
                     this.skipFrame = true;
                     this.mode3Len = MODE3_MIN;
                     this.lm.slow = false;
@@ -945,6 +950,7 @@ export class PPU {
 
             case 0xFF68: this.bgpi = val; break;
             case 0xFF69: {
+                if (this.palBlocked()) { if (this.bgpi & 0x80) this.bgpi = 0x80 | ((this.bgpi + 1) & 0x3F); break; }
                 if (this.inPx()) this.m3Sync();
                 const i = this.bgpi & 0x3F;
                 this.cgbBgPal[i] = val;
@@ -954,6 +960,7 @@ export class PPU {
             }
             case 0xFF6A: this.obpi = val; break;
             case 0xFF6B: {
+                if (this.palBlocked()) { if (this.obpi & 0x80) this.obpi = 0x80 | ((this.obpi + 1) & 0x3F); break; }
                 if (this.inPx()) this.m3Sync();
                 const i = this.obpi & 0x3F;
                 this.cgbObjPal[i] = val;
@@ -1006,6 +1013,7 @@ export class PPU {
                     return this.m2v144 || !this.mmu.cgbHardware ? 0x28 : 0x08;
                 return 0x08;
             case 1: return 0x10;
+            case 3: return this.lm.g166Seen ? 0x08 : 0;
             case 2:
                 if (this.m2a) return this.ly !== 0 ? 0x20 : (this.mmu.cgbHardware ? 0 : 0x10);
                 return this.m2edge ? 0x20 : 0;
@@ -1056,6 +1064,7 @@ export class PPU {
         this.hdmaAt = 0;
         this.wyAt = -1;
         this.m2edge = false; // see updateStatLine
+        this.wx166 = false;  // DMG: this line starts in window mode (see step, mode 3 end)
         if (this.lycLine === undefined) this.lycLine = false; // LY=LYC interrupt source (see updateLycFlag)
         if (this.clk === undefined) { this.clk = 0; this.irqT = -100; this.late = 0; }
     }
@@ -1154,10 +1163,23 @@ export class PPU {
                 case 3: { // pixel transfer: ends when the fetcher/FIFO model has drawn the line
                     let len;
                     if (fast) { len = this.mode3Len; if (this.cycles < len) { this.late = 0; return; } }
-                    else { len = this.m3End(); if (len < 0) { this.late = 0; return; } this.mode3Len = len; }
+                    else {
+                        len = this.m3End();
+                        const g = this.lm.g166; // CGB, window started at WX = 166: mode-0 source early
+                        if (g >= 0 && !this.lm.g166Seen && g <= (len < 0 ? this.cycles : Math.min(len, this.cycles))) {
+                            this.lm.g166Seen = true;
+                            this.late = this.cycles - g;
+                            this.updateStatLine(true);
+                        }
+                        if (len < 0) { this.late = 0; return; }
+                        this.mode3Len = len;
+                    }
                     this.cycles -= len;
                     this.late = this.cycles;
                     this.finishLine();
+                    // DMG, WX = 166 with the window enabled and triggered: the next line starts in window
+                    // mode at window tile 1 (SameBoy display.c, end of mode 3: wx_triggered, window_tile_x = 1).
+                    this.wx166 = !mmu.cgbHardware && this.windowEnableLatch && (this.lcdc & 0x20) !== 0 && this.wx === 166;
                     this.m0a = this.m0Lag() !== 0;
                     // single speed: STAT mode 0 now, the line is evaluated at the request (state 22)
                     if (this.m0a) { this.mode = 0; this.stat &= 0xFC; }
@@ -1272,6 +1294,18 @@ export class PPU {
         if (s === 3) return 12;
         return LINE_DOTS + VB_EARLY;             // line 0's L
     }
+
+    // CGB palette data (BCPD/OCPD) blocked: reads $FF, writes ignored (the index still advances).
+    // SameBoy display.c cgb_palettes_blocked: from 3 dots after STAT shows mode 3 (state 32) to 4 dots
+    // after the mode-0 request (states 33/36; double speed 2).
+    palBlocked() {
+        if (!(this.lcdc & 0x80) || !this.mmu.cgbHardware || this.lcdOnLine) return false;
+        if (this.mode === 3) return this.cycles >= PB3;
+        if (this.mode === 0 && !this.inV) return this.cycles < this.m0Lag() + (this.dsNow() ? PB0D : PB0);
+        return false;
+    }
+
+    dsNow() { const io = this.mmu.ioHandler; return !!(io && io.doubleSpeed); }
 
     // Line 144: dot of VBlank (vbDue step 2).
     vbDue2() { return 5; }
@@ -1496,6 +1530,7 @@ export class PPU {
     // mode3Len is only known when mode 3 ends (m3End).
     // noScan: first line after LCD on, which has no OAM scan (no objects).
     startMode3(noScan = false) {
+        this.lm.g166 = -1; this.lm.g166Seen = false;
         if (this.winEnM2) { // see winEnableCheck
             this.winEnM2 = false;
             if (this.wy === this.ly && (this.lcdc & 0x20)) this.windowEnableLatch = true;
@@ -1513,6 +1548,7 @@ export class PPU {
         }
         if (noScan || this.stallLock !== 0) { this.spCount = 0; this.spH16 = (this.lcdc & 0x04) !== 0; } else this.scanSprites();
         this.mode3Len = VARIABLE_MODE3 ? this.computeMode3Len() : MODE3_MIN;
+        if (this.wx166) { this.beginSlow(); this.m3Retime(); } // only the dot model starts in window mode
     }
 
 
@@ -1650,6 +1686,10 @@ export class PPU {
         m.winX = m.bgX = m.winCount = 0;
         m.wxDot = -1;
         m.win0 = (this.lcdc & 0x20) !== 0;
+        m.g166 = -1; m.g166Seen = false;
+        if (this.wx166) { // DMG: window carried over from WX = 166 on the line before, from tile 1
+            m.win = true; m.winX = 1; m.winCount = 1; m.winLx = -99;
+        }
         m.insZero = false;
         m.winPre = false;
         m.end = -1;
@@ -1702,6 +1742,11 @@ export class PPU {
             // except in the dot in which WX changes (m3_wx_6_change).
             if (!m.win && (lcdc & (dmg ? m.prevLcdc : lcdc) & 0x20) && (this.windowEnableLatch || (this.wyAt >= 0 && d >= this.wyAt)) &&
                 (m.lx === this.wx - 7 || (dmg && m.lx === this.wx - 6 && d !== m.wxDot))) {
+              if (dmg && this.wx === 166) {
+                // DMG, WX = 166: no window on this line, but the window line counter advances as if
+                // it had started (SameBoy display.c: window_y++ at position 159); see wx166.
+                if (m.lx === 159 && m.winLx !== 159) { m.winLx = 159; if (m.winCount++ > 0 && !dry) this.windowLine++; }
+              } else {
                 // CGB: the BG state, restored if the window is switched off during its first fetch
                 if (!dmg) {
                     m.winPre = true; m.svLo = m.lo; m.svHi = m.hi; m.svAttr = m.attr; m.svN = m.fifoN;
@@ -1709,6 +1754,9 @@ export class PPU {
                     m.svFAttr = m.fAttr; m.svFRow = m.fRow; m.svFTile = m.fTile; m.svUsed = m.tileUsed;
                 }
                 m.win = true;
+                // CGB, WX = 166: the mode-0 interrupt source rises a dot later, still in mode 3
+                // (SameBoy display.c wx_166_interrupt_glitch: mode_for_interrupt = 0 after the next dot)
+                if (!dmg && !dry && this.wx === 166 && m.g166 < 0) m.g166 = d + 1;
                 if (m.winCount++ > 0 && !dry) this.windowLine++; // re-activated: next window row
                 m.winLx = m.lx;
                 m.winX = 0;
@@ -1716,6 +1764,7 @@ export class PPU {
                 // WX = 0 with SCX % 8 != 0: the window starts a dot later (m3_window_timing_wx_0)
                 m.p = (this.wx === 0 && (this.scx & 7)) ? d + 1 : d;
                 m.stage = 0;
+              }
             }
             // CGB: window switched off before its first tile is pushed: the window start is abandoned,
             // pixels resume from the BG FIFO and the BG fetch goes on where it was (Gambatte
@@ -1731,7 +1780,7 @@ export class PPU {
             if (m.fifoN === 0 && m.stage === 3 && d >= m.p + FETCH_DOTS) {
                 if (m.win) m.winPre = false;
                 let ins = false;
-                if (d === PX0 - 8 && !m.win) { // dummy tile: SCX % 8 pixels more will be dropped
+                if (d === PX0 - 8 && (!m.win || m.winLx === -99)) { // dummy tile: SCX % 8 pixels more will be dropped
                     m.lx = -16;
                     if (!dry) this.lineScx7 = this.scx & 7;
                 } else if (dmg && m.win0 && !m.win && !(lcdc & 0x20) && this.windowEnableLatch &&
@@ -2315,6 +2364,7 @@ export class PPU {
             lm: this.lm.slow ? this.saveLineModel() : null,
             linePending: this.linePending,
             winTriggered: this.winTriggered,
+            wx166: this.wx166,
             skipFrame: this.skipFrame,
             lyCmp: this.lyCmp,
             lcdOnLine: this.lcdOnLine,
@@ -2420,6 +2470,7 @@ export class PPU {
         this.linePending = !!data.linePending && this.mode === 0 && (this.lcdc & 0x80) !== 0;
         this.selGlitch = 0;
         this.hdmaDue = !!data.hdmaDue && this.mode === 0;
+        this.wx166 = !!data.wx166; // absent in older states
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;
             this.lineScx7 = data.lineScx7 || 0;
