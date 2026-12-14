@@ -1115,8 +1115,10 @@ export class MMU {
     startHDMA(val) {
         this.hdmaLength = (val & 0x7F) + 1;
         if (!(val & 0x80) && this.hdmaActive) { // stop the HBlank transfer
+            // A block already requested for this HBlank is still copied (SameBoy GB_IO_HDMA5:
+            // only hdma_on_hblank is cleared; Gambatte dma/hdma_late_disable_2: the disable
+            // written in the M-cycle of the request does not stop that block).
             this.hdmaActive = false;
-            this.hdmaRun = false;
             this.updateHdma5();
             return;
         }

@@ -138,16 +138,16 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
         return ppu.writePhase(addr, val) - ppu.writePhase0(addr, val);
     };
     // writePhase = the table + PIPE_WP (1 T-cycle, 2 in double speed; FITTED, see ppu.js) for
-    // the registers the pixel pipeline reads; not for STAT, LY, LYC and the LCD enable bit
+    // the registers the pixel pipeline reads; not for STAT, LY, LYC, WY and the LCD enable bit
     for (const ds of [false, true]) for (const cgb of [false, true]) {
         if (ds && !cgb) continue;
-        for (const a of [0xFF42, 0xFF43, 0xFF47, 0xFF4A, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
+        for (const a of [0xFF42, 0xFF43, 0xFF47, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
         assert.equal(q(cgb, ds, 0xFF40, 0x93), ds ? 2 : 1);
-        for (const a of [0xFF41, 0xFF44, 0xFF45]) assert.equal(q(cgb, ds, a, 1), 0);
+        for (const a of [0xFF41, 0xFF44, 0xFF45, 0xFF4A]) assert.equal(q(cgb, ds, a, 1), 0);
         assert.equal(q(cgb, ds, 0xFF40, 0x11), 0);
     }
     // DMG: LCDC -2 (but LCD on/off at the M-cycle end; BG_EN / OBJ_EN changes: two steps, the
-    // second at -1), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2, STAT two steps (0, +1)
+    // second at -1), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2, STAT two steps (both at 0, see PPU.prePhase)
     assert.equal(p(false, false, 'D', 0xFF40, 0x99), -2);
     assert.equal(p(false, false, 'D', 0xFF40, 0x93), -1);
     assert.equal(p(false, false, 'D', 0xFF40, 0x90), -1);
@@ -156,7 +156,7 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
     assert.equal(p(false, false, 'D', 0xFF42, 1), -2);
     for (const a of [0xFF47, 0xFF48, 0xFF49]) assert.equal(p(false, false, 'D', a, 1), -2);
     for (const a of [0xFF45, 0xFF4A, 0xFF4B]) assert.equal(p(false, false, 'D', a, 1), 0);
-    assert.equal(p(false, false, 'D', 0xFF41, 0), 1);
+    assert.equal(p(false, false, 'D', 0xFF41, 0), 0);
     // CGB single speed
     assert.equal(p(true, false, 'D', 0xFF47, 1), -2);
     assert.equal(p(true, false, 'C', 0xFF47, 1), -1);
