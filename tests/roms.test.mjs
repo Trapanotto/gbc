@@ -408,6 +408,19 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         const gdir = path.join(romsDir, 'gambatte');
         const gfiles = walk(gdir);
         const byDir = new Map();
+        // A BGP write during mode 3 with falling palette bits: at an identical PPU state (traced: same dot, same pixel,
+        // same FIFO level) the dmg08 references show the NEW palette for the pixel in the write dot, while Mealybug
+        // m3_bgp_change (DMG-blob) and AGE m3-bg-bgp (DMG-CPU C) show old|new, as SameBoy does for every DMG. No
+        // single rule satisfies both; the difference is the DMG unit. This emulator follows Mealybug/AGE/SameBoy.
+        // Only the cases that differ by exactly that one pixel per line (143/144 px) are excluded.
+        const GAMBATTE_DMG_UNIT_DEPENDENT_REASON = 'DMG unit-dependent: palette write in mode 3 shows the new value on the dmg08 unit, old|new on DMG-blob/DMG-CPU C (Mealybug, AGE, SameBoy)';
+        const GAMBATTE_DMG_UNIT_DEPENDENT = new Set([
+            'gambatte/dmgpalette_during_m3/dmgpalette_during_m3_4.gb#png@dmg',
+            'gambatte/dmgpalette_during_m3/dmgpalette_during_m3_5.gb#png@dmg',
+            'gambatte/dmgpalette_during_m3/lycint_dmgpalette_during_m3_3.gb#png@dmg',
+            'gambatte/dmgpalette_during_m3/lycint_dmgpalette_during_m3_4.gb#png@dmg',
+            'gambatte/dmgpalette_during_m3/scx3/dmgpalette_during_m3_5.gb#png@dmg',
+        ]);
         const mk = (f, model, extra) => ({
             key: `${rel(f)}${extra.png ? '#png' : ''}@${model}`, file: f, ...extra.rule,
             opts: { model, cgbRevision: process.env.GAMBATTE_REV || 'C', runFrames: 16, captureFrame: true, clock: 'emulated', audioProbe: extra.audio },
@@ -432,6 +445,9 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             } else {
                 if (hasPng(pbase + '_cgb04c.png')) cs.push(mk(f, 'cgb', { png: true, rule: { gref: pbase + '_cgb04c.png' } }));
                 if (hasPng(pbase + '_dmg08.png')) cs.push(mk(f, 'dmg', { png: true, rule: { gref: pbase + '_dmg08.png' } }));
+            }
+            for (let i = cs.length - 1; i >= 0; i--) {
+                if (GAMBATTE_DMG_UNIT_DEPENDENT.has(cs[i].key)) { exclude('gambatte', cs[i].key, GAMBATTE_DMG_UNIT_DEPENDENT_REASON); cs.splice(i, 1); }
             }
             if (!cs.length) continue;
             const d = rel(f).split('/')[1].replace(/\.gbc?$/, '');

@@ -133,7 +133,7 @@ export class CPU {
         // State
         this.ime = false;  // Interrupt Master Enable
         this.special = 0;  // S_* bits; exposed as halted / eiPending / haltBug
-        this.justHalted = false; // in the first M-cycle of HALT (see haltExtra)
+        this.justHalted = 0;     // HALT's decision M-cycle (2) / first halted M-cycle (1), else 0 (see haltExtra)
         this.hdmaLatch = false;  // HALT has not latched the HBlank DMA line yet (see latchHdma)
         this.prefetchOp = 0;     // the opcode fetched before a VRAM DMA (S_PREFETCH, see prefetch)
         // OAM DMA is paused while the CPU is halted (Gambatte updateOamDma copies nothing while
@@ -501,9 +501,10 @@ export class CPU {
         }
         const mmu = this.mmu;
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
+        let dup = false;
 
         if (this.special & S_HALTED) {
-            if (this.justHalted && pending !== 0) {
+            if (this.justHalted === 2 && pending !== 0) {
                 // HALT decides one M-cycle after its opcode fetch (Gambatte HALT: pendingIrqs(cc) after
                 // prefetching the next opcode; SameBoy halt(): GB_advance_cycles(gb, 4) before checking):
                 // a request raised in that M-cycle still gives the HALT bug (IME=0) or a dispatch without
@@ -512,7 +513,7 @@ export class CPU {
                 // runs again after the handler (SameBoy halt(): gb->pc-- when IME is set; Gambatte
                 // halt/late_m0int_halt_m0stat_scx2_3a, _scx3_3a, _scx3_3b).
                 this.special &= ~S_HALTED;
-                this.justHalted = false;
+                this.justHalted = 0;
                 this.hdmaLatch = false;
                 if (!this.ime) this.special |= S_HALT_BUG;
                 else this.pc = (this.pc - 1) & 0xFFFF;
@@ -522,7 +523,7 @@ export class CPU {
             if (this.hdmaLatch) this.latchHdma();
             if (pending === 0) {
                 this.dmaFrozen = true; // OAM DMA pauses (see dmaFrozen)
-                this.justHalted = false;
+                this.justHalted = this.justHalted === 2 ? 1 : 0;
                 this.pend += 4;
                 return this.endStep();
             }
@@ -531,12 +532,12 @@ export class CPU {
             // HALT in the cases haltExtra() gives.
             this.special &= ~S_HALTED;
             if (this.haltExtra(pending)) this.pend += 4;
-            this.justHalted = false;
+            this.justHalted = 0;
             if (this.dmaFrozen) { this.sync(); this.dmaFrozen = false; }
-            if (mmu.hdmaActive || mmu.hdmaHalt !== 0) this.wakeHdma(this.ime);
+            if (mmu.hdmaActive || mmu.hdmaHalt !== 0) dup = this.wakeHdma();
         }
 
-        if (this.ime && pending !== 0) {
+        if (this.ime && pending !== 0 && !dup) {
             this.special &= ~S_PREFETCH; // the fetched opcode is discarded
             // EI; HALT with an interrupt pending: the HALT bug meets the dispatch, which
             // pushes the address of the HALT itself (it runs again after RETI).
@@ -580,7 +581,7 @@ export class CPU {
     idle(cycles) {
         if (this.hdmaLatch) this.latchHdma();
         this.dmaFrozen = true;
-        this.justHalted = false;
+        this.justHalted = 0;
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
         return cycles;
@@ -589,12 +590,16 @@ export class CPU {
     // Waking from HALT costs one M-cycle more than noticing the request outside HALT (SameBoy
     // GB_cpu_run: a halted CGB samples IE & IF before its 4-T-cycle step, a halted DMG after 2 of
     // them, but in its first halted M-cycle (just_halted) like the CGB; Gambatte Memory::event
-    // intevent_interrupts: cc += 4 * (isCgb() || cc - irqTime < 2)): always on CGB and in the
-    // first halted M-cycle (a request there ends HALT before this, see stepSpecial); on the DMG otherwise when the request was raised in the last
-    // HALT_LATE_T + 1 T-cycles up to the sample (this core samples at the end of the M-cycle,
-    // SameBoy 2 T-cycles into it). The timer, serial and joypad raise IF on the M-cycle edge.
+    // intevent_interrupts: cc += 4 * (isCgb() || cc - irqTime < 2)): always on CGB; on the DMG in
+    // the first halted M-cycle after HALT's decision M-cycle (justHalted 1; Gambatte HALT: cc += 4 +
+    // 4 * !isCgb(), so a DMG request there is first served one M-cycle later, as on the CGB; a
+    // request in the decision M-cycle ends HALT before this, see stepSpecial; Gambatte
+    // halt/late_m0int_halt_m0stat_scx3_2b, late_m0irq_halt_m0stat_scx3_2b on DMG), and otherwise
+    // when the request was raised in the last HALT_LATE_T + 1 T-cycles up to the sample (this core
+    // samples at the end of the M-cycle, SameBoy 2 T-cycles into it). The timer, serial and joypad
+    // raise IF on the M-cycle edge.
     haltExtra(pending) {
-        if (this.mmu.cgbHardware || (pending & ~0x03) !== 0) return true;
+        if (this.mmu.cgbHardware || (pending & ~0x03) !== 0 || this.justHalted === 1) return true;
         const ppu = this.ppu; // no PPU timing (unit-test buses): an LCD request raised long ago
         return ppu !== null && typeof ppu.irqAge === 'function' && ppu.irqAge() <= HALT_LATE_T;
     }
@@ -610,13 +615,17 @@ export class CPU {
     // Leaving HALT with an HBlank DMA armed: the block that HALT held back runs now (MMU.unhaltHdma).
     // A withdrawn request (MMU.haltHdma) is copied without the setup M-cycle and the opcode after
     // HALT then runs twice, as with the HALT bug (Gambatte: HALT's prefetched opcode is kept with PC
-    // not incremented; Memory::event intevent_dma: cc -= 4). Before an interrupt dispatch neither
-    // (setMinIntTime keeps the full stall; the dispatch pushes the address after HALT: Gambatte
-    // hdma_late_ei_m3halt_m2unhalt_pc/_ly).
-    wakeHdma(dispatch) {
-        if (this.bus === null || typeof this.mmu.unhaltHdma !== 'function') return;
+    // not incremented; Memory::event intevent_dma: cc -= 4). With an interrupt to dispatch too: the
+    // copy sets the earliest dispatch time to its end (setMinIntTime(cc)) and the CPU, 4 cycles before
+    // that, runs the latched opcode first; the dispatch then pushes the address after HALT (Gambatte
+    // hdma_late_ei_m3halt_m2unhalt_pc/_ly; hdma_transition_ei_halt_late_unhalt_ldaaimm_hdma_scx1_1/2:
+    // LD (a16),A runs as LD ($80EA),A before the handler). Returns true then (no dispatch this step).
+    wakeHdma() {
+        if (this.bus === null || typeof this.mmu.unhaltHdma !== 'function') return false;
         this.sync();
-        if (this.mmu.unhaltHdma(dispatch)) this.special |= S_HALT_BUG;
+        if (!this.mmu.unhaltHdma()) return false;
+        this.special |= S_HALT_BUG;
+        return true;
     }
 
     // A VRAM DMA (MMU.runHdma) runs between the opcode fetch of the next instruction and its
@@ -848,7 +857,7 @@ export class CPU {
         const pending = this.mmu.ie & this.mmu.io[0x0F] & 0x1F;
         if (pending === 0) {
             this.special |= S_HALTED;
-            this.justHalted = true;
+            this.justHalted = 2;
             if (this.mmu.cgbHardware && typeof this.mmu.haltMark === 'function') { this.hdmaLatch = true; this.mmu.haltMark(); }
         } else if (!this.ime) {
             // HALT bug: HALT is skipped and the following byte is read twice.
@@ -952,7 +961,7 @@ export class CPU {
         if (hd) {
             this.special &= ~S_HALTED;
             this.sync();
-            mmu.unhaltHdma(false);
+            mmu.unhaltHdma();
             // a block requested in STOP's last M-cycle: the operand byte was taken as the next
             // opcode (Gambatte Memory::stop 'prefetched': the opcode latch holds the operand)
             if (prefetched && !(this.ime && (mmu.ie & mmu.io[0x0F] & 0x1F) !== 0)) {
@@ -1431,7 +1440,8 @@ export class CPU {
         this.eiPending = !!data.eiPending;
         this.haltBug = !!data.haltBug;
         this.locked = !!data.locked;
-        this.justHalted = !!data.justHalted; // absent in older states: false
+        const jh = data.justHalted; // absent in older states: 0; a boolean in older states (true = 2)
+        this.justHalted = typeof jh === 'number' ? Math.min(2, Math.max(0, jh | 0)) : (jh ? 2 : 0);
         this.dmaFrozen = !!data.dmaFrozen && this.halted;
         const pf = data.prefetchOp; // absent in older states: none
         if (typeof pf === 'number' && pf >= 0) { this.prefetchOp = pf & 0x1FF; this.special |= S_PREFETCH; }

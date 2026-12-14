@@ -111,7 +111,8 @@ const WY_GRID_DMG = 2, WY_GRID_CGB = 4, WY_GRID_2X = 2;
 // DMG, cc + 6 on the CGB, cc + 5 in double speed where cc counts half dots: 2.5, taken as 3; 2
 // gives the same results). Gambatte window/arg/late_wy_FFto2_ly2_* (WX 0/7/$0F, SCX 0-5) put
 // the threshold at these values on both models; the SameBoy-style check grid does not fit them.
-const WY2_DMG = 2, WY2_CGB = 6, WY2_2X = 3;
+// FITTED: WY2_2X = 2 (Gambatte's 2.5 dots would round to 3; window/arg/late_wy_FFto2_ly2_ds_1@cgb needs 2).
+const WY2_DMG = 2, WY2_CGB = 6, WY2_2X = 2;
 // End-of-line window check (Gambatte M2_LyNon0::f0, weMaster |= window enabled && LY = WY, at
 // its line cycle 450), dots before the next L. FITTED to Gambatte window/late_enable_afterVblank_*
 // (window enabled in line 0's HBlank, WY = 0): enabled at L - 6 it is triggered, at L - 4 not,
@@ -125,6 +126,11 @@ const WIN_EOL = 3, WIN_EOL_2X = 3;
 // Gambatte an LYC write in the last cycles before the request no longer changes it. Double speed: none
 // (with 1 or 2 T-cycles, Gambatte double-speed cases fail).
 const LYC_IRQ_LAG = 1;
+// LYC write that makes LY=LYC rise, CGB single speed: the interrupt is requested this many dots after
+// the write reaches the PPU (Gambatte LCD::lycRegChange: cgb && !ds -> memevent_oneshot_statirq at
+// cc + 5; the write is at cc there and at cc + 1 here, WP_CGB). DMG and double speed: at once
+// (flagIrq). Gambatte lycEnable/lyc_ff45_trigger_delay_2 (DMG out0, CGB out2).
+const LYC_W_IRQ_LAG = 4;
 // Mode-2 interrupt of line 0 and of line 144, dots after the STAT line rises (line 0: L + 1 via
 // the mode-2 source's last dot; line 144: V + 2 as LY becomes 144, SameBoy state 26). Gambatte
 // video.cpp: mode2_irq_line_cycle_ly0 = 456 - 2 (line 0 at L + 2), and doMode2IrqEvent flags line
@@ -165,7 +171,7 @@ const LYDD = 1;
 const WOFF = 2;
 const WD = 2;
 const M2W = 1;
-const M2WD = 4;
+const M2WD = 5;
 const W0D = 5;
 const W0S = 3;
 const W1D = 1;
@@ -205,6 +211,15 @@ const FRAME_DOTS = 70224;
 // latency 2 dots larger to compensate.)
 const END_LAG = 1;
 const PX0 = MODE3_MIN - 160 + END_LAG;
+// DMG window start state (Gambatte PPUPriv::winDrawState, see w166S): the line's window decision
+// (M3Start::f0, line cycle 83: win_draw_start and window enabled -> window drawn from the first
+// tile) is taken at dot W3_START - 1 of mode 3; an LCDC write applied up to that dot (cycles <
+// W3_START) is still "before mode 3". Gambatte window/on_screen/wxA6_late_we_reenable_2/3 (writes
+// at dot 2 / 6 either side) and window/late_disable_* (the WX = n window start check is
+// 4 + SCX % 8 + 1 + n dots after it: DMG M3Start::f1 spin + nextCall(1)) fix it at 4.
+const W3_START = 5;
+// Cost of a window start (Gambatte StartWindowDraw::f0..f5): the fetcher restarts, FETCH_DOTS dots without output.
+const WIN_START_DOTS = 6;
 // (Lines with an object fetch no longer end early: the former FITTED OBJ_END_EARLY = 3 of
 // single speed was the old line start's offset; with the SameBoy line timeline it is 0.)
 // Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
@@ -287,6 +302,8 @@ function newLineModel() {
         winPre: false, svLo: 0, svHi: 0, svAttr: 0, svN: 0, svStage: 0, svP: 0, svBgX: 0,
         svFLo: 0, svFHi: 0, svFAttr: 0, svFRow: 0, svFTile: 0, svUsed: false,
         end: -1,       // dot after the last pixel
+        hold: 0,       // DMG: dots left of a window start that was cancelled in its first dot (output paused)
+        e166: false,   // DMG WX = 166: the window start check of this line (xpos 166) has been made
         g166: -1, g166Seen: false, // early mode-0 source (CGB WX = 166, objects at X 167): its dot, taken (see step)
         scyNow: 0, scyPrev: 0, // SCY in the current / previous dot
         scxNow: 0, scxPrev: 0, // SCX in the current / previous dot
@@ -314,7 +331,7 @@ function lmToDry(m) {
     d.tileUsed = m.tileUsed; d.x0Used = m.x0Used; d.drawn = m.drawn;
     d.outLcdc = m.outLcdc; d.prevLcdc = m.prevLcdc;
     d.win = m.win; d.winX = m.winX; d.bgX = m.bgX; d.winCount = m.winCount; d.winLx = m.winLx;
-    d.wxDot = m.wxDot; d.win0 = m.win0; d.insZero = m.insZero; d.end = m.end;
+    d.hold = m.hold; d.e166 = m.e166; d.wxDot = m.wxDot; d.win0 = m.win0; d.insZero = m.insZero; d.end = m.end;
     d.winPre = m.winPre; d.svLo = m.svLo; d.svHi = m.svHi; d.svAttr = m.svAttr; d.svN = m.svN;
     d.svStage = m.svStage; d.svP = m.svP; d.svBgX = m.svBgX; d.svFLo = m.svFLo; d.svFHi = m.svFHi;
     d.svFAttr = m.svFAttr; d.svFRow = m.svFRow; d.svFTile = m.svFTile; d.svUsed = m.svUsed;
@@ -723,8 +740,12 @@ export class PPU {
     // revision C then clear the LY=LYC flag; CGB-D/E keep its last value (SameBoy
     // GB_STAT_update: the flag is only updated while ly_for_comparison != -1 or on <= CGB-C;
     // wilbertpol ly_lyc_144-C).
+    // Double speed, lines 1-143: the flag of the old line stays readable through the dot of L (Gambatte getStat:
+    // lycCmp.timeToNextLy > 2 with getLycCmpLy's 2 + 2 * ds offset keeps it to G - 6 T = L + 2 T, our compare;
+    // single speed it ends at L). lycint_lycflag_ds_3, ly0 lycint152_lyc0flag_ds_3, enable_display
+    // frame0/1_m2stat_count_ds_1.
     lycClearsEarly() {
-        return !this.mmu.cgbHardware || this.cgbRevision === 'C';
+        return (!this.mmu.cgbHardware || this.cgbRevision === 'C') && !(this.dsNow() && !this.inV);
     }
 
     // CPU access to OAM is blocked during the OAM scan and pixel transfer, and from the
@@ -937,10 +958,15 @@ export class PPU {
             // value is ~$20 instead (SameBoy STAT_DMG: "the OAM interrupt seems to be blocked by
             // HBlank interrupts in that case").
             const hack = this.mode === 2 && this.m2a && (this.stat & 0x28) === 0x08;
+            // In the dot of L (lines 1-143) with the HBlank interrupt enabled before the write, the $FF step
+            // requests nothing: Gambatte statChangeTriggersStatIrqDmg, after the line's m0 event (the m2 event
+            // at the write's cc is processed first): !(old & m0irqen) && ... miscmstatirq
+            // lycstatwirq_trigger_m0_late_ly44_lyc44_08_40_4 (DMG: the LY=LYC source of the old line).
+            const hb = this.mode === 2 && this.m2a && this.ly !== 0 && (this.stat & 0x08) !== 0;
             this.stat |= hack ? 0x58 : 0x78;
-            if (!(this.lcdc & 0x80)) return;
+            if (!(this.lcdc & 0x80)) { this.updateStatLine(true); return; } // LCD off: frozen LY=LYC flag
             const line = (this.irqSources() & (hack ? 0x18 : 0x38)) !== 0 || this.lycLine;
-            if (line && !this.statLine) this.raise(2);
+            if (line && !this.statLine && !hb) this.raise(2);
             this.statLine = this.statLine || line;
         } else if (addr === 0xFF40 && !this.mmu.cgbHardware) {
             // DMG: the fetcher's bits now, BG_EN and OBJ_EN (read by the pixel mixer) a T-cycle
@@ -985,14 +1011,23 @@ export class PPU {
                 if (((val ^ this.lcdc) & 0x04) && (this.lcdc & 0x80) && this.accuracy !== 'fast' && (this.mode === 2 || (this.mode === 3 && this.cycles < 8))) this.objSizeEdge(val);
                 const wasOn = (this.lcdc & 0x80) !== 0;
                 const winOn = (val & ~this.lcdc & 0x20) !== 0;
-                // DMG, window start carried over from WX = 166 (wx166) and not yet begun: switching the
-                // window off and on again before mode 3 advances the window line once more (Gambatte
-                // PPU::setLcdc: WE cleared after the line drops win_draw_started, WE set with only
-                // win_draw_start pending sets it again with ++winYPos; M3Start then increments as
-                // usual). Gambatte window/on_screen/wxA6_late_we_reenable_1.
-                if (this.wx166 && ((val ^ this.lcdc) & 0x20) && !this.inPx()) {
-                    if (!(val & 0x20)) this.w166Off = true;
-                    else if (this.w166Off) { this.w166Off = false; this.windowLine++; }
+                // DMG window start state (see w166S): Gambatte PPU::setLcdc.
+                if (wasOn && (val & 0x80) && ((val ^ this.lcdc) & 0x20) && !this.mmu.cgbHardware) {
+                    const before = this.mode === 3 && this.w166Pend && this.cycles < W3_START; // M3Start not reached
+                    if (!before) this.w166Settle();
+                    const on = (val & 0x20) !== 0;
+                    if (!on) {
+                        if (this.w166S === 2 || this.mode !== 3 || before) this.w166S &= 1;
+                    } else if (this.w166S === 1) { this.w166S = 3; this.windowLine++; }
+                    if (before) { // the line's window decision depends on this write: start the line over
+                        const carry = (this.w166S & 1) !== 0 && on;
+                        if (carry !== this.wx166) {
+                            this.wx166 = carry;
+                            this.beginSlow();
+                            this.lm.pEnd = -1;
+                            this.runLine(this.cycles, false);
+                        }
+                    }
                 }
                 this.lcdc = val;
                 if (winOn && wasOn) this.winEnableCheck();
@@ -1082,7 +1117,19 @@ export class PPU {
                         (this.stat & ((n.line === 0 || n.line >= 144) ? 0x10 : 0x20))) this.cmpBlock = true;
                 }
                 const newEn = val & ~this.stat & 0x38;
-                const m2late = this.mmu.cgbHardware && (val & ~this.stat & 0x20) && this.mode === 2 && !this.m2a && !this.statLine && (this.lcdc & 0x80) && this.ly !== 0 && (this.dsNow() ? 2 * this.cycles + this.halfT <= M2WD : this.cycles <= M2W);
+                // CGB: OAM enable set just after the mode-2 event requests at once (Gambatte
+                // statChangeTriggersM2IrqCgb: timeToNextLy <= (456 - m2 line cycle) * (1 + ds) && > 2 cc, i.e. from
+                // the event (L; line 0: L + 2 dots, mode2_irq_line_cycle_ly0) to 2 cc before the next line:
+                // single speed L + 1 only (line 0: none), double speed up to L + 5 T, line 0 included).
+                // m2enable late_enable_ly0_ds_1, _ds_lcdoffset1_1, late_enable_m1disable_ly0_ds_1.
+                const m2late = this.mmu.cgbHardware && (val & ~this.stat & 0x20) && this.mode === 2 && !this.m2a && !this.statLine && (this.lcdc & 0x80) && !this.inV &&
+                    (this.dsNow() ? 2 * this.cycles + this.halfT <= M2WD : this.ly !== 0 && this.cycles <= M2W);
+                // DMG: OAM enable set in the dot of L (mode-2 source pulse, lines 1-143): the mode-2 event of
+                // this line has passed (Gambatte: an event at the write's cc is processed first with the old
+                // STAT, mode2IrqSchedule then picks the next line; statChangeTriggersStatIrqDmg gives nothing
+                // with the HBlank enable set before) - the line follows the source, but no request. The
+                // $FF step has no OAM enable here (preWrite, SameBoy STAT_DMG). m2enable late_enable_m0disable_2.
+                const dm2 = !this.mmu.cgbHardware && this.mode === 2 && this.m2a && this.ly !== 0 && (val & ~this.stat & 0x20) !== 0;
                 this.stat = (this.stat & 0x07) | (val & 0x78);
                 // CGB single speed, between LY change and comparison (VBlank lines 145-153: vstep 1; other
                 // lines: mode 2 before L + M2_LAG): the old line's LY=LYC match no longer counts as a period
@@ -1094,7 +1141,8 @@ export class PPU {
                 // m2enable late_enable_after_lycint_2, _disable_2, lyc1_late_m2enable_lycdisable_1.
                 const nc = this.mmu.cgbHardware && !this.statLate && this.lycLine && !this.dsNow() && newEn !== 0 && ((this.inV && this.vstep === 1 && this.vline > 144) || (!this.inV && this.mode === 2 && this.m2a));
                 if (nc) { this.lycLine = false; this.statLine = false; }
-                if (this.statLate) { const was = this.statLine; this.updateStatLine(false); this.statLine = this.statLine && was; } else this.updateStatLine(true);
+                if (dm2) { this.stat &= ~0x20; this.updateStatLine(true); this.stat |= 0x20; this.updateStatLine(false); }
+                else if (this.statLate) { const was = this.statLine; this.updateStatLine(false); this.statLine = this.statLine && was; } else this.updateStatLine(true);
                 if (nc) { this.lycLine = true; this.updateStatLine(false); }
                 if (m2late && !this.statLine) this.raise(2);
                 this.statLate = 0;
@@ -1109,7 +1157,8 @@ export class PPU {
                 this.scx = val;
                 break;
             case 0xFF44: break;
-            case 0xFF45:
+            case 0xFF45: {
+                const oldLyc = this.lyc;
                 this.lyc = val;
                 if (this.lcdc & 0x80) {
                     const was = this.lycLine;
@@ -1119,6 +1168,10 @@ export class PPU {
                     // speed 3 T). Single speed: FITTED 4 dots, not 5 - m0enable lycdisable_ff45_scx1_1 breaks
                     // with 5 (likely the SCX = 1 mode-3 end, cf. cgbpal_m3 SCX 3/5).
                     if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.toM0(3, 4)) this.statHold = true;
+                    // DMG: LYC changed in the dot before the mode-0 request (m0a): the old match still blocks it
+                    // (Gambatte MStatIrqEvent::lycRegChange, DMG: lycReg_ kept unless cc + 1 < the m0 event).
+                    // m0enable lycdisable_ff45_scx3_3 (with the DMG m0a rule in irqSources).
+                    if (was && !this.lycLine && (this.stat & 0x40) && !this.mmu.cgbHardware && this.mode === 0 && this.m0a) this.statHold = true;
                     if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.mode === 0 && !this.inV && !this.lcdOnLine && this.ly < 143) {
                         // CGB: LYC changed within 5 + 1 - ds cc of the mode-2 event: the old match still blocks the
                         // next line's mode-2 request (Gambatte MStatIrqEvent::lycRegChange keeps lycRegSrc_ if the
@@ -1128,6 +1181,17 @@ export class PPU {
                         const r = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hbAdj - this.cycles;
                         if (this.dsNow() ? 2 * r - (this.halfT ? 1 : 0) <= 5 : r <= 3) this.m2Hold = true;
                     }
+                    // CGB: LYC changed from the line now matching to the next line's number shortly before the
+                    // comparison: that comparison requests nothing (Gambatte LycIrq::regChange keeps the event's
+                    // lycReg_ if time_ - cc <= 6 + 4 * ds, time_ = the LY=LYC event a dot after our comparison;
+                    // and lycRegChangeTriggersStatIrq: "simultaneous ly/lyc inc", no trigger either). Our
+                    // comparison is 1 dot before the event and an LYC write reaches the PPU 1 dot after cc in
+                    // single speed (WP_CGB), so: single speed 6 - 1 - 1 = 4 dots, double speed 10 - 2 = 8 T.
+                    // lycEnable ff45_enable_weirdpoint_ds_lcdoffset1_2.
+                    if (was && oldLyc !== val && this.mmu.cgbHardware) {
+                        const n = this.nextCmp(true), ds = this.dsNow();
+                        if (n !== null && n.line === val && (ds ? 2 * n.dots - (this.halfT ? 1 : 0) <= 8 : n.dots <= 4)) this.cmpBlock = true;
+                    }
                     if (this.lycLine && !was) {
                         const n = this.nextCmp(true), ds = this.dsNow();
                         // Gambatte lycRegChangeTriggersStatIrq: timeToNextLy <= 4 + 4 * ds + 2 * cgb (cc) compares the
@@ -1135,9 +1199,12 @@ export class PPU {
                         const w = (4 + (ds ? 4 : 0) + (this.mmu.cgbHardware ? 2 : 0)) - (ds ? WD : (this.mmu.cgbHardware ? WOFF : 1));
                         if (n !== null && n.line !== val && (ds ? 2 * n.dots - (this.halfT ? 1 : 0) : n.dots) <= w) { this.lycLine = false; this.stat &= ~0x04; }
                     }
-                    this.updateStatLine(true);
+                    // CGB single speed: an interrupt this write raises is requested LYC_W_IRQ_LAG dots later
+                    // (the STAT flag and line change now; see LYC_W_IRQ_LAG).
+                    this.updateStatLine(true, false, this.mmu.cgbHardware && !this.dsNow() ? LYC_W_IRQ_LAG : 0);
                 }
                 break;
+            }
             case 0xFF47:
                 if (this.inPx() && val !== this.bgp) this.m3PalWrite(0, val);
                 this.bgp = val; this.updateDmgPalette(0); break;
@@ -1205,8 +1272,12 @@ export class PPU {
     //    state 6 only for lines 1-143). The CGB does not: gambatte m1/m1irq_late_enable_2 (VBlank
     //    interrupt enabled at L of line 0) requests on the DMG (out2), not on the CGB (out0);
     //  - the single-speed mode-0 source starts in the dot of the last pixel (state 21), although
-    //    the PPU first evaluates it a dot later (state 22, see step); a STAT write in that dot
-    //    sees it (gambatte m0enable/lycdisable_ff41_*, late_enable_*);
+    //    the PPU first evaluates it a dot later (state 22, see step); on the CGB a STAT write in that
+    //    dot sees it (gambatte m0enable/lycdisable_ff41_*, late_enable_*). DMG: from the request
+    //    (state 22) - a STAT write in that dot (Gambatte: before the m0 event, statReg_ replaced
+    //    since cc < event) decides the request with the new value and its $FF step requests nothing
+    //    (statChangeTriggersStatIrqDmg: HBlank enabled before); m0enable disable_scx3_2/scx7_2,
+    //    lycdisable_ff41_scx3_2 (DMG), miscmstatirq m0statwirq_scx3_1;
     //  - the LCD-on line has none (states -1 / 3);
     //  - line 144: the OAM source rises as LY changes (SameBoy state 26 requests it if the line
     //    is low) and holds the line until VBlank, alongside the HBlank source. Gambatte
@@ -1223,6 +1294,7 @@ export class PPU {
     irqSources() {
         switch (this.mode) {
             case 0: if (this.lcdOnLine) return 0;
+                if (this.m0a && !this.mmu.cgbHardware) return 0; // DMG: from the request (see above)
                 if (this.inV && this.vline === 144 && this.vstep >= 1)
                     return this.m2v144 || !this.mmu.cgbHardware ? 0x28 : 0x08;
                 return 0x08;
@@ -1236,18 +1308,23 @@ export class PPU {
     }
 
     // Single STAT interrupt line: OR of all enabled sources; IRQ on rising edge only.
-    // cmp: evaluated for an LY=LYC comparison (see LYC_IRQ_LAG).
-    updateStatLine(raise = true, cmp = false) {
+    // cmp: evaluated for an LY=LYC comparison (see LYC_IRQ_LAG). wDelay: dots to delay the request by (FF45).
+    updateStatLine(raise = true, cmp = false, wDelay = 0) {
         let line = false;
         if (!(this.lcdc & 0x80)) {
-            // LCD off: only the frozen LY=LYC flag can hold the line; no IRQ while off, but
-            // a line still high when the LCD is turned back on gives no new rising edge.
-            this.statLine = (this.stat & 0x40) !== 0 && this.lycLine;
+            // LCD off: only the frozen LY=LYC flag can hold the line, and a STAT write that enables the
+            // LY=LYC source while that flag is set requests the interrupt (Gambatte Memory::nontrivial_ff_write
+            // FF41: LCD off, lycflag set, LYC enable not set before -> flagIrq; on the DMG any STAT write,
+            // via its $FF step, see preWrite). Gambatte lycEnable/lcdoff_lycirqen_1 (DMG, CGB), _4 (DMG).
+            // A line still high when the LCD is turned back on gives no new rising edge.
+            const l = (this.stat & 0x40) !== 0 && this.lycLine;
+            if (l && !this.statLine && raise) this.raise(2);
+            this.statLine = l;
             return;
         }
         const src = this.irqSources();
         if (this.m2Hold && this.mode === 2 && !this.m2a) this.m2Hold = false;
-        if (this.statHold && (this.mode !== 3 || (src & 0x08))) this.statHold = false;
+        if (this.statHold && ((this.mode !== 3 && !(this.m0a && !this.mmu.cgbHardware)) || (src & 0x08))) this.statHold = false;
         let s = this.stat | (this.statKeep & src);
         if (this.k144 >= 0 && this.mode === 0) s = (s & ~0x08) | (this.k144 & 0x08);
         if (this.statKeep & src) this.statKeep = 0;
@@ -1278,7 +1355,8 @@ export class PPU {
                 const due = this.clk - this.late + LYC_IRQ_LAG;
                 if (due <= this.clk) { const l = this.late; this.late = this.clk - due; this.raise(2); this.late = l; }
                 else this.lycIrqAt = due;
-            } else this.raise(2);
+            } else if (wDelay > 0) this.lycIrqAt = this.clk + wDelay; // see FF45
+            else this.raise(2);
         }
         this.statLine = line;
     }
@@ -1319,9 +1397,10 @@ export class PPU {
         this.wx166 = false;  // DMG: this line starts in window mode (see step, mode 3 end)
         this.m2Hold = false;  // CGB: an LY=LYC line held over the next mode-2 source (see FF45)
         this.l0m1 = false;    // CGB: mode-1 enable at line 0's L (see updateStatLine)
-        this.w166Off = false; // DMG: window switched off while wx166 is pending (see FF40)
+        this.w166S = 0;       // DMG: Gambatte winDrawState (bit 0 win_draw_start, bit 1 win_draw_started), see w166Settle
+        this.w166Pend = false; // DMG: this line's window decision (M3Start) is not taken yet (W3_START)
         this.vClr = -1;      // lines 144-152: dot (from V) at which LY=LYC stops comparing the previous line (see vbLine)
-        this.lycIrqAt = -1;  // single speed: clk at which a comparison's LY=LYC interrupt is requested (see LYC_IRQ_LAG)
+        this.lycIrqAt = -1;  // single speed: clk at which a delayed STAT interrupt is requested (see LYC_IRQ_LAG, LYC_W_IRQ_LAG)
         if (this.lycLine === undefined) this.lycLine = false; // LY=LYC interrupt source (see updateLycFlag)
         if (this.clk === undefined) { this.clk = 0; this.irqT = -100; this.late = 0; }
     }
@@ -1450,9 +1529,6 @@ export class PPU {
                     this.cycles -= len;
                     this.late = this.cycles;
                     this.finishLine();
-                    // DMG, WX = 166 with the window enabled and triggered: the next line starts in window
-                    // mode at window tile 1 (SameBoy display.c, end of mode 3: wx_triggered, window_tile_x = 1).
-                    this.wx166 = !mmu.cgbHardware && this.windowEnableLatch && (this.lcdc & 0x20) !== 0 && this.wx === 166;
                     this.m0a = this.m0Lag() !== 0;
                     // single speed: STAT mode 0 now, the line is evaluated at the request (state 22)
                     if (this.m0a) { this.mode = 0; this.stat &= 0xFC; }
@@ -1575,7 +1651,9 @@ export class PPU {
         }
         const cgbSs = this.mmu.cgbHardware && !this.dsNow();
         if (s === 0) return 2;
-        if (s === 1) return this.mmu.cgbHardware && this.cgbRevision !== 'C' ? 4 : (cgbSs ? C153 : (this.mmu.cgbHardware ? C153D : 6));
+        // DMG: compares 153 at V + 4 too, its LY=LYC interrupt then at V + 5 (LYC_IRQ_LAG) = Gambatte's LycIrq
+        // schedule 153 * 456 - 2 (SameBoy compares at V + 6). ly0/lycint152_lyc153irq_late_retrigger_2@dmg.
+        if (s === 1) return this.mmu.cgbHardware && this.cgbRevision !== 'C' ? 4 : (cgbSs ? C153 : (this.mmu.cgbHardware ? C153D : 4));
         if (s === 2) return this.l153Late() ? 8 : (cgbSs ? L153 : 6);
         if (s === 3) return 8;
         // FITTED: CGB double speed compares line 0 with LYC one dot later (V + 13). SameBoy (V + 12 in
@@ -1940,6 +2018,7 @@ export class PPU {
                 break;
             default: r = this.vbNext() - this.cycles; break;
         }
+        if (this.lycIrqAt >= 0 && this.lycIrqAt - this.clk < r) r = this.lycIrqAt - this.clk;
         return r > 0 ? r : 1;
     }
 
@@ -1949,6 +2028,10 @@ export class PPU {
     // noScan: first line after LCD on, which has no OAM scan (no objects).
     startMode3(noScan = false) {
         this.lm.g166 = -1; this.lm.g166Seen = false;
+        // DMG: the line starts in window mode when a window start is pending (w166S) and the window
+        // is enabled; the decision is final at W3_START (w166Settle).
+        this.wx166 = !this.mmu.cgbHardware && (this.w166S & 1) !== 0 && (this.lcdc & 0x20) !== 0;
+        this.w166Pend = !this.mmu.cgbHardware;
         if (this.winEnM2) { // see winEnableCheck
             this.winEnM2 = false;
             if (this.wy === this.ly && (this.lcdc & 0x20)) this.windowEnableLatch = true;
@@ -1987,6 +2070,7 @@ export class PPU {
         } else {
             this.renderRange(0, 160);
             if (this.winTriggered) this.windowLine++;
+            this.w166Static();
         }
         // first frame after LCD on: not shown (see blankFirstFrame)
         if (this.skipFrame) this.blankLine();
@@ -2053,6 +2137,31 @@ export class PPU {
         return this.mode === 3 || this.linePending;
     }
 
+    // DMG window start state, w166S = Gambatte PPUPriv::winDrawState (bit 0 win_draw_start, bit 1
+    // win_draw_started), tracked for the WX = 166 window (the only start the DMG carries to the next line).
+    //  - plotPixel at xpos 166 (runLine, lx 159) with the window triggered (WY): enabled and nothing
+    //    started -> start + started, window line + 1; otherwise win_draw_start is set.
+    //  - M3Start::f0 (w166Settle, W3_START): start set and window enabled -> the line begins in window
+    //    mode (wx166, started); otherwise the state is cleared.
+    //  - PPU::setLcdc (writeByte FF40): WE cleared drops win_draw_started if it is the only bit or the
+    //    line's pixel transfer has ended (xpos = 168, also before M3Start); WE set with only
+    //    win_draw_start pending sets started again and advances the window line.
+    // windowLine here runs a line behind Gambatte's winYPos (it is advanced after a window line),
+    // so only the setLcdc increment is applied at once: M3Start's is the one the previous line's
+    // end of window already made, plotPixel's is the end-of-line one.
+    w166Settle() {
+        if (!this.w166Pend) return;
+        this.w166Pend = false;
+        this.w166S = this.wx166 ? 2 : 0;
+    }
+
+    // Fast renderer, a line without dot model (no register changed during it): the same plotPixel step.
+    w166Static() {
+        if (this.mmu.cgbHardware || this.wx !== 166 || !this.windowEnableLatch) return;
+        this.w166Settle();
+        if (this.w166S === 0 && (this.lcdc & 0x20)) this.w166S = 3; else this.w166S |= 1;
+    }
+
     // A pixel-affecting register is about to change during pixel transfer: switch the line to
     // the dot model (the registers have not changed since mode 3 started, so it can start
     // from dot 0) and run it up to now: the CPU has brought the PPU to the T-cycle at which
@@ -2112,7 +2221,7 @@ export class PPU {
         m.wxDot = -1;
         m.win0 = (this.lcdc & 0x20) !== 0;
         m.g166 = -1; m.g166Seen = false;
-        this.w166Off = false;
+        m.e166 = false; m.hold = 0;
         if (this.wx166) { // DMG: window carried over from WX = 166 on the line before, from tile 1
             m.win = true; m.winX = 1; m.winCount = 1; m.winLx = -99;
         }
@@ -2140,6 +2249,9 @@ export class PPU {
         const spX = this.spX, ord = m.ord, count = this.spCount;
         const dmg = !this.mmu.cgbHardware;
         const objLoAt = dmg ? OBJ_LO_AT : CGB_OBJ_LO_AT;
+        // The window's WY = LY check is Gambatte's plotPixel at xpos = WX, one dot before the check of the window start here (DMG):
+        // a WY write counts if its delay (WY2_*) has passed by then (window/arg/late_wy_FFto2_ly2_scx3_3).
+        const wyLag = dmg ? 1 : 0; // FITTED (measured 1-dot DMG offset, see above)
         const late = dmg ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
         // pixel output (registers and palettes cannot change during one call)
         const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
@@ -2162,16 +2274,38 @@ export class PPU {
                 }
                 continue;
             }
-            // Window: starts when the next pixel is at WX - 7; the fetcher restarts. DMG: the
-            // enable bit must already have been set a dot earlier, and a window switched on
+            // Window: starts when the next pixel is at WX - 7; the fetcher restarts. The enable bit
+            // must already have been set a dot earlier (both models: Gambatte plotPixel samples it at
+            // xpos = WX, one dot before this check: window/late_reenable_scx3_2, _ds_2,
+            // late_enable_ly0_ds_2 on the CGB), and on the DMG a window switched on
             // just after that point still starts one pixel late (m3_lcdc_win_en_change_multiple_wx),
             // except in the dot in which WX changes (m3_wx_6_change).
-            if (!m.win && (lcdc & (dmg ? m.prevLcdc : lcdc) & 0x20) && (this.windowEnableLatch || (this.wyAt >= 0 && d >= this.wyAt)) &&
+            if (m.hold > 0) { m.hold--; m.p++; continue; } // cancelled window start: fetcher and output paused
+            if (dmg && this.w166Pend && d >= W3_START && !dry) this.w166Settle();
+            if (dmg && this.wx === 166 && m.lx === 159 && !m.e166) {
+                // DMG, WX = 166: no window is drawn on this line, but the window start is noted for the
+                // next one (Gambatte plotPixel at xpos 166: with the window enabled and nothing started it
+                // starts and advances the window line, otherwise win_draw_start is set; see w166S).
+                m.e166 = true;
+                if (this.windowEnableLatch || (this.wyAt >= 0 && d >= this.wyAt + wyLag)) {
+                    if (this.w166S === 0 && (lcdc & m.prevLcdc & 0x20)) {
+                        if (!dry) this.w166S = 3;
+                        if (m.winCount++ > 0 && !dry) this.windowLine++;
+                    } else if (!dry) this.w166S |= 1;
+                }
+            }
+            // DMG: the window start is decided from the enable bit as of the dot before (Gambatte plotPixel
+            // at xpos = WX); when it is cleared in the very next dot the start sequence (6 dots, no window
+            // pixels) still runs: the mode 3 of window/late_disable_* stays long (out3), the pixels stay
+            // as they are (mealybug m3_lcdc_win_en_change_multiple_wx).
+            if (dmg && !m.win && (m.prevLcdc & ~lcdc & 0x20) && m.lx === this.wx - 7 && this.wx !== 166 &&
+                (this.windowEnableLatch || (this.wyAt >= 0 && d >= this.wyAt + wyLag))) {
+                m.hold = WIN_START_DOTS - 1; m.p++; continue;
+            }
+            if (!m.win && (lcdc & m.prevLcdc & 0x20) && (this.windowEnableLatch || (this.wyAt >= 0 && d >= this.wyAt + wyLag)) &&
                 (m.lx === this.wx - 7 || (dmg && m.lx === this.wx - 6 && d !== m.wxDot))) {
               if (dmg && this.wx === 166) {
-                // DMG, WX = 166: no window on this line, but the window line counter advances as if
-                // it had started (SameBoy display.c: window_y++ at position 159); see wx166.
-                if (m.lx === 159 && m.winLx !== 159) { m.winLx = 159; if (m.winCount++ > 0 && !dry) this.windowLine++; }
+                // (handled above)
               } else {
                 // CGB: the BG state, restored if the window is switched off during its first fetch
                 if (!dmg) {
@@ -2811,7 +2945,7 @@ export class PPU {
             lm: this.lm.slow ? this.saveLineModel() : null,
             linePending: this.linePending,
             winTriggered: this.winTriggered,
-            wx166: this.wx166, w166Off: this.w166Off, l0m1: this.l0m1, m2Hold: this.m2Hold, statKeep: this.statKeep, statHold: this.statHold, statLate: this.statLate,
+            wx166: this.wx166, w166S: this.w166S, w166Pend: this.w166Pend, l0m1: this.l0m1, m2Hold: this.m2Hold, statKeep: this.statKeep, statHold: this.statHold, statLate: this.statLate,
             lycIrqAt: this.lycIrqAt >= 0 ? this.lycIrqAt - this.clk : -1, // dots from now
             vClr: this.vClr,
             wyLs: this.wyLs,
@@ -2929,14 +3063,15 @@ export class PPU {
         this.selGlitch = 0;
         this.hdmaDue = !!data.hdmaDue && this.mode === 0;
         this.wx166 = !!data.wx166; // absent in older states
-        this.w166Off = !!data.w166Off;
+        this.w166S = typeof data.w166S === 'number' ? data.w166S & 3 : (this.wx166 ? 1 : 0); // older states: the pending start only
+        this.w166Pend = !!data.w166Pend && this.mode === 3 && !this.mmu.cgbHardware;
         this.m2Hold = !!data.m2Hold;
         this.l0m1 = typeof data.l0m1 === 'boolean' ? data.l0m1 : (this.stat & 0x10) !== 0;
         this.statKeep = (data.statKeep | 0) & 0x08;
         this.statLate = data.statLate ? 1 : 0;
         this.statHold = !!data.statHold;
         const li = data.lycIrqAt | 0; // absent in older states
-        this.lycIrqAt = li > 0 && li <= LYC_IRQ_LAG ? this.clk + li : -1;
+        this.lycIrqAt = li > 0 && li <= LYC_W_IRQ_LAG ? this.clk + li : -1;
         this.vClr = this.inV && typeof data.vClr === 'number' && data.vClr >= 0 && data.vClr <= VB_CMP_CLR ? data.vClr : -1; // absent in older states
         if (typeof data.mode3Len === 'number') {
             this.mode3Len = data.mode3Len;

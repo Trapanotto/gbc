@@ -46,6 +46,12 @@ const HDMA_HALT_REQ = 2;  // a block was requested but not copied yet
 // want the same stall-relative index; 0 and 4 each fail one of them.
 const HDMA_OAM_K = 2;
 const HDMA_HALT_EARLY_DOTS = 0;
+// The PPU's HBlank DMA request, dots after its mode-0 request (ppu.js HDMA_AFTER_IRQ; mirrored here to
+// predict it from mode 3, see MMU.hdmaReqDueT).
+const PPU_HDMA_AFTER_IRQ = 1;
+// Leaving HALT: Gambatte's unhalt time (the cc of the next opcode fetch, accessed at the start of
+// its M-cycle there, at the end here) is one M-cycle after MMU.unhaltHdma runs (see there).
+const WAKE_SAMPLE_T = 4;
 
 // ---- base64 helpers (work in browsers and Node, no Buffer) ----
 function u8ToB64(u8) {
@@ -195,7 +201,7 @@ export class MMU {
         this.hdmaLength = 0;
         this.hdmaHalt = 0;      // HDMA line level when the CPU halted (HDMA_HALT_*, see haltHdma)
         this.hdmaHaltT = 0;     // ppuT() when HALT executed
-        this.hdmaHaltLine = false; // hdmaLine() then
+        this.hdmaDropLy = -1;   // line whose coming HBlank DMA request is ignored (see hdmaDropBefore)
         this.hdmaStall = 0;     // CPU T-cycles of the running VRAM DMA still to come (see CPU.stepDmaPpu)
         this.hdmaOam = null;    // the running copy's bytes while an OAM DMA runs too (see hdmaOamStep)
         this.hdmaBusy = false;  // the PPU is being clocked through a VRAM DMA transfer
@@ -344,7 +350,7 @@ export class MMU {
         this.hdmaLength = 0;
         this.hdmaHalt = 0;      // HDMA line level when the CPU halted (HDMA_HALT_*, see haltHdma)
         this.hdmaHaltT = 0;     // ppuT() when HALT executed
-        this.hdmaHaltLine = false; // hdmaLine() then
+        this.hdmaDropLy = -1;   // line whose coming HBlank DMA request is ignored (see hdmaDropBefore)
         this.hdmaStall = 0;     // CPU T-cycles of the running VRAM DMA still to come (see CPU.stepDmaPpu)
         this.hdmaOam = null;    // the running copy's bytes while an OAM DMA runs too (see hdmaOamStep)
         this.hdmaBusy = false;  // the PPU is being clocked through a VRAM DMA transfer
@@ -1203,23 +1209,27 @@ export class MMU {
             return;
         }
         this.hdmaActive = (val & 0x80) !== 0;
-        if (!this.hdmaActive || this.ppuInMode0()) this.hdmaRequest();
+        // Enabled in the HBlank DMA period one block is requested at once: Gambatte LCD::enableHdma,
+        // isHdmaPeriod(cc + 4) with cc the write (= this core's write instant), i.e. one M-cycle on
+        // (hdmaPeriodAt); with the LCD off always. Gambatte dma/hdma_late_enable_*_lcdoffset*_2.
+        if (!this.hdmaActive || this.lcdOff() || this.hdmaPeriodAt(4)) this.hdmaRequest();
         else this.hdmaRun = false;
         this.updateHdma5();
     }
 
-    /** STAT mode 0 (HBlank) or LCD off, as far as starting an HBlank transfer is concerned. */
-    ppuInMode0() {
+    /** The LCD is off (an HBlank transfer then copies a block at once). */
+    lcdOff() {
         const p = this.ppu;
-        if (!p || typeof p.mode !== 'number') return false;
-        return !(p.lcdc & 0x80) || p.mode === 0;
+        return p !== null && typeof p.mode === 'number' && !(p.lcdc & 0x80);
     }
 
     /** The PPU calls this when an HBlank (mode 0) begins on lines 0-143. */
     stepHDMA() {
         // a request raised while a block is being copied is lost (Gambatte Memory::dma acknowledges
         // the request after the copy, SameBoy GB_hdma_run clears hdma_on)
-        if (!this.hdmaActive || this.hdmaBusy) return;
+        const drop = this.ppu !== null && this.hdmaDropLy === this.ppu.ly; // made before the wake from HALT (see hdmaDropBefore)
+        this.hdmaDropLy = -1;
+        if (!this.hdmaActive || this.hdmaBusy || drop) return;
         const cpu = this.ioHandler && this.ioHandler.cpu;
         if (cpu && cpu.halted) {
             // no transfer for an HBlank that starts during HALT; up to the latch (see haltHdma) a
@@ -1232,10 +1242,11 @@ export class MMU {
 
     // HBlank DMA across HALT (Gambatte Memory::halt, Memory::event intevent_interrupts /
     // intevent_unhalt / intevent_dma, haltHdmaState): HALT latches the line 'HBlank DMA enabled and
-    // in an HBlank of lines 0-143' (from the mode-0 interrupt on; Gambatte isHdmaPeriod is
-    // m0 time <= cc); a halted CPU ignores HBlank starts; when it wakes, a block is copied if the
-    // line is high then and was low at HALT. A block requested but not copied yet when HALT latches
-    // is withdrawn and copied when the CPU wakes, without the setup M-cycle (intevent_dma: cc -= 4).
+    // in the HBlank DMA period of lines 0-143' (Gambatte isHdmaPeriod, see hdmaPeriodAt); a halted
+    // CPU ignores HBlank starts; when it wakes, a block is copied if the line is high then and was
+    // low at HALT. A block requested but not copied yet when HALT latches is withdrawn and copied
+    // when the CPU wakes, without the setup M-cycle (intevent_dma: cc -= 4).
+    // hdmaLine: enabled and in STAT mode 0 of lines 0-143.
     hdmaLine() {
         const p = this.ppu;
         return this.hdmaActive && p !== null && typeof p.mode === 'number' && (p.lcdc & 0x80) !== 0 && p.mode === 0 && p.ly < 144;
@@ -1262,7 +1273,6 @@ export class MMU {
     /** HALT executes (CPU.halt): its time for haltHdma. */
     haltMark() {
         if (this.ppu && typeof this.ppu.clk === 'number') this.hdmaHaltT = this.ppuT();
-        this.hdmaHaltLine = this.hdmaLine();
     }
 
     /** The CPU enters HALT (CPU.latchHdma): latch the HBlank DMA line. */
@@ -1276,7 +1286,9 @@ export class MMU {
             // the PPU's request for this HBlank comes in the next M-cycle: requested, withdrawn
             const p = this.ppu;
             if (this.hdmaLine() && p.hdmaDue && this.hdmaReqT(1) - this.hdmaHaltT <= this.hdmaEarlyT() + 4) this.hdmaHalt = HDMA_HALT_REQ;
-            else this.hdmaHalt = this.hdmaHaltLine || (this.hdmaLine() && !p.hdmaDue) ? HDMA_HALT_HIGH : HDMA_HALT_LOW;
+            // else the line at the latch (Gambatte Memory::halt(cc): isHdmaPeriod(cc), through L, see
+            // hdmaPeriodAt; Gambatte dma/hdma_late_m0halt_*_lcdoffset*_2, hdma_late_m0halt_1)
+            else this.hdmaHalt = this.hdmaPeriodAt(0) ? HDMA_HALT_HIGH : HDMA_HALT_LOW;
         }
         // a withdrawn request: the opcode after HALT is latched now (CPU.prefetch)
         const cpu = this.ioHandler && this.ioHandler.cpu;
@@ -1302,22 +1314,75 @@ export class MMU {
         return true;
     }
 
-    /** The CPU leaves HALT: copy a block now if the HBlank DMA line rose meanwhile (see haltHdma). */
-    unhaltHdma(dispatch = false) {
+    // The CPU leaves HALT (or the pause of a speed switch): copy a block now if the HBlank DMA line
+    // rose meanwhile (see haltHdma). Returns whether a withdrawn request was copied (no setup
+    // M-cycle; the CPU then runs the opcode HALT latched with PC not advanced, also before an
+    // interrupt dispatch, see CPU.wakeHdma). Called at the start of the M-cycle of the next opcode
+    // fetch (or dispatch). Gambatte samples the line at its unhalt time, the cc of that fetch
+    // (Memory::event intevent_interrupts: cc += 4 then isHdmaPeriod(cc); intevent_unhalt at
+    // stop's cc + 0x20000 + 4), i.e. at the end of that M-cycle here, WAKE_SAMPLE_T from now:
+    //  - LOW at HALT and the line high then (hdmaPeriodAt: from the PPU's request, hdmaAt, to L):
+    //    the block is requested now, also when the PPU has yet to make its request;
+    //  - a request the PPU makes up to then is made while still halted and ignored (Gambatte LCD
+    //    flagHdmaReq: if (!intreq_.halted())), so HIGH copies nothing for this HBlank.
+    // With an interrupt to dispatch the copy comes first (there: if (cc >= eventTime(intevent_dma))
+    // break; before interrupt()). Gambatte irq_precedence/hdma_vs_m0_scx2_halt,
+    // late_hdma_vs_tima_scx1/scx2_halt_1, dma/hdma_m0halt_late_m3unhalt_scx1_2,
+    // hdma_late_m3speedchange_*_ds_1/2, hdma_m0speedchange_late_m3wakeup_scx2_2.
+    unhaltHdma() {
         const h = this.hdmaHalt;
         this.hdmaHalt = HDMA_HALT_LOW;
-        // The line is sampled at the wake: in the HBlank DMA period (mode 0) the block is requested now,
-        // also when the PPU has yet to raise its own request for this HBlank, which it then no longer
-        // makes (Gambatte Memory::event intevent_interrupts/intevent_unhalt: flagHdmaReq if
-        // isHdmaPeriod(cc) = from the line's mode-0 time on). With an interrupt to dispatch the copy
-        // comes first (there: if (cc >= eventTime(intevent_dma)) break; before interrupt()).
-        // Gambatte irq_precedence/hdma_vs_m0_scx2_halt, late_hdma_vs_tima_scx2_halt_1.
-        if (h === HDMA_HALT_REQ || (h === HDMA_HALT_LOW && this.hdmaLine())) {
-            if (this.ppu.hdmaDue) this.ppu.hdmaDue = false;
+        const p = this.ppu;
+        if (p === null || typeof p.mode !== 'number') return false;
+        const copy = h === HDMA_HALT_REQ || (h === HDMA_HALT_LOW && this.hdmaPeriodAt(WAKE_SAMPLE_T));
+        if (this.hdmaActive) this.hdmaDropBefore(this.ppuT() + WAKE_SAMPLE_T);
+        if (copy) {
+            if (p.hdmaDue) p.hdmaDue = false;
             this.hdmaRun = true;
-            this.runHdma(h === HDMA_HALT_REQ && !dispatch);
+            this.runHdma(h === HDMA_HALT_REQ);
         }
-        return h === HDMA_HALT_REQ && !dispatch;
+        return h === HDMA_HALT_REQ;
+    }
+
+    // Gambatte's HBlank DMA period (video.cpp isHdmaPeriod: ly < 144, cc >= m0 time of the line,
+    // cc + 3 (double speed: + 6) < the next LY time) at the instant `dt` CPU T-cycles from now.
+    // Mapped onto this timeline: the m0 time is the PPU's HBlank DMA request (hdmaAt); the next LY
+    // time is L + 4 dots (Gambatte's mode-2 interrupt at line cycle 452 = L here), so the period
+    // ends at L inclusive (double speed: L + 1 T-cycle).
+    hdmaPeriodAt(dt) {
+        const p = this.ppu;
+        if (!this.hdmaActive || p === null || typeof p.mode !== 'number') return false;
+        if (typeof p.cyclesUntilNextEvent !== 'function') return (p.lcdc & 0x80) !== 0 && p.mode === 0 && !(p.ly >= 144); // no PPU timing (unit-test buses)
+        const req = this.hdmaReqDueT();
+        const t = this.ppuT() + dt;
+        if (req >= 0) return t >= req;
+        const ds = this.ioHandler && this.ioHandler.doubleSpeed ? 1 : 0;
+        // at L itself (double speed: and its first T-cycle) the previous line's period still holds
+        if (p.mode === 2 && p.m2a && p.ly >= 1 && p.ly < 144 && (p.lcdc & 0x80)) return t <= ((p.clk - p.cycles) << ds) + ds;
+        if (p.mode !== 0 || !(p.lcdc & 0x80) || p.ly >= 144 || p.inV || p.lcdOnLine) return false;
+        const rem = p.cyclesUntilNextEvent() + (p.ly === 143 ? 3 : 0); // dots to L
+        return t <= ((p.clk + rem) << ds) + ds;
+    }
+
+    // ppuT() time of this line's HBlank DMA request (MMU.stepHDMA) while the PPU has yet to make it
+    // (mode 3, or mode 0 before hdmaAt), else -1. The request comes m0Lag() + HDMA_AFTER_IRQ dots
+    // after STAT mode 0 (PPU mode 3 -> 0: hdmaAt).
+    hdmaReqDueT() {
+        const p = this.ppu;
+        if (!(p.lcdc & 0x80) || p.ly >= 144 || p.inV || p.lcdOnLine) return -1;
+        if (p.mode === 0) return p.hdmaDue ? this.hdmaReqT(1) : -1;
+        if (p.mode !== 3) return -1;
+        const ds = this.ioHandler && this.ioHandler.doubleSpeed ? 1 : 0;
+        return (p.clk + p.cyclesUntilNextEvent() + p.m0Lag() + PPU_HDMA_AFTER_IRQ) << ds;
+    }
+
+    // A request the PPU makes before the instant `t` (ppuT) is made while the CPU is still halted
+    // and is ignored (Gambatte video.h flagHdmaReq: if (!intreq_.halted())).
+    hdmaDropBefore(t) {
+        const req = this.hdmaReqDueT();
+        if (req < 0 || req > t) return;
+        if (this.ppu.mode === 0) this.ppu.hdmaDue = false;
+        else this.hdmaDropLy = this.ppu.ly;
     }
 
     /** LCDC write hook: turning the LCD off outside mode 0 copies one pending HBlank block. */
@@ -1429,6 +1494,7 @@ export class MMU {
             hdmaDest: this.hdmaDest,
             hdmaLength: this.hdmaLength,
             hdmaHalt: this.hdmaHalt,
+            hdmaDropLy: this.hdmaDropLy,
             hdmaStall: this.hdmaStall,
             hdmaOam: this.hdmaOam,
             dmaStart: this.dmaStart,
@@ -1506,6 +1572,7 @@ export class MMU {
         this.hdmaDest = d(data.hdmaDest, 0x8000) & 0xFFFF;
         this.hdmaLength = d(data.hdmaLength, 0);
         this.hdmaHalt = Math.min(2, Math.max(0, d(data.hdmaHalt, 0) | 0));
+        this.hdmaDropLy = typeof data.hdmaDropLy === 'number' ? data.hdmaDropLy | 0 : -1;
         if (data.hdmaRun === undefined && !this.hdmaActive) {
             // older states latched HDMA1-4 only when a transfer started: rebuild the counters
             this.hdmaSource = ((this.hdma1 << 8) | (this.hdma2 & 0xF0)) & 0xFFFF;
