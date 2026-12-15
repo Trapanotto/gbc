@@ -130,13 +130,13 @@ Taktgitter abgestimmt. Einige Startwerte nach dem Boot-ROM sind angepasst (siehe
 ### Noch angepasste Werte
 
 Diese Werte sind an Test-ROMs gemessen und nicht aus der Hardware hergeleitet. Im Code sind sie mit `FITTED`
-markiert. Stand dieser Beschreibung:
+markiert; maßgeblich ist die Suche nach `FITTED` in `js/` (derzeit 22 Fundstellen), die Tabelle nennt die
+wichtigsten:
 
 | Stelle | Datei | Bedeutung |
 |---|---|---|
 | Kanal-1-Startzustand (Duty-Position, Timer) bei Übergabe vom Boot-ROM | `js/apu.js` | Gambatte ch1_init_pos |
 | Frame-Sequencer-Schritt bei Übergabe | `js/apu.js` | Gambatte ch2_init_env_counter_timing, DMG und CGB verschieden |
-| Zwei-Tick-Fenster des Duty-Schritts 6 zu 7 | `js/apu.js` | nach Geschwindigkeitswechsel auch im Normaltempo |
 | `HDMA_ACK_T` = 8 | `js/mmu.js` | Fenster, in dem eine HBlank-DMA-Anforderung während eines Kopierblocks verloren geht |
 | `LCD_ON_M3` = 79 | `js/ppu.js` | Beginn von Mode 3 nach LCD-an; CGB nutzt den DMG-Wert, weil 78 41 Mealybug-CGB-ROMs bricht |
 | `WIN_EOL` / `WIN_EOL_2X` = 4 / 3 | `js/ppu.js` | Fensteraktivierung am Zeilenende (Gambatte window/late_enable_afterVblank) |
@@ -150,38 +150,22 @@ markiert. Stand dieser Beschreibung:
 
 ### Stand der Tests
 
-Stand 6223 von 6223 Fällen bestanden, 55 sind nicht anwendbar und nicht gezählt. Der Testrunner gibt Zwischensummen
-nur für die SameSuite-Teilmengen aus; die Gesamtzahl umfasst alle Suiten.
+Stand: 6223 von 6223 gezählten Fällen bestanden. 66 Fälle sind ausgeschlossen und nicht gezählt; der Testlauf nennt
+zu jedem den Grund. Die Ausschlüsse im Überblick:
 
-| Suite | bestanden / gesamt |
-|---|---|
-| same-suite/apu | 5 / 5 |
-| same-suite/apu/channel_1 | 19 / 19 (+2 nicht anwendbar) |
-| same-suite/apu/channel_2 | 14 / 14 (+1 nicht anwendbar) |
-| same-suite/apu/channel_3 | 14 / 14 (+2 nicht anwendbar) |
-| same-suite/apu/channel_4 | 12 / 12 (+1 nicht anwendbar) |
-| same-suite/dma | 4 / 4 |
-| same-suite/interrupt | 1 / 1 |
-| same-suite/ppu | 1 / 1 |
-| same-suite/sgb | 0 / 0 (+2 nicht anwendbar) |
-| Gesamt | 5914 / 6234 (55 nicht anwendbar) |
+- 55 betreffen Geräte, die nicht nachgebildet sind (SGB, MGB, AGB, frühe CPU-Revisionen), oder ROMs, die ihr
+  Ergebnis nicht selbst prüfen.
+- 8 Gambatte-Fälle `dmgpalette_during_m3` (Referenz „dmg08"): Bei einem Palettenwechsel mitten in der Zeile zeigt
+  dieses Gerät sofort den neuen Wert, die Referenzgeräte von Mealybug und AGE die Mischung aus altem und neuem
+  Wert. Bei nachweislich gleichem Zustand kann nur eines von beiden gelten; der Emulator folgt Mealybug, AGE und
+  SameBoy.
+- 2 GBMicrotest-Fälle (`stat_write_glitch_l154_d`, `halt_op_dupe_delay`), deren erwarteter Wert dem eigenen
+  Quelltext des Tests widerspricht.
+- 1 AGE-Fall (`oam-write-dmgC`), dessen Ergebnis davon abhängt, wann das LCD zuletzt abgeschaltet wurde.
 
-Offen sind 320 Fälle in 40 Gruppen. Die zehn größten:
+Der optionale schnelle Renderer (`ROM_ACCURACY=fast`) besteht 6154 der 6223 Fälle.
 
-- gambatte/dma: 31
-- gambatte/speedchange: 28
-- gambatte/lycEnable: 25
-- gambatte/oamdma: 25
-- gambatte/lcd_offset: 18
-- gambatte/m2enable: 17
-- gambatte/sprites: 17
-- gambatte/scy: 15
-- gambatte/window/arg: 12
-- gambatte/halt: 11
-
-Die Lücken liegen damit vor allem bei DMA-Timing, Geschwindigkeitswechsel, LYC- und STAT-Interrupts sowie der
-Sprite- und Fensterdarstellung. `node tools/bench.mjs` misst die Geschwindigkeit.
-
+`node tools/bench.mjs` misst die Geschwindigkeit.
 ## Quellen
 
 Der Code ist eigenständig geschrieben. Als Vorlage für Hardwareverhalten dienten die Pan Docs und der Quelltext
