@@ -159,13 +159,15 @@ export const DEFAULT_SETTINGS = {
     // ---- end SGB / colour ----
     ppuAccuracy: 'accurate',  // 'accurate' (dot-exact PPU) | 'fast' (see ppu.accuracy)
     sgbDefaultBorder: 'off',  // 'off' | 'sgb-games' | 'always' (see sgb.setDefaultBorder)
+    sgbModel: '',             // console for DMG cartridges: '' (a Game Boy / Color, by the cartridge) | 'sgb' | 'sgb2' (mmu.sgbModel; read when a game is loaded and at reset)
     rumble: true,             // vibrate the gamepad / phone for rumble cartridges
-    gbaMode: false,           // CGB games see the register hand-over of a Game Boy Advance (cpu.gbaMode)
+    gbaMode: false,           // CGB hardware is a Game Boy Advance: the AGB model (cpu.gbaMode; hand-over at the next reset)
     bindings: null,
 };
 
 export const PPU_ACCURACY_MODES = ['accurate', 'fast'];
 export const SGB_DEFAULT_BORDER_MODES = ['off', 'sgb-games', 'always'];
+export const SGB_MODELS = ['', 'sgb', 'sgb2'];
 
 // ---- SGB / colour: DMG palettes (shade 0 = lightest .. 3 = darkest), set via ppu.setDmgColors ----
 export const DMG_PALETTES = {
@@ -205,6 +207,7 @@ export class Settings {
             if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, data.dmgPalette)) v.dmgPalette = data.dmgPalette;
             if (PPU_ACCURACY_MODES.includes(data.ppuAccuracy)) v.ppuAccuracy = data.ppuAccuracy;
             if (SGB_DEFAULT_BORDER_MODES.includes(data.sgbDefaultBorder)) v.sgbDefaultBorder = data.sgbDefaultBorder;
+            if (SGB_MODELS.includes(data.sgbModel)) v.sgbModel = data.sgbModel;
             for (const k of ['rumble', 'gbaMode']) if (typeof data[k] === 'boolean') v[k] = data[k];
         }
         this.values = v;

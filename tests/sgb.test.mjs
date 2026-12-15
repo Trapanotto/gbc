@@ -3,8 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PPU } from '../js/ppu.js';
-import { SGB } from '../js/sgb.js';
+import { SGB, SGB_CLOCK_RATIO, sgbBootBits, sgbBootDiv } from '../js/sgb.js';
 import { IO } from '../js/io.js';
+import { CPU } from '../js/cpu.js';
+import { MMU } from '../js/mmu.js';
+import { APU } from '../js/apu.js';
 
 function makeMmu() {
     const rom = new Uint8Array(0x8000);
@@ -661,4 +664,135 @@ test('*_TRN: read at the first complete frame after the command (VBlank vs activ
     while (ppu.ly >= 144) ppu.step(4);
     sendCommand(sgb, 0x0B, []);
     assert.equal(sgb.pendWait, 2);
+});
+
+// ---- the Super Game Boy as hardware (mmu.sgbModel 'sgb' / 'sgb2') ---------------------------------
+
+function sgbMachine(model, patchRom = null) {
+    const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+    const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+    mmu.verbose = false;
+    mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+    cpu.attachBus({ ppu, apu, io });
+    const rom = new Uint8Array(0x8000);
+    rom[0x146] = 0x03; rom[0x14B] = 0x33;
+    if (patchRom) patchRom(rom);
+    mmu.sgbModel = model;
+    mmu.loadRom(rom);
+    const log = console.log; console.log = () => {};
+    try { cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(false, true); apu.reset(); io.reset(); } finally { console.log = log; }
+    return { mmu, cpu, ppu, apu, io, sgb };
+}
+
+test('SGB hardware: CPU registers after the SGB / SGB2 boot ROM (Pan Docs), the cartridge never enters CGB mode', () => {
+    for (const [model, a] of [['sgb', 0x01], ['sgb2', 0xFF]]) {
+        const { cpu, mmu } = sgbMachine(model);
+        assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l, cpu.sp, cpu.pc], [a, 0x00, 0x00, 0x14, 0x00, 0x00, 0xC0, 0x60, 0xFFFE, 0x0100], model);
+        assert.equal(mmu.cgbHardware, false);
+    }
+    // a CGB-flagged cartridge runs as a plain Game Boy game on the SGB
+    const { mmu, cpu } = sgbMachine('sgb', (r) => { r[0x143] = 0x80; });
+    assert.equal(mmu.cgbMode, false);
+    assert.equal(mmu.cgbHardware, false);
+    assert.equal(cpu.a, 0x01);
+    // no model: the DMG values are unchanged
+    const dmg = sgbMachine('');
+    assert.deepEqual([dmg.cpu.a, dmg.cpu.f, dmg.cpu.c, dmg.cpu.e, dmg.cpu.h, dmg.cpu.l], [0x01, 0xB0, 0x13, 0xD8, 0x01, 0x4D]);
+});
+
+test('SGB hardware: register hand-over (JOYP idle, NR52 = F0 without the boot chime, the DMG values elsewhere)', () => {
+    for (const model of ['sgb', 'sgb2']) {
+        const { io, apu, mmu } = sgbMachine(model);
+        assert.equal(io.readByte(0xFF00), 0xFF, 'no group selected');
+        assert.equal(apu.readByte(0xFF26), 0xF0, 'sound on, no channel running (no chime)');
+        assert.equal(apu.readByte(0xFF10), 0x80);
+        assert.equal(apu.readByte(0xFF11), 0xBF);
+        assert.equal(apu.readByte(0xFF12), 0xF3);
+        assert.equal(apu.readByte(0xFF14), 0xBF);
+        assert.equal(apu.readByte(0xFF24), 0x77);
+        assert.equal(apu.readByte(0xFF25), 0xF3);
+        assert.equal(io.readByte(0xFF07), 0xF8);
+        assert.equal(io.readByte(0xFF05), 0x00);
+        assert.equal(mmu.io[0x0F] & 0x1F, 0x01);
+    }
+    const dmg = sgbMachine('');
+    assert.equal(dmg.apu.readByte(0xFF26), 0xF1, 'DMG: the chime leaves channel 1 on');
+    assert.equal(dmg.io.readByte(0xFF00), 0xCF);
+});
+
+test('SGB hardware: the boot ROM sends the header, a set bit one M-cycle faster: DIV depends on the cartridge header', () => {
+    const rom = new Uint8Array(0x8000);
+    const bits = sgbBootBits(rom);
+    // checksum bytes of the packets and the six command bytes already count; one more set bit in the header
+    // adds that bit (and perhaps one in the packet checksum)
+    const rom2 = rom.slice(); rom2[0x104] = 0x01;
+    const rom3 = rom.slice(); rom3[0x14E] = 0xFF; rom3[0x14F] = 0x0F; // 12 set bits in the global checksum
+    assert.equal(sgbBootBits(rom2) - bits, 2, 'bit 0 of byte $104: one data bit, one in the packet checksum');
+    assert.ok(sgbBootBits(rom3) - bits >= 12, 'at least the 12 set bits of the checksum');
+    const d0 = sgbBootDiv(rom), d3 = sgbBootDiv(rom3);
+    assert.equal((d0 - d3) & 0xFFFF, 4 * (sgbBootBits(rom3) - bits), '4 T-cycles (one M-cycle) less boot time per set bit: a lower counter');
+    // the machine starts with exactly that divider
+    for (const model of ['sgb', 'sgb2']) {
+        const { io, mmu } = sgbMachine(model, (r) => { r.set(rom3.subarray(0x104, 0x150), 0x104); });
+        assert.equal(io.divCounter, sgbBootDiv(mmu.rom));
+        assert.equal(io.readByte(0xFF04), sgbBootDiv(mmu.rom) >> 8);
+    }
+    // sgbBootBits ignores bytes outside the header and works on a short image
+    assert.equal(sgbBootBits(new Uint8Array(0x100)), bits);
+});
+
+test('SGB hardware: the model is part of the machine state, absent in older states', () => {
+    const { mmu } = sgbMachine('sgb2');
+    const s = JSON.parse(JSON.stringify(mmu.save()));
+    assert.equal(s.sgbModel, 'sgb2');
+    const other = sgbMachine('');
+    other.mmu.load(s);
+    assert.equal(other.mmu.sgbModel, 'sgb2');
+    delete s.sgbModel;
+    other.mmu.load(s);
+    assert.equal(other.mmu.sgbModel, '');
+    s.sgbModel = 'bogus';
+    other.mmu.load(s);
+    assert.equal(other.mmu.sgbModel, '');
+    // setSgbModel re-derives the console from the header
+    const cgb = sgbMachine('', (r) => { r[0x143] = 0x80; });
+    assert.equal(cgb.mmu.cgbMode, true);
+    cgb.mmu.setSgbModel('sgb');
+    assert.deepEqual([cgb.mmu.sgbModel, cgb.mmu.cgbMode, cgb.mmu.cgbHardware], ['sgb', false, false]);
+    cgb.mmu.setSgbModel('');
+    assert.equal(cgb.mmu.cgbMode, true);
+});
+
+test('SGB clock: SGB1 runs on the SNES clock / 5 (2.41 % fast), SGB2 on its own 4.194 MHz crystal', () => {
+    assert.ok(Math.abs(SGB_CLOCK_RATIO - 4295454.5 / 4194304) < 1e-6);
+    assert.ok(SGB_CLOCK_RATIO > 1.024 && SGB_CLOCK_RATIO < 1.0242);
+});
+
+test('MLT_REQ: every rising edge of P15 steps the joypad (packet pulses too), the invalid mode 2 has a glitched player 3', () => {
+    const { sgb } = makeSgb();
+    const io = new IO(null, { io: new Uint8Array(128) }, sgb);
+    const id = () => { io.writeJoypad(0x30); return io.readJoypad() & 0x0F; };
+    const send = (mode) => sendCommand({ handleJoypadWrite: (v) => io.writeJoypad(v) }, 0x11, [mode]);
+    send(0); assert.equal(id(), 0x0F);
+    send(1);
+    assert.equal(id(), 0x0F, 'switching from one player: player 1');
+    io.writeJoypad(0x10); io.writeJoypad(0x30);
+    assert.equal(id(), 0x0E, 'a P15 low -> high edge: player 2');
+    io.writeJoypad(0x20); io.writeJoypad(0x30);
+    assert.equal(id(), 0x0E, 'P14 pulses do not step');
+    io.writeJoypad(0x00); io.writeJoypad(0x30);
+    assert.equal(id(), 0x0F, 'both lines low, then high: one step');
+    // the invalid mode 2: three joypads, no stepping on edges, ANDed with 2 after one extra increment
+    send(0);
+    send(2);
+    assert.equal(sgb.mlt, 2);
+    assert.equal(sgb.players, 3);
+    assert.equal(id(), 0x0F, 'player 1');
+    io.writeJoypad(0x10); io.writeJoypad(0x30);
+    assert.equal(id(), 0x0F, 'odd player counts never step');
+    // 4 players: sending MLT_REQ steps through the pulses of its own packet (mode 1 = 5 edges: reset, 3 + 1 data bits)
+    send(3);
+    const before = sgb.player;
+    sendCommand({ handleJoypadWrite: (v) => io.writeJoypad(v) }, 0x11, [3]);
+    assert.equal(sgb.player, (before + 6) & 3, 'reset pulse + 3 + 2 data bits + stop-bit edge counted before the AND');
 });

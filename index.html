@@ -346,6 +346,15 @@
                     <option value="always">All Game Boy games</option>
                 </select>
             </div>
+            <div class="opt-row">
+                <label for="opt-sgb-model" class="opt-label">CONSOLE</label>
+                <select id="opt-sgb-model" class="opt-select">
+                    <option value="">Game Boy / Color (by cartridge)</option>
+                    <option value="sgb">Super Game Boy</option>
+                    <option value="sgb2">Super Game Boy 2</option>
+                </select>
+            </div>
+            <p class="hint">A Super Game Boy runs every cartridge as a Game Boy (never in colour mode) with the SGB features on; the first one is 2.4 % fast, the second one is not. Takes effect after reset.</p>
             <!-- end SGB / colour -->
             <h3 id="h-battery">BATTERY SAVE</h3>
             <p class="hint">Cartridge RAM as a .sav file in the layout BGB, SameBoy and mGBA use (with the clock of games that have one). Loading a .sav replaces the game's save and resets the game.</p>

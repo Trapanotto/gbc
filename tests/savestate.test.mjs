@@ -117,9 +117,9 @@ test('every PPU/MMU/IO/CPU field set by the reset paths is saved (guards against
             'dmaState', 'ramSizeExpected', 'mbcType', 'cameraSource',
             // HALT's HBlank DMA latch window (one M-cycle after HALT, see CPU.latchHdma) and the
             // copy in progress inside an advance: not kept, a state loaded there latches nothing
-            'hdmaHaltT', 'hdmaHaltLine', 'hdmaBusy'],
+            'hdmaHaltT', 'hdmaBusy'],
         // ppuLag: like pend, instruction-internal (0 again at every instruction boundary)
-        cpu: ['mmu', 'pend', 'flushed', 'bus', 'ppu', 'apu', 'io', 'apuPend', 'special', 'ticks', 'ppuLag', 'hdmaLatch'],
+        cpu: ['mmu', 'pend', 'flushed', 'bus', 'ppu', 'apu', 'io', 'apuPend', 'special', 'ticks', 'ppuLag'],
     };
     const m = machine(true);
     const parts = { ppu: m.ppu, io: m.io, mmu: m.mmu, cpu: m.cpu };

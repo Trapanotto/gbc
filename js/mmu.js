@@ -40,16 +40,14 @@ const HDMA_HALT_REQ = 2;  // a block was requested but not copied yet
 // its prefetch of the next opcode one M-cycle later (the PPU's request is at SameBoy state 33, as Gambatte's).
 // In CPU T-cycles: HDMA_HALT_EARLY_DOTS dot(s), i.e. 2 T-cycles in double speed, + 4 for the late end.
 const HDMA_HALT_EARLY_DOTS = 0;
-// OAM DMA M-cycle during a VRAM DMA copy (see hdmaOamStep): it takes the byte the copy moved HDMA_OAM_K
-// CPU T-cycles before its end, counted from the stall start (in single speed the second of the M-cycle's
-// two bytes, as SameBoy GB_hdma_run with dma_cycles_modulo == 2). FITTED: Gambatte
-// hdma_transition_oamdma_1 (copy at wake, no setup) and oamdmasrcC000_hdmasrc0000 (with setup) both
-// want the same stall-relative index; 0 and 4 each fail one of them.
-const HDMA_OAM_K = 2;
+// The OAM DMA's tick, CPU T-cycles before the end of the CPU M-cycle in which this core steps it:
+// SameBoy GB_write_memory GB_IO_DMA sets dma_cycles_modulo = 2 (see hdmaOamStep).
+const OAM_DMA_PHASE = 2;
 // Mirrors of ppu.js constants (not exported there) for predicting the PPU's timing (see
 // MMU.hdmaPeriodAt, MMU.hdmaReqDueT); keep them equal:
 const PPU_HDMA_AFTER_IRQ = 1; // HDMA_AFTER_IRQ: the HBlank DMA request, dots after the mode-0 request
-const PPU_VB_EARLY = 3;       // VB_EARLY: line 143's mode 0 ends this many dots before its L
+const PPU_LINE_DOTS = 456;    // LINE_DOTS: dots per line
+const PPU_MODE2_DOTS = 81;    // MODE2_DOTS: from L to mode 3 in this PPU model
 // Leaving HALT: Gambatte's unhalt time (the cc of the next opcode fetch, accessed at the start of
 // its M-cycle there, at the end here) is one M-cycle after MMU.unhaltHdma runs (see there).
 const WAKE_SAMPLE_T = 4;
@@ -189,6 +187,7 @@ export class MMU {
 
         this.cgbMode = false;     // cartridge uses CGB features (header flag 0x80/0xC0)
         this.cgbHardware = false; // running on CGB hardware (superset of cgbMode; DMG carts run in compatibility mode)
+        this.sgbModel = '';       // 'sgb' | 'sgb2': the SNES cartridge's Super Game Boy CPU (a DMG-class machine, never in CGB mode)
         this.vbk = 0;
         this.svbk = 0;
 
@@ -222,6 +221,15 @@ export class MMU {
         this.ppuBlocks = !!ppu && typeof ppu.vramBlocked === 'function';
     }
     attachIO(io) { this.ioHandler = io; }
+
+    // The console: '' (a Game Boy / Color, as the cartridge header says) or 'sgb' / 'sgb2' (never in CGB mode).
+    setSgbModel(model) {
+        this.sgbModel = model === 'sgb' || model === 'sgb2' ? model : '';
+        if (!this.rom) return;
+        const flag = this.rom[mmm01HeaderBase(this.rom) + 0x143];
+        this.cgbMode = !this.sgbModel && (flag === 0x80 || flag === 0xC0);
+        this.cgbHardware = this.cgbMode;
+    }
     attachAPU(apu) { this.apu = apu; apu.mmu = this; }
 
     // ------------------------------------------------------------------
@@ -231,7 +239,7 @@ export class MMU {
         this.rom = romData;
         // MMM01 multicarts boot the menu in the last 32 KiB, which carries the real header
         const hdr = mmm01HeaderBase(romData);
-        this.cgbMode = this.rom[hdr + 0x143] === 0x80 || this.rom[hdr + 0x143] === 0xC0;
+        this.cgbMode = !this.sgbModel && (this.rom[hdr + 0x143] === 0x80 || this.rom[hdr + 0x143] === 0xC0);
         this.cgbHardware = this.cgbMode;
 
         const type = this.rom[hdr + 0x147] | 0;
@@ -574,7 +582,9 @@ export class MMU {
             case 0xFF56: { // RP: bit 1 = 0 while the sensor sees light (needs read enable 3 in bits 6-7)
                 if (!this.cgbMode) return 0xFF;
                 const v = this.io[0x56];
-                const seen = (v & 0xC0) === 0xC0 && (this.irLight || (v & 1) !== 0); // own LED is seen too
+                // AGB: no IR port, bit 1 never reports light (SameBoy GB_IO_RP read `model <= GB_MODEL_CGB_E`, ir_run;
+                // Gambatte memory.cpp FF56 !agbFlag_; Pan Docs "FF56 - RP": "the GBA does not include an infra-red port")
+                const seen = (v & 0xC0) === 0xC0 && (this.irLight || (v & 1) !== 0) && !this.agbHardware(); // own LED is seen too
                 return (v & 0xC1) | (seen ? 0x3C : 0x3E);
             }
             case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
@@ -777,9 +787,16 @@ export class MMU {
 
     irIn(lightOn) { this.irLight = !!lightOn; }
 
+    /** CGB hardware that is a Game Boy Advance (the AGB switch cpu.gbaMode). */
+    agbHardware() {
+        const io = this.ioHandler;
+        return this.cgbHardware && !!(io && io.cpu && io.cpu.gbaMode);
+    }
+
     /** Re-evaluate the emitted light after FF56 / mapper / state changes and notify the host. */
     irLedRecompute() {
-        const on = (this.cgbMode && (this.io[0x56] & 1) !== 0) || (this.mapper !== null && this.mapper.irLed === 1);
+        // AGB: FF56 drives no LED (Gambatte memory.cpp FF56 write: setIrSignal only if !agbFlag_)
+        const on = (this.cgbMode && (this.io[0x56] & 1) !== 0 && !this.agbHardware()) || (this.mapper !== null && this.mapper.irLed === 1);
         if (on === this.irLedOut) return;
         this.irLedOut = on;
         if (this.irCb !== null) this.irCb(on);
@@ -1149,10 +1166,20 @@ export class MMU {
     // Memory::dma: ioamhram_[src & 0xFF] = data, 'p & 0xE7' for FEA0+ except on the AGB; SameBoy
     // GB_hdma_run: write_oam(hdma_current_src, byte)). Gambatte dma/hdma_transition_oamdma_1,
     // oamdma/oamdmasrcC000_hdmasrc0000. Returns false outside the copy.
+    // Which byte (SameBoy): GB_hdma_run advances one byte time (`cycles` = 2 CPU T-cycles, 4 in double
+    // speed) before the first byte, so byte i is read (i + 1) byte times after the stall start; in single
+    // speed it goes to OAM only with dma_cycles_modulo == 2, i.e. when read 2 T-cycles after an OAM DMA
+    // tick, in double speed every byte. The OAM DMA ticks OAM_DMA_PHASE T-cycles off the CPU's M-cycle
+    // grid (GB_IO_DMA write: dma_cycles_modulo = 2, kept by the whole M-cycles that follow), so in the
+    // M-cycle ending `e` T-cycles into the stall its tick is at t = e - OAM_DMA_PHASE, and the byte that
+    // reaches OAM is the first one read after t: j = floor(t / bt) (single speed: the read at t itself
+    // comes at modulo 0, the one at t + 2 is written - the second of the M-cycle's two bytes). The
+    // index is stall-relative with and without the setup M-cycle (GB_hdma_run is the same after a HALT
+    // wake): Gambatte hdma_transition_oamdma_1 (copy at wake), oamdmasrcC000_hdmasrc0000 (with setup).
     hdmaOamStep() {
         const h = this.hdmaOam;
         const e = h.total - this.hdmaStall; // CPU T-cycles of the stall through this M-cycle
-        const j = Math.floor((e - HDMA_OAM_K) / h.bt);
+        const j = Math.floor((e - OAM_DMA_PHASE) / h.bt);
         if (this.hdmaStall === 0 || j >= h.log.length >> 1) { this.hdmaOam = null; return false; }
         if (e <= 0 || j < 0) return false; // not in the stall yet
         const p = h.log[2 * j], v = h.log[2 * j + 1];
@@ -1278,6 +1305,17 @@ export class MMU {
         if (this.ppu && typeof this.ppu.clk === 'number') this.hdmaHaltT = this.ppuT();
     }
 
+    // For a savestate: [CPU T-cycles since HALT, double speed, PPU half dot] while HALT's latch is still
+    // to come, else -1. The speed and half dot are those of the save, so load() can place HALT on the
+    // PPU clock without the PPU or IO being loaded yet (ppu.clk itself is kept across a load).
+    hdmaHaltAgoNow() {
+        const cpu = this.ioHandler && this.ioHandler.cpu;
+        const p = this.ppu;
+        if (!cpu || !cpu.hdmaLatch || !p || typeof p.clk !== 'number') return -1;
+        const ds = this.ioHandler.doubleSpeed ? 1 : 0;
+        return [this.ppuT() - this.hdmaHaltT, ds, ds ? (p.halfT | 0) : 0];
+    }
+
     /** The CPU enters HALT (CPU.latchHdma): latch the HBlank DMA line. */
     haltHdma() {
         if (!this.cgbHardware) return;
@@ -1357,7 +1395,7 @@ export class MMU {
     hdmaPeriodAt(dt) {
         const p = this.ppu;
         if (!this.hdmaActive || p === null || typeof p.mode !== 'number') return false;
-        if (typeof p.cyclesUntilNextEvent !== 'function') return (p.lcdc & 0x80) !== 0 && p.mode === 0 && !(p.ly >= 144); // no PPU timing (unit-test buses)
+        if (typeof p.predictMode3Len !== 'function') return (p.lcdc & 0x80) !== 0 && p.mode === 0 && !(p.ly >= 144); // no PPU timing (unit-test buses)
         const req = this.hdmaReqDueT();
         const t = this.ppuT() + dt;
         if (req >= 0) return t >= req;
@@ -1365,11 +1403,24 @@ export class MMU {
         // at L itself (double speed: and its first T-cycle) the previous line's period still holds
         if (p.mode === 2 && p.m2a && p.ly >= 1 && p.ly < 144 && (p.lcdc & 0x80)) return t <= ((p.clk - p.cycles) << ds) + ds;
         if (p.mode !== 0 || !(p.lcdc & 0x80) || p.ly >= 144 || p.inV || p.lcdOnLine) return false;
-        // dots to L: mode 0 ends at L, on line 143 VB_EARLY dots before it. NOTE: cyclesUntilNextEvent()
-        // is also cut short by a delayed STAT request from an LYC write (PPU lycIrqAt) and in the
-        // first mode-0 dot without a request due (m0a); no test covers those.
-        const rem = p.cyclesUntilNextEvent() + (p.ly === 143 ? PPU_VB_EARLY : 0);
-        return t <= ((p.clk + rem) << ds) + ds;
+        return t <= ((p.clk + this.ppuDotsToL(p)) << ds) + ds;
+    }
+
+    // Line timing from the PPU's own line state, not PPU.cyclesUntilNextEvent(): that one is also cut
+    // short by the PPU's intermediate events (a delayed STAT request after an LYC write, lycIrqAt; the
+    // first mode-0 dot, m0a; the HBlank DMA request), which are not ends of the mode.
+    // Mode 0 (not the LCD-on line, not VBlank): dots to L. `cycles` counts from the end of mode 3 and
+    // mode 0 lasts LINE_DOTS - MODE2_DOTS - mode3Len + hbAdj dots (ppu.js mode-0 case; line 143's mode
+    // 0 ends VB_EARLY dots before L, but the period still lasts through L).
+    ppuDotsToL(p) {
+        const r = PPU_LINE_DOTS - PPU_MODE2_DOTS - p.mode3Len + p.hbAdj - p.cycles;
+        return r > 0 ? r : 1;
+    }
+
+    // Mode 3: dots to its end, the length the PPU predicts (ppu.js cyclesUntilNextEvent, mode 3).
+    ppuDotsToM3End(p) {
+        const r = (p.accuracy === 'fast' ? p.mode3Len : p.predictMode3Len()) - p.cycles;
+        return r > 0 ? r : 1;
     }
 
     // ppuT() time of this line's HBlank DMA request (MMU.stepHDMA) while the PPU has yet to make it
@@ -1379,12 +1430,9 @@ export class MMU {
         const p = this.ppu;
         if (!(p.lcdc & 0x80) || p.ly >= 144 || p.inV || p.lcdOnLine) return -1;
         if (p.mode === 0) return p.hdmaDue ? this.hdmaReqT() : -1;
-        if (p.mode !== 3 || typeof p.cyclesUntilNextEvent !== 'function') return -1; // (unit-test buses: no PPU timing)
-        // mode 3 ends after cyclesUntilNextEvent() dots. NOTE: a delayed STAT request pending from an
-        // LYC write (PPU lycIrqAt, a few dots) cuts that short and the prediction comes early; no
-        // test covers it.
+        if (p.mode !== 3 || typeof p.predictMode3Len !== 'function') return -1; // (unit-test buses: no PPU timing)
         const ds = this.ioHandler && this.ioHandler.doubleSpeed ? 1 : 0;
-        return (p.clk + p.cyclesUntilNextEvent() + p.m0Lag() + PPU_HDMA_AFTER_IRQ) << ds;
+        return (p.clk + this.ppuDotsToM3End(p) + p.m0Lag() + PPU_HDMA_AFTER_IRQ) << ds;
     }
 
     // A request the PPU makes before the instant `t` (ppuT) is made while the CPU is still halted
@@ -1492,6 +1540,7 @@ export class MMU {
             opri: this.opri,
             cgbMode: this.cgbMode,
             cgbHardware: this.cgbHardware,
+            sgbModel: this.sgbModel,
             vbk: this.vbk,
             svbk: this.svbk,
             hdma1: this.hdma1,
@@ -1505,6 +1554,9 @@ export class MMU {
             hdmaDest: this.hdmaDest,
             hdmaLength: this.hdmaLength,
             hdmaHalt: this.hdmaHalt,
+            // HALT's time while its HBlank DMA latch is still to come (CPU.hdmaLatch), relative to now:
+            // ppuT() runs on the PPU's clock, which is not saved (see load)
+            hdmaHaltAgo: this.hdmaHaltAgoNow(),
             hdmaDropLy: this.hdmaDropLy,
             hdmaStall: this.hdmaStall,
             hdmaOam: this.hdmaOam,
@@ -1569,6 +1621,7 @@ export class MMU {
         this.opri = d(data.opri, 0);
         this.cgbMode = !!data.cgbMode;
         this.cgbHardware = data.cgbHardware !== undefined ? !!data.cgbHardware : this.cgbMode;
+        this.sgbModel = data.sgbModel === 'sgb' || data.sgbModel === 'sgb2' ? data.sgbModel : ''; // absent in older states: none
         this.vbk = d(data.vbk, 0);
         this.svbk = d(data.svbk, 0);
 
@@ -1583,6 +1636,13 @@ export class MMU {
         this.hdmaDest = d(data.hdmaDest, 0x8000) & 0xFFFF;
         this.hdmaLength = d(data.hdmaLength, 0);
         this.hdmaHalt = Math.min(2, Math.max(0, d(data.hdmaHalt, 0) | 0));
+        // HALT's time on the PPU clock (see hdmaHaltAgoNow): ppuT() as it will be once the PPU (half dot)
+        // and IO (speed) are loaded. Absent in older states: no latch pending (CPU.load drops it too).
+        const ha = data.hdmaHaltAgo;
+        if (Array.isArray(ha) && this.ppu && typeof this.ppu.clk === 'number') {
+            const ago = Math.min(64, Math.max(0, ha[0] | 0));
+            this.hdmaHaltT = (ha[1] ? this.ppu.clk * 2 + ((ha[2] | 0) & 1) : this.ppu.clk) - ago;
+        }
         this.hdmaDropLy = typeof data.hdmaDropLy === 'number' ? data.hdmaDropLy | 0 : -1;
         if (data.hdmaRun === undefined && !this.hdmaActive) {
             // older states latched HDMA1-4 only when a transfer started: rebuild the counters

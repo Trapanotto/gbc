@@ -766,3 +766,22 @@ test('timer registers have no CPU write phase (SameBoy cycle_write conflict maps
     const { io } = mk();
     for (const a of [0xFF04, 0xFF05, 0xFF06, 0xFF07]) assert.equal(io.writePhase(a), 0);
 });
+
+test('SGB model: JOYP idles with no group selected and DIV follows the header bits sent by the boot ROM', async () => {
+    const { sgbBootDiv } = await import('../js/sgb.js');
+    const rom = new Uint8Array(0x8000);
+    const { io, mmu } = mk();
+    mmu.rom = rom;
+    io.reset();
+    assert.equal(io.readByte(0xFF00), 0xCF, 'DMG: both groups selected');
+    assert.equal(io.divCounter, 0xABCC);
+    mmu.sgbModel = 'sgb';
+    io.reset();
+    assert.equal(io.readByte(0xFF00), 0xFF, 'SGB: no group selected');
+    assert.equal(io.divCounter, sgbBootDiv(rom));
+    rom[0x14E] = 0xFF; // eight more set bits sent
+    io.reset();
+    assert.equal(io.divCounter, sgbBootDiv(rom));
+    assert.ok(((sgbBootDiv(new Uint8Array(0x8000)) - io.divCounter) & 0xFFFF) >= 32, 'each set bit shortens the boot by one M-cycle');
+    assert.equal(io.serialClock, (io.divCounter & 0x100) !== 0);
+});

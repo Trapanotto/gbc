@@ -20,7 +20,9 @@ und läuft offline.
 
 Weitere Funktionen:
 
-- **Super Game Boy:** Paletten, Attribute und Rahmen für Spiele mit SGB-Unterstützung (abschaltbar unter SETTINGS).
+- **Super Game Boy:** Paletten, Attribute und Rahmen für Spiele mit SGB-Unterstützung (abschaltbar unter SETTINGS);
+  wahlweise als eigenes Gerätemodell Super Game Boy oder Super Game Boy 2 (Startwerte, kein Startton, SGB 1 mit
+  dem um 2,4 % schnelleren Takt). Befehle, die einen SNES-Prozessor brauchen, und SNES-Ton fehlen.
 - **Farben:** CGB-Farbkorrektur (aus / CGB-LCD / GBA) und mehrere DMG-Paletten.
 - **Link-Kabel (LINK):** zwei Fenster im selben Browser oder zwei Geräte über WebRTC. Ohne Server werden dafür
   ein Angebots- und ein Antwort-Code von Hand ausgetauscht; ein STUN-Server wird nur kontaktiert, wenn man es ankreuzt.
@@ -29,7 +31,8 @@ Weitere Funktionen:
 - **Batterie-Spielstand:** unter SETTINGS als `.sav` exportieren und importieren, mit Echtzeituhr im üblichen Anhang.
 - **Game Boy Printer (PRINTER):** nimmt Ausdrucke entgegen und speichert sie als PNG.
 - **Boot-ROM:** eigenes DMG- oder CGB-Boot-ROM unter SETTINGS laden (keines liegt bei); dann startet die Maschine im Einschaltzustand.
-- **Weitere Hardware:** MBC6, TAMA5, MBC30, Rumble, Infrarot (über die Link-Verbindung), GBA-Startmodus.
+- **Weitere Hardware:** MBC6, TAMA5, MBC30, Rumble, Infrarot (über die Link-Verbindung), Game Boy Advance als Gerätemodell (Ton ohne
+  Analogwandler, gesperrtes Wave-RAM, GBA-Farbkurve, kein Infrarot).
 - **Debugger (DEBUG):** Disassembler, Einzelschritt (F11), Step over (F10), Step out (Shift+F11), Weiter (F9),
   Breakpoints mit Bedingungen, Watchpoints, Speicher-Editor, Tile-, Map-, Sprite- und Palettenansicht, Trace.
 
@@ -69,7 +72,7 @@ node tools/fetch-test-roms.mjs
 Das Skript lädt außerdem dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite, rtc3test sowie Gambatte, wilbertpol, GBMicrotest, AGE und weitere Suiten (teils Bildvergleiche
 gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/main.js`) mit einem nachgebauten DOM.
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 6223 von 6223 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 6274 von 6274 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 `node tools/rom-report.mjs` führt die ROM-Suite einmal aus (etwa 20 Sekunden) und zeigt die offenen Fälle nach
@@ -129,32 +132,25 @@ Taktgitter abgestimmt. Einige Startwerte nach dem Boot-ROM sind angepasst (siehe
 
 ### Noch angepasste Werte
 
-Diese Werte sind an Test-ROMs gemessen und nicht aus der Hardware hergeleitet. Im Code sind sie mit `FITTED`
-markiert; maßgeblich ist die Suche nach `FITTED` in `js/` (derzeit 22 Fundstellen), die Tabelle nennt die
-wichtigsten:
+Diese Werte sind an Test-ROMs gemessen und nicht aus dokumentiertem Hardwareverhalten hergeleitet. Im Code sind sie
+mit `FITTED` markiert; alle übrigen Zeitwerte tragen im Kommentar ihre Herleitung aus SameBoy oder Gambatte.
 
 | Stelle | Datei | Bedeutung |
 |---|---|---|
-| Kanal-1-Startzustand (Duty-Position, Timer) bei Übergabe vom Boot-ROM | `js/apu.js` | Gambatte ch1_init_pos |
-| Frame-Sequencer-Schritt bei Übergabe | `js/apu.js` | Gambatte ch2_init_env_counter_timing, DMG und CGB verschieden |
-| `HDMA_ACK_T` = 8 | `js/mmu.js` | Fenster, in dem eine HBlank-DMA-Anforderung während eines Kopierblocks verloren geht |
-| `LCD_ON_M3` = 79 | `js/ppu.js` | Beginn von Mode 3 nach LCD-an; CGB nutzt den DMG-Wert, weil 78 41 Mealybug-CGB-ROMs bricht |
-| `WIN_EOL` / `WIN_EOL_2X` = 4 / 3 | `js/ppu.js` | Fensteraktivierung am Zeilenende (Gambatte window/late_enable_afterVblank) |
-| `PIPE_WP` = 1 | `js/ppu.js` | zusätzliche Verzögerung der Schreibphase für Pixel-Pipeline-Register |
-| `WP_DMG[SCY]` = -2 | `js/ppu.js` | Schreibphase von SCY im DMG; SameBoy nutzt -1 |
-| STAT-Schreiben im DMG | `js/ppu.js` | geschriebener Wert im selben T-Zyklus wie der $FF-Zwischenwert; SameBoy einen später |
-| STAT-Schreiben im Doppeltempo | `js/ppu.js` | Anforderung 2 T nach dem Mode-0-Ereignis; die Regel allein ergibt 0 |
-| LYC-Änderung nahe Mode 0 (Einfachtempo) | `js/ppu.js` | 4 Punkte statt der aus der Regel folgenden 5 |
-| LY0-gegen-LYC-Vergleich im CGB-Doppeltempo | `js/ppu.js` | bei V+13 statt V+12 |
-| SCX-Vergleich im DMG | `js/ppu.js` | nutzt den SCX-Wert des vorherigen Punkts |
+| `PIPE_WP` / `SCROLL_LEAD` = 1 | `js/ppu.js` | Schreibzugriffe auf Scroll- und Fetcher-Register wirken einen Bildpunkt vor Gambattes Zeitpunkt; offen ist, in welchem Bildpunkt die Kacheldaten gelesen werden |
+| `wyLag` = 1 (nur DMG) | `js/ppu.js` | WY-Vergleich beim Fensterstart einen Bildpunkt später als auf dem CGB |
+| `SGB_BOOT` Grundwert `$DD74` | `js/sgb.js` | DIV-Zähler bei der Übergabe des SGB-Boot-ROMs; die Abhängigkeit vom Modul-Header ist hergeleitet, der Grundwert gemessen (`$DD74` bis `$DD77` bestehen) |
 
+Schwächer belegt als der Rest: der Beginn von Mode 3 nach dem Einschalten des LCD auf dem CGB (übernimmt den
+DMG-Wert 79, weil die Quellen keinen Modellunterschied kennen; Gambattes eigener Wert liegt um eins daneben) und
+der CGB-Zustand von Tonkanal 1 bei der Boot-Übergabe (nur aus Gambatte, ohne Gegenrechnung am Boot-ROM-Ablauf).
 ### Stand der Tests
 
-Stand: 6223 von 6223 gezählten Fällen bestanden. 66 Fälle sind ausgeschlossen und nicht gezählt; der Testlauf nennt
-zu jedem den Grund. Die Ausschlüsse im Überblick:
+Stand: 6274 von 6274 gezählten Fällen bestanden, auf den Modellen DMG, CGB (Revision C, D, E), AGB, SGB und SGB2.
+55 Fälle sind ausgeschlossen und nicht gezählt; der Testlauf nennt zu jedem den Grund:
 
-- 55 betreffen Geräte, die nicht nachgebildet sind (SGB, MGB, AGB, frühe CPU-Revisionen), oder ROMs, die ihr
-  Ergebnis nicht selbst prüfen.
+- 44 betreffen Geräte, die nicht nachgebildet sind (MGB, DMG-CPU 0, CGB-CPU 0 und B), oder ROMs, die ihr Ergebnis
+  nicht selbst prüfen.
 - 8 Gambatte-Fälle `dmgpalette_during_m3` (Referenz „dmg08"): Bei einem Palettenwechsel mitten in der Zeile zeigt
   dieses Gerät sofort den neuen Wert, die Referenzgeräte von Mealybug und AGE die Mischung aus altem und neuem
   Wert. Bei nachweislich gleichem Zustand kann nur eines von beiden gelten; der Emulator folgt Mealybug, AGE und
@@ -163,8 +159,12 @@ zu jedem den Grund. Die Ausschlüsse im Überblick:
   Quelltext des Tests widerspricht.
 - 1 AGE-Fall (`oam-write-dmgC`), dessen Ergebnis davon abhängt, wann das LCD zuletzt abgeschaltet wurde.
 
-Der optionale schnelle Renderer (`ROM_ACCURACY=fast`) besteht 6154 der 6223 Fälle.
+Eine Besonderheit: 13 Gambatte-Bilder `_gba.png` unter `dmgpalette_during_m3` stammen von 2007 und sind älter als
+die heutigen ROMs, in denen alle BGP-Werte komplementiert wurden. Sie werden deshalb gegen das invertierte
+Referenzbild verglichen; die ROMs von 2007 ergeben die Bilder unverändert. Gambattes eigener Testlauf nutzt diese
+Bilder nicht.
 
+Der optionale schnelle Renderer (`ROM_ACCURACY=fast`) besteht 6205 der 6274 Fälle.
 `node tools/bench.mjs` misst die Geschwindigkeit.
 ## Quellen
 

@@ -688,6 +688,29 @@ describe('frame sequencer', () => {
     });
 });
 
+describe('boot ROM hand-over state (Gambatte setPostBiosState)', () => {
+    // Gambatte: spu.cycleCounter 0x1E00 / 0x2400 (frame sequencer position 1 / 2), ch1 duty pos 6 / 3
+    // with the next step 74 / 138 ticks ahead. Position p means this core's step p - 1 runs next.
+    for (const [name, cgb, fsStep, pos, cycles] of [['CGB', true, 0, 6, 148], ['DMG', false, 1, 3, 276]]) {
+        test(`${name}: frame sequencer step ${fsStep}, ch1 at duty position ${pos} for ${cycles} cycles`, () => {
+            const apu = new APU();
+            apu.cgbMode = cgb;
+            apu.reset();
+            assert.equal(apu.fsStep, fsStep);
+            assert.equal(apu.ch1.enabled, true);
+            assert.equal(apu.ch1.dutyPos, pos);
+            assert.equal(apu.ch1.gPos, pos);
+            assert.equal(apu.ch1.gNext - apu.gCount, cycles / 2);
+            apu.step(cycles - 2);
+            assert.equal(apu.ch1.dutyPos, pos);
+            apu.step(2);
+            assert.equal(apu.ch1.dutyPos, (pos + 1) & 7);
+            apu.step(252); // then one step per period, (2048 - 0x7C1) * 4 cycles
+            assert.equal(apu.ch1.dutyPos, (pos + 2) & 7);
+        });
+    }
+});
+
 describe('extra length clocking (NRx4)', () => {
     test('enabling length when the next step does not clock length clocks it once', () => {
         const apu = powerOn();
@@ -1416,5 +1439,108 @@ describe('Gambatte PSG clock for pulse retriggers (APU.pulseNearStep)', () => {
         b.load(apu.save());
         assert.deepEqual([b.gcc, b.gLast, b.gCount, b.ch1.gNext, b.ch1.gPos, b.ch1.gPeriod],
             [apu.gcc, apu.gLast, apu.gCount, apu.ch1.gNext, apu.ch1.gPos, apu.ch1.gPeriod]);
+    });
+});
+describe('AGB model (Game Boy Advance in GBC mode)', async () => {
+    const { MODEL_AGB, MODEL_CGB_E, MODEL_DMG } = await import('../js/apu.js');
+    // CGB hardware whose CPU is switched to the AGB (cpu.gbaMode), as the MMU / IO wiring presents it to the APU
+    const agbApu = (gbaMode = true) => {
+        const apu = new APU();
+        apu.mmu = { cgbHardware: true, ioHandler: { cpu: { gbaMode }, doubleSpeed: false } };
+        apu.reset();
+        apu.writeByte(0xFF26, 0x80);
+        return apu;
+    };
+    // channel 3 playing a slow wave (freq 0) with the given wave RAM
+    const playWave = (apu) => {
+        for (let i = 0; i < 16; i++) apu.writeByte(0xFF30 + i, 0x10 * i + i);
+        apu.writeByte(0xFF1A, 0x80);
+        apu.writeByte(0xFF1C, 0x20);
+        apu.writeByte(0xFF1D, 0x00);
+        apu.writeByte(0xFF1E, 0x80);
+        apu.step(64);
+    };
+
+    test('the model number: cgbRevision AGB or cpu.gbaMode on CGB hardware, above CGB-E (SameBoy order)', () => {
+        assert.ok(MODEL_AGB > MODEL_CGB_E);
+        assert.equal(agbApu().model, MODEL_AGB);
+        assert.equal(agbApu(false).model, MODEL_CGB_E);
+        const a = new APU(); a.cgbMode = true; a.cgbRevision = 'AGB';
+        assert.equal(a.model, MODEL_AGB);
+        const d = new APU(); d.cgbMode = false; d.mmu = { ioHandler: { cpu: { gbaMode: true } } };
+        assert.equal(d.model, MODEL_DMG, 'gbaMode means nothing without CGB hardware');
+    });
+
+    test('wave RAM is inaccessible while channel 3 plays: reads FF, writes ignored (SameBoy, Pan Docs)', () => {
+        const agb = agbApu(), cgb = agbApu(false);
+        playWave(agb); playWave(cgb);
+        assert.equal(agb.ch3.enabled, true);
+        const i = cgb.ch3.pos >> 1;
+        assert.equal(cgb.readByte(0xFF3F), cgb.ch3.waveRam[i], 'CGB: the byte being played');
+        assert.equal(agb.readByte(0xFF30), 0xFF);
+        agb.writeByte(0xFF35, 0x00);
+        assert.deepEqual(Array.from(agb.ch3.waveRam), Array.from({ length: 16 }, (_, k) => 0x11 * k));
+        agb.writeByte(0xFF1A, 0x00); // channel off: normal access again
+        assert.equal(agb.readByte(0xFF35), 0x55);
+    });
+
+    test('NRx4 frequency change: the CGB-C / AGB variant (SameBoy "On an AGB, as well as on CGB C and earlier")', () => {
+        const a = new APU(); a.cgbMode = true;
+        for (const [rev, old] of [['C', true], ['D', false], ['E', false], ['AGB', true]]) { a.cgbRevision = rev; assert.equal(a.oldFreqChange(), old, rev); }
+    });
+
+    test('digital mixer: no DACs, channel 3 inverted with silence 14, pulse / noise biased by their volume', () => {
+        const apu = agbApu();
+        // nothing routed: pulse / noise silence 0, channel 3 silence 14 (7 on this mixer's half scale)
+        assert.equal(apu.agbMix(0, 0, 0, 0, 0), 7);
+        // routed, all silent and inactive: channel 3's inactive sample 0 inverts to 15
+        assert.equal(apu.agbMix(0, 0, 0, 0, 0x0F), 15);
+        assert.equal(apu.agbMix(0, 0, 6, 0, 0x04), 9);
+        apu.writeByte(0xFF12, 0xA0); apu.writeByte(0xFF14, 0x80); // channel 1 on at volume 10
+        assert.equal(apu.agbMix(0, 0, 0, 0, 0x01), 7 + 5, 'bias vol / 2 while active, plus channel 3 silence');
+        assert.equal(apu.agbMix(10, 0, 0, 0, 0x01), 7 + 15);
+        assert.equal(apu.agbMix(10, 0, 0, 0, 0x00), 7, 'unrouted: no bias');
+    });
+
+    test('CGB output is unchanged by the AGB mixer (not used below the AGB)', () => {
+        const run = (gba) => {
+            const apu = agbApu(gba);
+            apu.writeByte(0xFF25, 0xFF); apu.writeByte(0xFF24, 0x77);
+            apu.writeByte(0xFF12, 0xF0); apu.writeByte(0xFF14, 0x87);
+            apu.step(20000);
+            return Array.from(apu.ringBuffer.subarray(0, apu.count * 2));
+        };
+        const plain = new APU(); plain.mmu = { cgbHardware: true }; plain.reset(); plain.writeByte(0xFF26, 0x80);
+        plain.writeByte(0xFF25, 0xFF); plain.writeByte(0xFF24, 0x77); plain.writeByte(0xFF12, 0xF0); plain.writeByte(0xFF14, 0x87);
+        plain.step(20000);
+        assert.deepEqual(run(false), Array.from(plain.ringBuffer.subarray(0, plain.count * 2)));
+        assert.notDeepEqual(run(true), run(false));
+    });
+
+    test('channel 3 stopped by its length counter: sample byte from the countdown (SameBoy GB_apu_div_event)', () => {
+        for (const [ticks, want] of [[1, 0x22], [10, 0x00]]) {
+            const apu = agbApu();
+            playWave(apu);
+            apu.ch3.pos = 3; apu.ch3.timer = ticks * 2; apu.ch3.sampleBuf = 0x77;
+            apu.ch3.lenEnabled = true; apu.ch3.len = 1;
+            apu.fsStep = 0; apu.fsSkip = false;
+            apu.stepFrameSequencer();
+            assert.equal(apu.ch3.enabled, false);
+            assert.equal(apu.ch3.sampleBuf, want, `countdown ${ticks - 1}`);
+        }
+        const cgb = agbApu(false);
+        playWave(cgb);
+        cgb.ch3.pos = 3; cgb.ch3.timer = 2; cgb.ch3.sampleBuf = 0x77; cgb.ch3.lenEnabled = true; cgb.ch3.len = 1;
+        cgb.fsStep = 0; cgb.fsSkip = false;
+        cgb.stepFrameSequencer();
+        assert.equal(cgb.ch3.sampleBuf, 0x77, 'CGB: unchanged');
+    });
+
+    test('post-boot: channel 1 one M-cycle further on (Gambatte initstate (37 - agb) * 2)', () => {
+        assert.equal(agbApu(false).ch1.timer, 148); // 37 * 2 ticks (postBootPsg)
+        const a = new APU();
+        a.mmu = { cgbHardware: true, ioHandler: { cpu: { gbaMode: true } } };
+        a.reset();
+        assert.equal(a.ch1.timer, 144); // 36 * 2 ticks: one M-cycle nearer
     });
 });

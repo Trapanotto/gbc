@@ -62,8 +62,9 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  * @param {string} romPath
  * @param {object} opts
  * @param {number} [opts.maxFrames] give up after this many frames (status 'timeout')
- * @param {'auto'|'dmg'|'cgb'} [opts.model] 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode;
- *   'cgb' = CGB hardware (DMG-header carts run in compatibility mode).
+ * @param {'auto'|'dmg'|'cgb'|'sgb'|'sgb2'} [opts.model] 'auto' (default) lets the ROM header pick DMG/CGB; 'dmg' forces DMG mode;
+ *   'cgb' = CGB hardware (DMG-header carts run in compatibility mode); 'sgb' / 'sgb2' = the Super Game Boy / Super Game Boy 2
+ *   (mmu.sgbModel: a DMG-class machine with the SGB boot ROM's hand-over state, the cartridge never enters CGB mode).
  * @param {boolean} [opts.stopOnLdBB] stop at the first LD B,B (opcode 0x40) breakpoint: status 'pass' when the
  *   registers hold the Fibonacci numbers, 'fail' otherwise (screenshot tests judge `frame` themselves).
  *   Disables the Blargg / Mooneye heuristics.
@@ -79,8 +80,9 @@ const hex2 = (v) => v.toString(16).padStart(2, '0');
  *   in IO.setButton: a b select start right left up down), applied when that frame begins.
  * @param {'wall'|'emulated'} [opts.clock] MBC3 RTC clock source: 'wall' (default, Date.now) or 'emulated'
  *   (derived from the emulated cycle count, deterministic).
- * @param {'C'|'D'|'E'} [opts.cgbRevision] CPU-CGB revision: 'D' (default; PPU D, APU at its default E), 'C' (PPU and
- *   APU revision C) or 'E' (PPU D, APU E). opts.apuRevision ('C'|'D'|'E') overrides the APU revision alone.
+ * @param {'C'|'D'|'E'|'AGB'} [opts.cgbRevision] CPU-CGB revision: 'D' (default; PPU D, APU at its default E), 'C' (PPU and
+ *   APU revision C), 'E' (PPU D, APU E) or 'AGB' (Game Boy Advance: cpu.gbaMode, PPU D, APU AGB; model 'auto' -> 'cgb').
+ *   opts.apuRevision ('C'|'D'|'E') overrides the APU revision alone.
  * @param {Uint8Array} [opts.bootRom] run through this boot ROM (256 bytes DMG, 2304 bytes CGB): the machine cold-starts
  *   at PC=0 in power-on state (mmu.startBoot). Without it the post-boot register state is set directly.
  * @param {boolean} [opts.gba] CGB hardware as a Game Boy Advance (cpu.gbaMode); implied for Mooneye '-A' ROMs, which
@@ -109,12 +111,14 @@ export async function runRom(romPath, {
         mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
         cpu.attachBus({ ppu, apu, io }); // the CPU advances PPU/APU/timers/DMA itself
         // Mooneye '-A' ROMs (boot_regs-A, boot_div-A, ...) target the AGB: CGB hardware with cpu.gbaMode
-        const agbRom = /-A\.gbc?$/.test(romPath);
+        // cgbRevision 'AGB' selects the same AGB model (cpu.gbaMode, which the APU / MMU / PPU follow).
+        const agbRom = /-A\.gbc?$/.test(romPath) || cgbRevision === 'AGB';
         if (agbRom && model === 'auto') model = 'cgb';
         if ('gbaMode' in cpu) cpu.gbaMode = gba !== undefined ? !!gba : agbRom;
         if (bootRom) { const r = mmu.loadBootRom(bootRom); if (!r.ok) throw new Error(r.reason); }
         const image = new Uint8Array(readFileSync(romPath));
         if (patch) for (const [off, v] of patch) image[off] = v;
+        if (model === 'sgb' || model === 'sgb2') mmu.sgbModel = model;
         mmu.loadRom(image);
         if (model === 'dmg') mmu.cgbMode = mmu.cgbHardware = false;
         // 'cgb': CGB hardware; a DMG-header cart then runs in compatibility mode (cgbMode stays false).
@@ -123,6 +127,7 @@ export async function runRom(romPath, {
         cpu.reset(mmu.cgbHardware, mmu.cgbMode, cold); ppu.reset(cold, true); apu.reset(cold); io.reset(cold);
         // 'C' / 'D' select the PPU revision; the APU models C, D and E separately (its default is E). 'D' (the default)
         // keeps the APU default, 'C' and 'E' set it explicitly ('E' = PPU revision D, which also covers CGB E).
+        // 'AGB': PPU revision D (no AGB-specific PPU timing in SameBoy), APU model AGB.
         ppu.cgbRevision = cgbRevision === 'C' ? 'C' : 'D';
         if ('cgbRevision' in apu && (apuRevision || cgbRevision !== 'D')) apu.cgbRevision = apuRevision || cgbRevision;
         // ROM_ACCURACY=fast runs the whole suite with the fast line renderer (both must pass)
@@ -239,6 +244,7 @@ export async function runRom(romPath, {
 // A case is a plain (structured-cloneable) object { key, file, opts, ... } plus at most one verdict rule:
 //   ref + refMap?   the final frame must equal this reference PNG (tests/screenshot.mjs colour convention)
 //   gref            the final frame must equal this Gambatte reference PNG (Gambatte colour formulae, top 5 bits)
+//                   (grefInvert: its complement, see compareFrameGambatte)
 //   hex             Gambatte "_out<hex>": the top-left 8x8 tiles must show this hex string
 //   audio           Gambatte "_outaudio0/1": 0 = APU output constant during the last frame, 1 = not constant
 // and otherwise the runRom verdict (Fibonacci registers / Blargg protocol / GBMicrotest FF82) decides.
@@ -252,7 +258,7 @@ export async function runCase(c) {
         if (diff === 0) done('pass', `${where}screenshot matches`);
         else done(r.status === 'timeout' ? 'timeout' : 'fail', `${where}${diff} of ${total} pixels differ from ${path.basename(c.ref)}`);
     } else if (c.gref && r.frame) {
-        const { diff, total } = compareFrameGambatte(r.frame, r.cgbMode, c.gref);
+        const { diff, total } = compareFrameGambatte(r.frame, r.cgbMode, c.gref, !!c.grefInvert);
         done(diff === 0 ? 'pass' : 'fail', diff === 0 ? 'screenshot matches' : `${diff} of ${total} pixels differ from ${path.basename(c.gref)}`);
     } else if (c.hex !== undefined && r.frame) {
         const ok = frameShowsHex(r.frame, c.hex);

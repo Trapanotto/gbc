@@ -101,9 +101,11 @@ export function frameShowsHex(frame, text) {
  * Compare a frame with a Gambatte reference PNG. CGB-mode frames are converted with Gambatte's colour
  * formulae (R'=(13R+2G+B)/2, G'=(3G+B)*2, B'=(3R+2G+11B)/2 on 5-bit channels); DMG / compatibility frames
  * are the grey shades 0xFF/0xAA/0x55/0x00, which the references use as well.
+ * @param {boolean} [invert] compare with the reference's complement (each channel 255 - x): for references of a ROM build
+ *   whose palette writes were the complements of the current build's (see the 'gambatte (agb)' group in roms.test.mjs)
  * @returns {{diff:number,total:number}}
  */
-export function compareFrameGambatte(frame, cgbMode, refPath) {
+export function compareFrameGambatte(frame, cgbMode, refPath, invert = false) {
     const ref = loadRef(refPath);
     const total = 160 * 144;
     if (ref.width !== 160 || ref.height !== 144) return { diff: total, total };
@@ -116,7 +118,8 @@ export function compareFrameGambatte(frame, cgbMode, refPath) {
             if (R < 0 || G < 0 || B < 0) { diff++; continue; }
             r = (R * 13 + G * 2 + B) >> 1; g = (G * 3 + B) << 1; b = (R * 3 + G * 2 + B * 11) >> 1;
         }
-        if (((r ^ ref.data[o]) | (g ^ ref.data[o + 1]) | (b ^ ref.data[o + 2])) & 0xF8) diff++;
+        const x = invert ? 0xFF : 0;
+        if (((r ^ ref.data[o] ^ x) | (g ^ ref.data[o + 1] ^ x) | (b ^ ref.data[o + 2] ^ x)) & 0xF8) diff++;
     }
     return { diff, total };
 }

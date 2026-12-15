@@ -142,8 +142,9 @@ export class CPU {
         // cc += 4 while still halted). Gambatte oamdma_late_halt_stat_1, oamdmasrc80_halt_*irq_read8000.
         this.dmaFrozen = false;
 
-        // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
-        // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
+        // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode - the AGB model's switch.
+        // Here: the boot ROM's register hand-over (see reset()); IO: DIV one M-cycle on; PPU: the boot phase;
+        // APU (model MODEL_AGB): mixer, wave RAM, NRx4; MMU: no infrared port. CGB-E otherwise (SameBoy).
         // A hardware property like ppu.cgbRevision: kept across reset(), saved in states.
         this.gbaMode = false;
     }
@@ -225,6 +226,13 @@ export class CPU {
             this.b = agb ? 0x01 : 0x00; this.c = 0x00;
             this.d = 0xFF; this.e = 0x56;
             this.h = 0x00; this.l = 0x0D;
+        } else if (mmu.sgbModel) {
+            // Super Game Boy (Pan Docs "Power Up Sequence"): A = $01 (SGB) / $FF (SGB2), F = 0, BC = $0014, DE = 0, HL = $C060
+            this.a = mmu.sgbModel === 'sgb2' ? 0xFF : 0x01;
+            this.f = 0x00;
+            this.b = 0x00; this.c = 0x14;
+            this.d = 0x00; this.e = 0x00;
+            this.h = 0xC0; this.l = 0x60;
         } else {
             this.a = 0x01;
             this.f = 0xB0;
@@ -525,7 +533,7 @@ export class CPU {
         if (this.special & S_HALTED) {
             if (this.hdmaLatch) this.latchHdma();
             if (pending === 0) {
-                this.dmaFrozen = true; // OAM DMA pauses (see dmaFrozen)
+                this.freezeDma(); // OAM DMA pauses (see dmaFrozen)
                 this.justHalted = this.justHalted === 2 ? 1 : 0;
                 this.pend += 4;
                 return this.endStep();
@@ -585,12 +593,24 @@ export class CPU {
         return this.endStep();
     }
 
+    // OAM DMA pauses for HALT (see dmaFrozen). At the first halted step a DMA whose end step is pending
+    // (byte 159 copied, dmaIndex 160: the release M-cycle still to come) completes it first: Gambatte
+    // Memory::halt runs updateOamDma(cc + 4) - which reaches pos 160 -> endOamDma there - before
+    // intreq_.halt() freezes the DMA. Only that step: a DMA with bytes left stays frozen where it is
+    // (stepping every DMA one more M-cycle here breaks oamdmasrc80_halt_*_read8000 and
+    // hdma_transition_oamdma_2). Gambatte oamdma_late_halt_stat_2 (DMG and CGB).
+    freezeDma() {
+        const mmu = this.mmu;
+        if (!this.dmaFrozen && this.bus !== null && mmu.dmaActive && mmu.dmaIndex === 160) mmu.stepOamDma(1);
+        this.dmaFrozen = true;
+    }
+
     // Fast-forward `cycles` T-cycles (a positive multiple of 4) while halted.
     // Equivalent to cycles/4 halted step() calls in which no interrupt became
     // pending; the caller guarantees that (see IO.cyclesUntilNextIrq()).
     idle(cycles) {
         if (this.hdmaLatch) this.latchHdma();
-        this.dmaFrozen = true;
+        this.freezeDma();
         this.justHalted = this.justHalted === 2 && cycles === 4 ? 1 : 0; // as the halted steps would leave it
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
@@ -1427,6 +1447,7 @@ export class CPU {
             locked: this.locked,
             justHalted: this.justHalted,
             dmaFrozen: this.dmaFrozen,
+            hdmaLatch: this.hdmaLatch, // HALT's HBlank DMA latch still to come (see latchHdma)
             prefetchOp: (this.special & S_PREFETCH) !== 0 ? this.prefetchOp : -1,
             gbaMode: this.gbaMode
         };
@@ -1453,6 +1474,8 @@ export class CPU {
         const jh = data.justHalted; // absent in older states: 0; a boolean in older states (true = 2)
         this.justHalted = typeof jh === 'number' ? Math.min(2, Math.max(0, jh | 0)) : (jh ? 2 : 0);
         this.dmaFrozen = !!data.dmaFrozen && this.halted;
+        // HALT's HBlank DMA latch still to come; absent in older states: none (as before)
+        this.hdmaLatch = !!data.hdmaLatch && this.halted;
         const pf = data.prefetchOp; // absent in older states: none
         if (typeof pf === 'number' && pf >= 0) { this.prefetchOp = pf & 0x1FF; this.special |= S_PREFETCH; }
         this.gbaMode = !!data.gbaMode; // absent in older states: CGB

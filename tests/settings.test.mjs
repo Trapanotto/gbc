@@ -118,3 +118,14 @@ test('Settings: PPU accuracy, SGB default border, rumble and GBA mode have valid
     const bad = new Settings({ getItem: () => JSON.stringify({ ppuAccuracy: 'turbo', sgbDefaultBorder: 7, rumble: 'no', gbaMode: 1 }), setItem() {} });
     assert.deepEqual([bad.get('ppuAccuracy'), bad.get('sgbDefaultBorder'), bad.get('rumble'), bad.get('gbaMode')], ['accurate', 'off', true, false]);
 });
+
+test('Settings: the console (sgbModel) is validated', async () => {
+    const { Settings, DEFAULT_SETTINGS, SGB_MODELS } = await import('../js/settings.js');
+    assert.equal(DEFAULT_SETTINGS.sgbModel, '');
+    assert.deepEqual(SGB_MODELS, ['', 'sgb', 'sgb2']);
+    let saved = null;
+    const store = { getItem: () => saved, setItem: (k, v) => { saved = v; } };
+    new Settings(store).set('sgbModel', 'sgb2');
+    assert.equal(new Settings(store).get('sgbModel'), 'sgb2');
+    assert.equal(new Settings({ getItem: () => JSON.stringify({ sgbModel: 'snes' }), setItem() {} }).get('sgbModel'), '');
+});

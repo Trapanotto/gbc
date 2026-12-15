@@ -888,6 +888,27 @@ test('T-cycles: OAM DMA pauses in HALT up to the dispatch or fetch after the wak
     }
 });
 
+test('HALT with the OAM DMA end step pending: completed at the first halted step, other DMAs stay frozen', () => {
+    // Gambatte Memory::halt: updateOamDma(cc + 4) runs pos 160 -> endOamDma before intreq_.halt() freezes
+    // the DMA (oamdma_late_halt_stat_2). Byte 159 copied (dmaIndex 160): released; bytes left: unchanged.
+    for (const [index, viaIdle, active, left] of [[160, false, false, 160], [160, true, false, 160], [150, false, true, 150], [150, true, true, 150]]) {
+        const { cpu, mmu } = mk([0x76, 0x00, 0x00]); // HALT; NOP (IME=0, nothing enabled)
+        mmu.stepOamDma = (n) => {
+            for (; n > 0 && mmu.dmaActive; n--) { if (mmu.dmaIndex < 160) mmu.dmaIndex++; else mmu.dmaActive = false; }
+        };
+        mmu.stepDma = mmu.stepOamDma;
+        mmu.dmaConflictRead = (a) => mmu.readByte(a);
+        cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {}, ackIrq() {} } });
+        cpu.step();                          // HALT (no DMA yet)
+        assert.equal(cpu.halted, true);
+        Object.assign(mmu, { dmaState: 1, dmaStart: 0, dmaActive: true, dmaIndex: index, hdmaRun: false, hdmaStall: 0 });
+        if (viaIdle) cpu.idle(12); else for (let i = 0; i < 3; i++) cpu.step();
+        assert.equal(cpu.halted, true);
+        assert.equal(mmu.dmaActive, active, `dmaIndex ${index}${viaIdle ? ' (idle)' : ''}`);
+        assert.equal(mmu.dmaIndex, left);
+    }
+});
+
 test('DMG HALT: a request in the first halted M-cycle after the decision wakes with the extra M-cycle', () => {
     // Gambatte HALT: cc += 4 + 4 * !isCgb(); SameBoy just_halted samples before the step as on CGB.
     // STAT here has no wake M-cycle otherwise (no PPU timing). idle(4) leaves the same phase.
@@ -958,6 +979,23 @@ test('reset(): DMG, CGB-mode cart and DMG cart on CGB hardware', () => {
     assert.deepEqual([cpu.a, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0xFF, 0x56, 0x00, 0x0D]);
     cpu.reset(true, false);
     assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0x11, 0x80, 0, 0, 0x00, 0x08, 0x00, 0x7C]);
+    console.log = log;
+});
+
+test('sgbModel: the SGB / SGB2 boot ROM hand-over (Pan Docs: A $01 / $FF, F 0, BC $0014, DE 0, HL $C060)', () => {
+    const log = console.log; console.log = () => {};
+    const { cpu, mmu } = mk();
+    assert.equal(mmu.sgbModel, undefined, 'a bare bus has no model: DMG values');
+    cpu.reset(false);
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0x01, 0xB0, 0x00, 0x13, 0x00, 0xD8, 0x01, 0x4D]);
+    mmu.sgbModel = 'sgb';
+    cpu.reset(false);
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l, cpu.sp, cpu.pc], [0x01, 0x00, 0x00, 0x14, 0x00, 0x00, 0xC0, 0x60, 0xFFFE, 0x0100]);
+    mmu.sgbModel = 'sgb2';
+    cpu.reset(false);
+    assert.deepEqual([cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l], [0xFF, 0x00, 0x00, 0x14, 0x00, 0x00, 0xC0, 0x60]);
+    cpu.reset(true, true); // CGB hardware is not an SGB: the model only applies to DMG-class hardware
+    assert.equal(cpu.a, 0x11);
     console.log = log;
 });
 

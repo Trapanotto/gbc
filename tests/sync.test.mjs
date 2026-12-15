@@ -141,26 +141,32 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
         ppu.lcdc = lcdc;
         return ppu.writePhase(addr, val) - ppu.writePhase0(addr, val);
     };
+    const w = (cgb, ds, addr, val) => {
+        const mmu = new MMU();
+        mmu.cgbHardware = cgb;
+        mmu.ioHandler = { doubleSpeed: ds };
+        const ppu = new PPU(mmu);
+        ppu.lcdc = 0x91;
+        return ppu.writePhase(addr, val);
+    };
     // writePhase = the table + PIPE_WP (1 T-cycle, 2 in double speed; FITTED, see ppu.js) for
-    // the registers the pixel pipeline reads; not for STAT, LY, LYC, WY and the LCD enable bit,
-    // nor for SCY in CGB double speed (FITTED exception, see ppu.js)
+    // the registers the pixel pipeline reads; not for STAT, LY, LYC, WY and the LCD enable bit
     for (const ds of [false, true]) for (const cgb of [false, true]) {
         if (ds && !cgb) continue;
-        for (const a of [0xFF43, 0xFF47, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
-        assert.equal(q(cgb, ds, 0xFF42, 1), ds ? 0 : 1);
-        assert.equal(q(cgb, ds, 0xFF40, 0x95), ds ? 0 : 1); // OBJ size alone
+        for (const a of [0xFF47, 0xFF4B, 0xFF69]) assert.equal(q(cgb, ds, a, 1), ds ? 2 : 1);
+        assert.equal(q(cgb, ds, 0xFF40, 0x95), ds ? 2 : 1); // OBJ size alone
         assert.equal(q(cgb, ds, 0xFF40, 0x93), ds ? 2 : 1);
+        // SCX, SCY: Gambatte scxChange / scyChange (cc + 2 * cgb) less SCROLL_LEAD (1 dot)
+        for (const a of [0xFF42, 0xFF43]) assert.equal(w(cgb, ds, a, 1), ds ? 0 : (cgb ? 1 : -1));
         for (const a of [0xFF41, 0xFF44, 0xFF45, 0xFF4A]) assert.equal(q(cgb, ds, a, 1), 0);
         assert.equal(q(cgb, ds, 0xFF40, 0x11), 0);
     }
     // DMG: LCDC -2 (but LCD on/off at the M-cycle end; BG_EN / OBJ_EN changes: two steps, the
-    // second at -1), SCX -2, SCY -2 (fitted, see ppu.js), palettes -2, STAT two steps (both at 0, see PPU.prePhase)
+    // second at -1), palettes -2, STAT two steps (both at 0, see PPU.prePhase); SCX / SCY above
     assert.equal(p(false, false, 'D', 0xFF40, 0x99), -2);
     assert.equal(p(false, false, 'D', 0xFF40, 0x93), -1);
     assert.equal(p(false, false, 'D', 0xFF40, 0x90), -1);
     assert.equal(p(false, false, 'D', 0xFF40, 0x11), 0);
-    assert.equal(p(false, false, 'D', 0xFF43, 1), -2);
-    assert.equal(p(false, false, 'D', 0xFF42, 1), -2);
     for (const a of [0xFF47, 0xFF48, 0xFF49]) assert.equal(p(false, false, 'D', a, 1), -2);
     for (const a of [0xFF45, 0xFF4A, 0xFF4B]) assert.equal(p(false, false, 'D', a, 1), 0);
     assert.equal(p(false, false, 'D', 0xFF41, 0), 0);
@@ -169,11 +175,10 @@ test('PPU.writePhase: SameBoy conflict-map phases per model and speed', () => {
     assert.equal(p(true, false, 'C', 0xFF47, 1), -1);
     assert.equal(p(true, false, 'D', 0xFF4B, 1), 1);
     assert.equal(p(true, false, 'D', 0xFF45, 1), 1);
-    for (const a of [0xFF40, 0xFF42, 0xFF43, 0xFF4A, 0xFF69, 0xFF6B]) assert.equal(p(true, false, 'D', a, 0x93), 0);
-    // CGB double speed: LCDC -2 unless BG_EN / LCD enable change, SCX -2, the rest 0
+    for (const a of [0xFF40, 0xFF4A, 0xFF69, 0xFF6B]) assert.equal(p(true, false, 'D', a, 0x93), 0);
+    // CGB double speed: LCDC -2 unless BG_EN / LCD enable change, the rest 0
     assert.equal(p(true, true, 'D', 0xFF40, 0x93), -2);
     assert.equal(p(true, true, 'D', 0xFF40, 0x90), 0);
-    assert.equal(p(true, true, 'D', 0xFF43, 1), -2);
     for (const a of [0xFF45, 0xFF47, 0xFF4B]) assert.equal(p(true, true, 'D', a, 1), 0);
 });
 
@@ -266,6 +271,26 @@ test('gbaMode: mooneye misc/boot_regs-A passes on CGB hardware with cpu.gbaMode,
     });
     assert.equal(run(true), '3,5,8,13,21,34');
     assert.notEqual(run(false), '3,5,8,13,21,34');
+});
+
+test('AGB hand-over: DIV, PPU and APU channel 1 one M-cycle further on than on the CGB (Gambatte initstate agb)', () => {
+    const boot = (gba) => quiet(() => {
+        const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+        const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+        mmu.verbose = false;
+        mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu, apu, io });
+        mmu.loadRom(romWith([0x18, 0xFE], true));
+        cpu.gbaMode = gba;
+        cpu.reset(true, true); ppu.reset(false, true); apu.reset(); io.reset();
+        return { dot: ppu.ly * 456 + ppu.cycles, div: io.divCounter, ch1: apu.ch1.timer, b: cpu.b, agbApu: apu.model };
+    });
+    const c = boot(false), a = boot(true);
+    assert.equal(a.dot - c.dot, 4, 'PPU: videoCycles + agb * 4');
+    assert.equal(a.div - c.div, 4, 'DIV: cycleCounter + agb * 4');
+    assert.equal(c.ch1 - a.ch1, 4, 'APU ch1: next duty step (37 - agb) * 2 ticks');
+    assert.deepEqual([c.b, a.b], [0, 1]);
+    assert.ok(a.agbApu > c.agbApu, 'the APU follows cpu.gbaMode');
 });
 
 test('IF write: the CPU write lands one T-cycle after the M-cycle edge (PPU one T-cycle ahead)', () => {

@@ -1,6 +1,7 @@
 // Joypad (FF00), serial port (FF01/FF02), timer (FF04-FF07), gamepad polling
 // and CGB speed switch (FF4D).
 import { Bindings, BUTTON_ACTIONS, keyToken } from './settings.js';
+import { sgbBootDiv } from './sgb.js';
 
 // TIMA is clocked by the falling edge of one bit of the internal 16-bit
 // divider counter, selected by TAC bits 0-1 (00: 4096 Hz, 01: 262144 Hz,
@@ -310,8 +311,8 @@ export class IO {
         }
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
-        this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
-        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) + this.agbBootExtra() : DMG_BOOT_DIV;
+        this.joypadState = this.cgbHardware || this.mmu.sgbModel ? 0xFF : 0xCF; // CGB / SGB boot ROM leaves no group selected
+        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) + this.agbBootExtra() : this.mmu.sgbModel ? sgbBootDiv(this.mmu.rom) : DMG_BOOT_DIV;
         this.serialClock = (this.divCounter & 0x100) !== 0; // flipped at each bit-7 fall since power-on, nothing else touched it
         if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;

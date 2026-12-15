@@ -33,13 +33,25 @@ test('colour LUT: cgb / gba keep black and white, mix the channels, stay monoton
         assert.deepEqual(unpack(lut[0]), [0, 0, 0, 255], mode + ' black');
         assert.deepEqual(unpack(lut[0x7FFF]), [255, 255, 255, 255], mode + ' white');
         const red = unpack(lut[c555(31, 0, 0)]);
-        assert.ok(red[0] > 150 && red[0] < 255 && red[2] > 0, mode + ' pure red is desaturated: ' + red);
+        if (mode === 'cgb') assert.ok(red[0] > 150 && red[0] < 255 && red[2] > 0, mode + ' pure red is desaturated: ' + red);
         let prev = -1;
         for (let i = 0; i < 32; i++) { const y = unpack(lut[c555(i, i, i)])[0]; assert.ok(y >= prev, mode + ' grey ramp'); prev = y; }
     }
     // the CGB LCD formula changes mid colours visibly compared to raw
     assert.notDeepEqual(unpack(colorLut('cgb')[c555(0, 20, 0)]), unpack(colorLut('raw')[c555(0, 20, 0)]));
     assert.notDeepEqual(unpack(colorLut('gba')[c555(16, 8, 4)]), unpack(colorLut('cgb')[c555(16, 8, 4)]));
+});
+
+test('colour LUT: gba = SameBoy AGB conversion (AGB channel curve, green mixed 5:1 with blue at gamma 1.6)', () => {
+    const lut = colorLut('gba');
+    // scale_channel_with_curve_agb: 16 -> 112, 1 -> 3, 31 -> 255; red and blue pass through the curve alone
+    assert.deepEqual(unpack(lut[c555(16, 0, 0)]), [112, 0, 0, 255]);
+    assert.deepEqual(unpack(lut[c555(0, 0, 1)]), [0, 1, 3, 255], 'blue 3 leaks into green: (3^1.6 / 6)^(1/1.6) = 1');
+    assert.deepEqual(unpack(lut[c555(31, 0, 0)]), [255, 0, 0, 255], 'pure red stays pure');
+    // green 16 with blue 0: ((112/255)^1.6 * 5 / 6)^(1/1.6) * 255 = 100; green 0 with blue 31: (1/6)^(1/1.6) * 255 = 83
+    assert.deepEqual(unpack(lut[c555(0, 16, 0)]), [0, 100, 0, 255]);
+    assert.deepEqual(unpack(lut[c555(0, 0, 31)]), [0, 83, 255, 255]);
+    assert.deepEqual(unpack(lut[c555(16, 16, 16)]), [112, 112, 112, 255], 'g == b: no mixing');
 });
 
 test('PPU: raw colours by default; setColorCorrection rebuilds the CGB palette caches', () => {

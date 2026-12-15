@@ -213,13 +213,15 @@ const DEFAULT_SETTINGS = {
     // ---- end SGB / colour ----
     ppuAccuracy: 'accurate',  // 'accurate' (dot-exact PPU) | 'fast' (see ppu.accuracy)
     sgbDefaultBorder: 'off',  // 'off' | 'sgb-games' | 'always' (see sgb.setDefaultBorder)
+    sgbModel: '',             // console for DMG cartridges: '' (a Game Boy / Color, by the cartridge) | 'sgb' | 'sgb2' (mmu.sgbModel; read when a game is loaded and at reset)
     rumble: true,             // vibrate the gamepad / phone for rumble cartridges
-    gbaMode: false,           // CGB games see the register hand-over of a Game Boy Advance (cpu.gbaMode)
+    gbaMode: false,           // CGB hardware is a Game Boy Advance: the AGB model (cpu.gbaMode; hand-over at the next reset)
     bindings: null,
 };
 
 const PPU_ACCURACY_MODES = ['accurate', 'fast'];
 const SGB_DEFAULT_BORDER_MODES = ['off', 'sgb-games', 'always'];
+const SGB_MODELS = ['', 'sgb', 'sgb2'];
 
 // ---- SGB / colour: DMG palettes (shade 0 = lightest .. 3 = darkest), set via ppu.setDmgColors ----
 const DMG_PALETTES = {
@@ -259,6 +261,7 @@ class Settings {
             if (Object.prototype.hasOwnProperty.call(DMG_PALETTES, data.dmgPalette)) v.dmgPalette = data.dmgPalette;
             if (PPU_ACCURACY_MODES.includes(data.ppuAccuracy)) v.ppuAccuracy = data.ppuAccuracy;
             if (SGB_DEFAULT_BORDER_MODES.includes(data.sgbDefaultBorder)) v.sgbDefaultBorder = data.sgbDefaultBorder;
+            if (SGB_MODELS.includes(data.sgbModel)) v.sgbModel = data.sgbModel;
             for (const k of ['rumble', 'gbaMode']) if (typeof data[k] === 'boolean') v[k] = data[k];
         }
         this.values = v;
@@ -290,7 +293,7 @@ class Settings {
     }
 }
 
-return { BUTTON_ACTIONS, EXTRA_ACTIONS, ACTIONS, PAD_ACTIONS, DEFAULT_KEYS, DEFAULT_PAD, ACTION_LABELS, keyToken, keyLabel, padLabel, Bindings, SETTINGS_KEY, DEFAULT_SETTINGS, PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES, DMG_PALETTES, COLOR_CORRECTION_LABELS, Settings };
+return { BUTTON_ACTIONS, EXTRA_ACTIONS, ACTIONS, PAD_ACTIONS, DEFAULT_KEYS, DEFAULT_PAD, ACTION_LABELS, keyToken, keyLabel, padLabel, Bindings, SETTINGS_KEY, DEFAULT_SETTINGS, PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES, SGB_MODELS, DMG_PALETTES, COLOR_CORRECTION_LABELS, Settings };
 })();
 
 // ---- js/rewind.js ----
@@ -711,20 +714,30 @@ function pack555(v) {
 // default; tests and the ROM runner rely on it). The others mix the channels like Gambatte
 // (R = 13r+2g+b, G = 3g+b, B = 3r+2g+11b, normalised so white stays 255) and then apply a
 // gamma ratio (LCD gamma / display gamma): 'cgb' is the plain Gambatte CGB LCD look
-// (washed-out, slightly shifted colours), 'gba' a darker, more desaturated approximation of a
-// GBC game on the Game Boy Advance screen. Rows sum to 1: white stays white, black black.
+// (washed-out, slightly shifted colours). Rows sum to 1: white stays white, black black.
+// 'gba': the Game Boy Advance screen as SameBoy converts colours for its AGB model (display.c
+// GB_convert_rgb15, `model > GB_MODEL_CGB_E`, default mode MODERN_BALANCED): every 5-bit channel through
+// the AGB curve (scale_channel_with_curve_agb), then green mixed with blue as ((g^1.6 * 5 + b^1.6) / 6)^(1/1.6)
+// (gamma 1.6 of the modes below REDUCE_CONTRAST; the CGB weights are 3:1).
 const COLOR_CORRECTION_MODES = ['raw', 'cgb', 'gba'];
 const CC_PARAMS = {
     cgb: { gIn: 2.2, gOut: 2.2, m: [13 / 16, 2 / 16, 1 / 16, 0, 12 / 16, 4 / 16, 3 / 16, 2 / 16, 11 / 16] },
-    gba: { gIn: 2.8, gOut: 2.2, m: [0.80, 0.135, 0.065, 0.11, 0.79, 0.10, 0.08, 0.17, 0.75] },
 };
+const AGB_CURVE = [0, 3, 8, 14, 20, 26, 33, 40, 47, 54, 62, 70, 78, 86, 94, 103, 112, 120, 129, 138, 147, 157, 166, 176, 185, 195, 205, 215, 225, 235, 245, 255];
+function agb555(v) {
+    const r = AGB_CURVE[v & 0x1F], g = AGB_CURVE[(v >> 5) & 0x1F], b = AGB_CURVE[(v >> 10) & 0x1F];
+    const mix = (x) => Math.pow(x / 255, 1.6);
+    return pack(r, g === b ? g : Math.round(Math.pow((mix(g) * 5 + mix(b)) / 6, 1 / 1.6) * 255), b);
+}
 const colorLuts = {};
 function colorLut(mode) {
-    if (!CC_PARAMS[mode]) mode = 'raw';
+    if (!CC_PARAMS[mode] && mode !== 'gba') mode = 'raw';
     if (colorLuts[mode]) return colorLuts[mode];
     const lut = new Uint32Array(32768);
     const p = CC_PARAMS[mode];
-    if (!p) {
+    if (mode === 'gba') {
+        for (let v = 0; v < 32768; v++) lut[v] = agb555(v);
+    } else if (!p) {
         for (let v = 0; v < 32768; v++) lut[v] = pack555(v);
     } else {
         const m = p.m, k = p.gIn / p.gOut;
@@ -789,9 +802,15 @@ const M2_LAG = 1;              // STAT mode 2 / LY=LYC of the new line, dots aft
 const SCAN_DMG = 3, SCAN_CGB = 1; // first OAM entry read, dots after L
 const VB_EARLY = 3;            // lines 144-153 begin this many dots before their L
 const VB_CMP_CLR = VB_EARLY;   // lines 144-152: the previous line compares with LYC until here (dots from V, see vbLine)
-// LCD-on line: mode 3 starts this many dots after the write (SameBoy: DMG 79, CGB 78 - no
-// display state 23 on CGB). FITTED on CGB: 78 fails 41 Mealybug CGB ROMs that pass with 79
-// (their LCD-on line-0 timing), unresolved; so both models use the DMG value.
+// LCD-on line: mode 3 starts this many dots after the write, on both models. SameBoy display.c:
+// DMG 79; its CGB skips display state 23 and gives 78. Gambatte has no model difference here:
+// PPU::setLcdc starts the line at the write (lyCounter.reset(0, cc), line 1's mode-2 interrupt
+// at cc + 452 as here, LCD_ON_HB_ADJ) and getStat shows mode 3 once lineCycles >= 77 and
+// !inactivePeriodAfterDisplayEnable(cc + 1), SpriteMapper enableDisplay: lu_ = cc + 80 + 1, the
+// same on the DMG and the CGB (M3Start's cgb dot is inside the line, not in this point). So the
+// CGB takes the DMG's 79 (78 breaks 250 cases: Mealybug ppu 41, gambatte enable_display 24,
+// scx_during_m3 60, ...; 80 breaks 313). Open: Gambatte's STAT point itself is cc + 80, a dot
+// after the SameBoy DMG value used here.
 const LCD_ON_M3 = 79;
 const LCD_ON_HB_ADJ = -2;      // LCD-on line: its HBlank is this much shorter (L(1) = W + 452)
 // WY written: the PPU compares WY with LY at its next check point, every 8 dots on a grid that
@@ -799,17 +818,33 @@ const LCD_ON_HB_ADJ = -2;      // LCD-on line: its HBlank is this much shorter (
 // + 0 on CGB, + 6 in double speed). With L(1) = W + 452 those points are L + WY_GRID_* + 8k.
 const WY_GRID_DMG = 2, WY_GRID_CGB = 4, WY_GRID_2X = 2;
 // WY written in mode 3: the window can start on this line from this many dots after the write
-// (Gambatte LCD::wyChange: the WY = LY comparison uses wy2, a copy of WY updated cc + 2 on the
-// DMG, cc + 6 on the CGB, cc + 5 in double speed where cc counts half dots: 2.5, taken as 3; 2
-// gives the same results). Gambatte window/arg/late_wy_FFto2_ly2_* (WX 0/7/$0F, SCX 0-5) put
-// the threshold at these values on both models; the SameBoy-style check grid does not fit them.
-// FITTED: WY2_2X = 2 (Gambatte's 2.5 dots would round to 3; window/arg/late_wy_FFto2_ly2_ds_1@cgb needs 2).
+// (wyAt; a WY write reaches the PPU at cc, phase 0). Gambatte LCD::wyChange: the WY = LY test
+// of plotPixel uses wy2, a copy of WY made after update(cc + 2) on the DMG and by the oneshot
+// event memevent_oneshot_updatewy2 at cc + 6 - ds on the CGB (LCD::update runs the PPU up to an
+// event's time before the event, so a PPU dot due at that very time still sees the old wy2).
+// First dot that sees the new WY: DMG cc + 3, CGB cc + 7; double speed (cc in half dots, PPU
+// dots every 2 cc) the first dot after cc + 5 half dots, which is cc/2 + 3 dots for either
+// half-dot phase of the write. The window check of the line model (runLine) sees a CGB WY write
+// one dot earlier than Gambatte's plotPixel at xpos = WX: CGB 7 - 1 = 6, double speed 3 - 1 = 2.
+// The DMG takes cc + 2 here plus its window check lag in runLine (wyLag = 1, see runLine), i.e.
+// Gambatte's cc + 3 exactly. Gambatte window/arg/
+// late_wy_FFto2_ly2_* (WX 0/7/$0F, SCX 0-5; WY2_2X 1 or 3 breaks _scx5_ds_2 / _ds_1).
 const WY2_DMG = 2, WY2_CGB = 6, WY2_2X = 2;
-// End-of-line window check (Gambatte M2_LyNon0::f0, weMaster |= window enabled && LY = WY, at
-// its line cycle 450), dots before the next L. FITTED to Gambatte window/late_enable_afterVblank_*
-// (window enabled in line 0's HBlank, WY = 0): enabled at L - 6 it is triggered, at L - 4 not,
-// on both models (double speed: L - 5 / L - 4); the mapping of Gambatte's line cycles onto this
-// timeline is not established.
+// End-of-line window check, dots before the next L: a window enable (LCDC bit 5) that reaches
+// the PPU before this point triggers the window for the next line when LY = WY (winEnableCheck).
+// Gambatte ppu.cpp M2_LyNon0::f0 sets weMaster |= window enabled && LY = WY at line cycle 450
+// (weMasterCheckPriorToLyIncLineCycle), 2 dots before the next line's mode-2 interrupt (line
+// cycle 452 = the next L). PPU::update(cc) runs an event due at t <= cc before the write of cc
+// is applied, so the write counts if it is applied at a cc' < L - 2, where LCD::lcdcChange
+// applies it at cc' = cc on the DMG, cc + 2 on the CGB (setLcdc(data, cc + 2); double speed:
+// 2 cc = 1 dot). Here the write reaches the PPU at cc + the LCDC write phase (writePhase: DMG
+// -2 + PIPE_WP = -1, CGB 0 + PIPE_WP = 1, double speed -2 + 2 * PIPE_WP = 0 T). Before L - 2:
+// DMG cc < L - 2, i.e. here < L - 3; CGB cc + 2 < L - 2, here (cc + 1) < L - 3; double speed
+// cc + 1 dot < L - 2, here (cc) < L - 3. So 3 in all three cases (Gambatte window/
+// late_enable_afterVblank_*: 2 or 4 break 1-2 of them). wyWrite uses the same point for WY
+// written in HBlank: LCD::wyChange applies WY at cc + 1 + cgb, phase 0 here, which gives 3 on
+// the DMG and in double speed as well (window/arg/late_wy_*: 4 breaks 6 of them); CGB single
+// speed would give 4, see the CGB rule in wyWrite.
 const WIN_EOL = 3, WIN_EOL_2X = 3;
 // LY=LYC interrupt, single speed: requested this many dots after the comparison that raises the STAT line
 // (SameBoy state 7 compares at L + 1; Gambatte LycIrq schedules the request at line cycle -2 of the
@@ -836,29 +871,34 @@ const VRAM_OPEN_CGB = 2, VRAM_OPEN_CGB_2X = 1;
 const M2_IRQ_LAG_LY0 = 1;
 const M2_IRQ_LAG_144 = 1;
 const HDMA_AFTER_IRQ = 1;     // HBlank DMA request, dots after the mode-0 request (SameBoy states 22 -> 33: 2 dots after STAT mode 0)
-// Pixel-pipeline write phase: a CPU write to a register the fetcher / pixel mixer reads (all
-// but STAT, LY, LYC, WY (read by the WY checks only) and the LCD enable bit) reaches the line model PIPE_WP T-cycles (x2 in
-// double speed) after the phase of WP_* / prePhase. FITTED: with the timeline anchored on
-// SameBoy's (mode-2 interrupt at L, pixel 0 at L + 94) the line model, calibrated against the
-// old line start, sees writes one dot early; 0 fails 177 ROMs (Mealybug ppu, gambatte
-// bgtiledata/bgtilemap/scy/scx_during_m3). The real fix is one dot in the line model's dot
-// numbering (dot 0 = L + 81 here, SameBoy's fetcher starts at L + 86 with a 6-dot first fetch).
-// Exception, FITTED: in CGB double speed the two registers that only select a tile row - SCY
-// and the OBJ size bit (an LCDC write changing nothing else) - reach the line model at SameBoy's
-// phase itself (cgb_double map: SCY READ_OLD 0, LCDC_CGB_DOUBLE -2) without this correction.
-// With it, all 15 Gambatte scy/scy_during_m3*_ds_* (first and last tile column, writes 2 dots
-// apart) and the 7 sprites/late_sizechange*_ds_1 are one double-speed M-cycle late (half the
-// correction passes them as well). Everything else (SCX, LCDC map / tile data / window bits, WX,
-// palettes) needs the full correction in double speed too (bgtiledata, bgtilemap, scx_during_m3,
-// window, cgbpal_m3 fail without it).
+// Pixel-pipeline write phase: a CPU write to a register the fetcher / pixel mixer reads (LCDC
+// bits other than the LCD enable, palettes, WX; SCX/SCY see SCROLL_LEAD) reaches the line model
+// PIPE_WP dots (2 T-cycles in double speed) after the phase of WP_* / prePhase (SameBoy's
+// conflict maps). FITTED: 0 fails 253 cases (Mealybug ppu, gambatte bgtiledata/bgtilemap/
+// scx_during_m3/scy/window/dmgpalette_during_m3, AGE m3-bg-*). Measured against Gambatte instead
+// of SameBoy the same writes are uniform: SCX, SCY and the LCDC fetcher bits (maps, tile data,
+// window enable) reach the line model one dot before Gambatte's LCD applies them on the DMG,
+// the CGB and in double speed alike (DMG LCDC -2 + 1 = -1 vs lcdcChange at cc; CGB 0 + 1 vs
+// cc + 2; double speed -2 T + 2 T = 0 vs cc + 2 cc = 1 dot), i.e. the line model fetches one dot
+// ahead of Gambatte's tile reads (see SCROLL_LEAD); WX, read by the window check rather than the
+// fetcher, lands at Gambatte's own wxChange point (DMG 0 + 1 vs cc + 1, CGB 1 + 1 vs cc + 2,
+// double speed 0 + 2 T vs cc + 2 cc). A derivation needs the dot of Gambatte's tile reads
+// (Tile::f0..f5, doFullTiles) on this timeline; with that, PIPE_WP and SCROLL_LEAD would follow.
 const PIPE_WP = 1;
+// SCX and SCY: a write reaches the line model SCROLL_LEAD dots before Gambatte's LCD::scxChange /
+// scyChange apply it (update(cc + 2 * cgb): DMG cc, CGB cc + 2 cc = 2 dots single speed, 1 dot
+// double speed). FITTED (the same one dot as the LCDC fetcher bits above, see PIPE_WP). This
+// replaces SameBoy's maps for them (DMG SCY READ_NEW -1 and SCX -2, CGB READ_OLD, CGB double
+// speed SCY READ_OLD and SCX -2), which needed PIPE_WP on top and two exceptions: DMG SCY at -2
+// instead of -1 (Mealybug m3_scy_change@dmg, scy_during_m3_spx08/0A@dmg) and no PIPE_WP for SCY in
+// double speed (the 15 gambatte scy/scy_during_m3*_ds_*). Phases (T-cycles): DMG -1, CGB 1,
+// double speed 0, the values those exceptions had arrived at.
+const SCROLL_LEAD = 1;
 const SPD_SHIFT = 1;
 const C153 = 4;
 const L153 = 7;
-const Z0S = 0;
 const KVB = 4;
 const C153D = 4;
-const Z0D = 0;
 const LYDD = 1;
 const WOFF = 2;
 const WD = 2;
@@ -866,10 +906,18 @@ const M2W = 1;
 const M2WD = 5;
 const W0D = 5;
 const W0S = 3;
+// WY written just after the line-start window check (lineStart, at L, LY = WY) takes its trigger
+// back if the write reaches the PPU less than this many dots after L (double speed W1D, CGB W1S,
+// DMG W1S_DMG). Gambatte ppu.cpp M2_LyNon0::f1 makes that check (weMaster |= LY + 1 == WY) at
+// line cycle 454 (weMasterCheckAfterLyIncLineCycle) = L + 2 dots, and LCD::wyChange applies WY
+// at cc + 1 + cgb (update first, so an event due at that cc runs with the old WY): the write
+// counts if cc + 1 + cgb < L + 2. A WY write reaches the PPU here at cc (writePhase0: phase 0).
+// DMG: cc < L + 1, i.e. in the dot of L: 1. CGB single speed: cc < L, already before our check:
+// 0. Double speed (cc in half dots, L + 2 dots = L + 4 cc): cc + 2 < L + 4, i.e. cc < L + 1 dot:
+// 1. Gambatte window/arg late_wy_1toFF_2, late_wy_2toFF_2 (DMG out0, CGB out3) need the DMG take
+// back (0 breaks both; 2 and 3 pass too: writes land on a 4-dot grid).
 const W1D = 1;
 const W1S = 0;
-// DMG: WY changed in the dot of L takes back the trigger of the line-start check. FITTED (1 or 2):
-// Gambatte window/arg late_wy_1toFF_2, late_wy_2toFF_2 (DMG out0, CGB out3).
 const W1S_DMG = 1;
 const WEOLD = 1;
 const WEOLS = 1;
@@ -915,7 +963,7 @@ const PX0 = MODE3_MIN - 160 + END_LAG;
 const W3_START = 5;
 // Cost of a window start (Gambatte StartWindowDraw::f0..f5): the fetcher restarts, FETCH_DOTS dots without output.
 const WIN_START_DOTS = 6;
-// (Lines with an object fetch no longer end early: the former FITTED OBJ_END_EARLY = 3 of
+// (Lines with an object fetch no longer end early: the former measured OBJ_END_EARLY = 3 of
 // single speed was the old line start's offset; with the SameBoy line timeline it is 0.)
 // Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
 // (bounds the look-ahead in m3End).
@@ -939,17 +987,9 @@ const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_c
 const WP_DMG = new Int8Array(0x30);       // indexed by addr - 0xFF40 (FF40-FF6F)
 const WP_CGB = new Int8Array(0x30);
 const WP_CGB_2X = new Int8Array(0x30);
-WP_DMG[0x00] = -2; WP_DMG[0x03] = -2;                               // LCDC, SCX
-// FITTED: DMG SCY. SameBoy has GB_CONFLICT_READ_NEW (-1) for it; with this model's fetcher
-// (which takes the tile row from SCY in the dot of each bitplane read) -1 fails Mealybug
-// m3_scy_change@dmg (627 pixels), -2 matches it. So this model's DMG fetcher samples SCY one
-// dot off SameBoy's relative to the rest of its pipeline (SameBoy computes the address in
-// the dot before the read); not resolved, so -2 stays a fitted number. The same holds for the
-// LCDC fetcher bits (tile data / maps / window / OBJ size): SameBoy's DMG_LCDC applies them at
-// -1, here they need -2 (see prePhase); SCX (-2) agrees with SameBoy. So this fetcher takes
-// SCY and the LCDC bits one T-cycle before SameBoy's, but not SCX: the offset is not uniform
-// and moving the fetch dots would break the SCX timing.
-WP_DMG[0x02] = -2;                                                  // SCY
+WP_DMG[0x00] = -2;                                                  // LCDC (SCX, SCY: see SCROLL_LEAD)
+// DMG LCDC fetcher bits at -2 (+ PIPE_WP), not SameBoy's DMG_LCDC -1: Gambatte lcdcChange applies
+// them at cc, so this is Gambatte's point less one dot as for SCX/SCY (see PIPE_WP, prePhase).
 WP_DMG[0x07] = WP_DMG[0x08] = WP_DMG[0x09] = -2;                    // BGP, OBP0, OBP1
 WP_CGB[0x07] = WP_CGB[0x08] = WP_CGB[0x09] = -2;                    // (CGB-C: -1, see writePhase)
 WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
@@ -959,7 +999,7 @@ WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
 // LCDC_CGB_DOUBLE (BG_EN and the LCD enable 2 T-cycles after the other bits). Not modelled
 // from those maps: STAT_CGB(_DOUBLE) (see prePhase) and the TILE_SEL glitch windows of
 // LCDC_CGB(_DOUBLE) (the CGB TILE_SEL rule in lmFetch stands in).
-WP_CGB_2X[0x00] = -2; WP_CGB_2X[0x03] = -2;                         // LCDC, SCX
+WP_CGB_2X[0x00] = -2;                                               // LCDC
 // prePhase(): no first step.
 const NO_PRE = 99;
 // Bit-reversed bytes (horizontal flip of a tile row)
@@ -1298,7 +1338,9 @@ class PPU {
         if (this.sgbOut) return; // SGB boot ROM: hand-over phase not known
         const iff = this.mmu.io[0x0F], acc = this.accuracy;
         this.accuracy = 'fast';
-        this.step(this.mmu.cgbHardware ? BOOT_DOTS_CGB : BOOT_DOTS_DMG);
+        // AGB: its boot ROM hands over one M-cycle later (Gambatte initstate: videoCycles + agb * 4)
+        const io = this.mmu.ioHandler, agb = this.mmu.cgbHardware && !!(io && io.cpu && io.cpu.gbaMode);
+        this.step(this.mmu.cgbHardware ? BOOT_DOTS_CGB + (agb ? 4 : 0) : BOOT_DOTS_DMG);
         this.accuracy = acc;
         this.lm.slow = false;
         this.mmu.io[0x0F] = iff;
@@ -1566,12 +1608,9 @@ class PPU {
         const i = addr - 0xFF40;
         if (i < 0 || i >= 0x30) return 0;
         if (i === 1 || i === 4 || i === 5 || i === 0x0A || (i === 0 && ((val ^ this.lcdc) & 0x80))) return this.writePhase0(addr, val);
-        const io = this.mmu.ioHandler;
-        if (io && io.doubleSpeed) {
-            const rowReg = i === 2 || (i === 0 && (val ^ this.lcdc) === 0x04); // SCY, OBJ size alone
-            return this.writePhase0(addr, val) + (rowReg && this.mmu.cgbHardware ? 0 : 2 * PIPE_WP);
-        }
-        return this.writePhase0(addr, val) + PIPE_WP;
+        const ds = this.dsNow();
+        if (i === 2 || i === 3) return (this.mmu.cgbHardware ? 2 : 0) - (ds ? 2 : 1) * SCROLL_LEAD; // SCY, SCX
+        return this.writePhase0(addr, val) + (ds ? 2 : 1) * PIPE_WP;
     }
 
     writePhase0(addr, val) {
@@ -1599,11 +1638,13 @@ class PPU {
     // NO_PRE. Only STAT and LCDC have one; CPU.wr asks for FF40/FF41 only.
     //  STAT, DMG (GB_CONFLICT_STAT_DMG; Pan Docs "Spurious STAT interrupts"): STAT is $FF first,
     //    so every source feeding the line now (irqSources) or LY=LYC requests an interrupt,
-    //    then the written value. FITTED: SameBoy writes the value one T-cycle after the $FF, i.e.
-    //    after any PPU event of that T-cycle; here it is written at the same T-cycle, before such
-    //    an event. Gambatte (DMG) m0enable/lycdisable_ff41_2 (value written in the dot of the last
-    //    pixel) and m2enable/late_m1disable_ly0_2 (in the dot of line 0's state 7) both need the
-    //    value before the event; with +1 they fail, with 0 nothing else changes.
+    //    then the written value, both at the same T-cycle (phase 0): Gambatte memory.cpp FF41 ->
+    //    LCD::lcdstatChange(data, cc) runs the events due by cc, then takes the $FF effect
+    //    (statChangeTriggersStatIrqDmg(old, cc): the request of a source or LY=LYC match the old
+    //    value did not feed) and statReg_ = data at the one cc, so no PPU event ever sees STAT as
+    //    $FF. (SameBoy keeps $FF for one T-cycle and writes the value at +1; a PPU event in that
+    //    T-cycle then sees $FF: with +1, 11 Gambatte DMG cases fail, among them m0enable
+    //    lycdisable_ff41_2, m2enable late_m1disable_ly0_2, lycEnable lyc0_m1disable_2.)
     //  LCDC, CGB double speed (LCDC_CGB_DOUBLE): at -2 with the old BG_EN and LCD enable bits,
     //    at 0 with the new ones (only a two-step write if both kinds of bits change).
     //  LCDC, DMG (DMG_LCDC): at -2 with the old BG_EN and OBJ_EN (see preWrite for the cases in
@@ -1613,11 +1654,11 @@ class PPU {
     //    one difference: SameBoy's first step ORs in the new BG_EN (BG switched on at -2, off at
     //    -1); here BG_EN is switched on at -1 too, as Mealybug m3_lcdc_bg_en_change@dmg
     //    requires (with the OR, the first pixel of every switched-on span differs: 232 pixels).
-    //    SameBoy has its fetcher bits at -1, as it has SCY (see WP_DMG): with -1 here
-    //    m3_lcdc_tile_sel_change, _bg_map_change, _win_map_change, _obj_size_change(_scx),
-    //    _tile_sel_win_change and _win_en_change_multiple_wx fail on DMG. So this fetcher
-    //    takes LCDC and SCY one T-cycle before SameBoy's does; with SCX -2 in both, that offset
-    //    is not uniform and remains unexplained.
+    //    SameBoy has its fetcher bits at -1: with -1 here m3_lcdc_tile_sel_change,
+    //    _bg_map_change, _win_map_change, _obj_size_change(_scx), _tile_sel_win_change and
+    //    _win_en_change_multiple_wx fail on DMG. Against Gambatte (lcdcChange: DMG setLcdc at cc)
+    //    -2 + PIPE_WP is its point less one dot, the same lead as SCX and SCY (see PIPE_WP,
+    //    SCROLL_LEAD), so the offset is uniform there.
     // Not taken from SameBoy: STAT_CGB (old LYC-enable bit for one T-cycle, the value at +1) and
     // STAT_CGB_DOUBLE (old mode-0 enable bit for one T-cycle). With the SameBoy STAT line model
     // (irqSources) they still lose Gambatte cases: single speed 6 miscmstatirq
@@ -1799,10 +1840,11 @@ class PPU {
                     if (n !== null && n.line !== this.lyc && n.dots <= 1 - this.statLate) this.lycLine = false;
                 }
                 // CGB: HBlank enable cleared just before the mode-0 source rises: that rise still sees it
-                // (Gambatte MStatIrqEvent: statReg_ is only replaced if cc + 2 * cgb < the next event;
-                // doM0Event ORs both). Single speed: 2 cc less our 1-dot offset to Gambatte's event (see
-                // FF45) = 1 dot. Double speed: FITTED 2 T (the same rule gives 0; m0enable
-                // disable_scx5_ds_2 needs 2 or 3, 4 breaks disable_ds_1).
+                // (Gambatte MStatIrqEvent::statRegChange: statReg_ is only replaced if cc + 2 * cgb < the next
+                // event; doM0Event ORs both). A CGB STAT write reaches the PPU at cc (writePhase0). The m0 irq
+                // is our mode-0 request, m0Lag() after toM0's point (single speed 1 dot, double speed 0),
+                // so: single speed cc + 2 >= len + 1, i.e. len - now <= 1 dot; double speed cc + 2 >= len in
+                // T-cycles, i.e. 2 T (m0enable disable_scx5_ds_2 needs >= 2, disable_ds_1 <= 3).
                 // The same in the dot between STAT mode 0 and the mode-0 request (m0a, single speed): that
                 // request is Gambatte's m0 event. m0enable disable_scx3_2, disable_scx7_2 (CGB).
                 if (this.mmu.cgbHardware && (this.stat & ~val & 0x48) && (this.toM0(2 - this.statLate, 1 - this.statLate) || (this.mode === 0 && this.m0a))) {
@@ -1836,15 +1878,20 @@ class PPU {
                 // $FF step has no OAM enable here (preWrite, SameBoy STAT_DMG). m2enable late_enable_m0disable_2.
                 const dm2 = !this.mmu.cgbHardware && this.mode === 2 && this.m2a && this.ly !== 0 && (val & ~this.stat & 0x20) !== 0;
                 this.stat = (this.stat & 0x07) | (val & 0x78);
-                // CGB single speed, between LY change and comparison (VBlank lines 145-153: vstep 1; other
-                // lines: mode 2 before L + M2_LAG): the old line's LY=LYC match no longer counts as a period
-                // that blocks a newly enabled source
-                // (Gambatte statChangeTriggersStatIrqCgb: lycperiod uses the comparison line, already the
-                // new one). The LY=LYC source itself keeps the line afterwards (SameBoy). FITTED scope:
-                // double speed and line 144 not included (miscmstatirq m1statwirq_trigger_ly94_lyc94_40_50_ds_1
-                // breaks). m1 m1irq_enable_after_lyc144_2, miscmstatirq m1statwirq_trigger_ly94_lyc94_40_50_2,
-                // m2enable late_enable_after_lycint_2, _disable_2, lyc1_late_m2enable_lycdisable_1.
-                const nc = this.mmu.cgbHardware && !this.statLate && this.lycLine && !this.dsNow() && newEn !== 0 && ((this.inV && this.vstep === 1 && this.vline > 144) || (!this.inV && this.mode === 2 && this.m2a));
+                // CGB single speed, from L to the comparison of the new line at L + 1 (lines 1-143: mode 2
+                // before L + M2_LAG; VBlank lines: vstep 1 from V + VB_EARLY = L): the old line's LY=LYC
+                // match no longer counts as a period that blocks a newly enabled source. Gambatte
+                // statChangeTriggersStatIrqCgb: lycperiod = getLycCmpLy line == LYC && its timeToNextLy > 2,
+                // where getLycCmpLy takes 2 + 2 * ds cc off the time to the next LY (line cycle 0 = L + 4):
+                // the old line's period ends at cc >= L + 4 - 2 - 2 = L, the new line's starts at L + 2
+                // (= our comparison at L + 1, which is a dot before Gambatte's), the same on every line.
+                // A CGB STAT write reaches the PPU at cc. Double speed: the old period lasts while
+                // L + 8 - 4 - cc > 2 cc, i.e. to L + 1 dot, so the old match still counts up to our
+                // comparison: no such window. The LY=LYC source itself keeps the line afterwards (SameBoy).
+                // m1 m1irq_enable_after_lyc144_2, miscmstatirq m1statwirq_trigger_ly94_lyc94_40_50_2 (and
+                // _ds_1: breaks if double speed is included), m2enable late_enable_after_lycint_2, _disable_2,
+                // lyc1_late_m2enable_lycdisable_1.
+                const nc = this.mmu.cgbHardware && !this.statLate && this.lycLine && !this.dsNow() && newEn !== 0 && ((this.inV && this.vstep === 1 && this.cycles >= VB_EARLY) || (!this.inV && this.mode === 2 && this.m2a));
                 if (nc) { this.lycLine = false; this.statLine = false; }
                 if (dm2) { this.stat &= ~0x20; this.updateStatLine(true); this.stat |= 0x20; this.updateStatLine(false); }
                 else if (this.statLate) { const was = this.statLine; this.updateStatLine(false); this.statLine = this.statLine && was; } else this.updateStatLine(true);
@@ -1868,23 +1915,32 @@ class PPU {
                 if (this.lcdc & 0x80) {
                     const was = this.lycLine;
                     this.updateLycFlag();
-                    // CGB: LYC changed within 5 + 1 - ds cc of the mode-0 event: the old match still blocks
-                    // the mode-0 request (Gambatte MStatIrqEvent::lycRegChange; less our 1-dot offset: double
-                    // speed 3 T). Single speed: FITTED 4 dots, not 5 - m0enable lycdisable_ff45_scx1_1 breaks
-                    // with 5 (likely the SCX = 1 mode-3 end, cf. cgbpal_m3 SCX 3/5).
-                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.toM0(3, 4)) this.statHold = true;
+                    // CGB: LYC changed shortly before the mode-0 event: the old match still blocks the mode-0
+                    // request (Gambatte MStatIrqEvent::lycRegChange keeps the old lycReg_, which doM0Event
+                    // tests, unless cc + 5 + 1 - ds < the m0 irq time). That event is our mode-0 request (see
+                    // m0Lag): single speed 1 dot after STAT shows mode 0 (toM0's point len), double speed at
+                    // it. An LYC write reaches the PPU at cc + 1 (single speed, WP_CGB) or cc (double speed).
+                    // Single speed: cc + 6 >= m0 = len + 1 with cc = now - 1, i.e. len - now <= 4 dots; double
+                    // speed: cc + 5 >= m0 = len in T-cycles, i.e. 5 T. m0enable lycdisable_ff45_2 (needs >= 4),
+                    // lycdisable_ff45_scx1_1 (needs <= 4); double speed not pinned by a test (2-5 T all pass).
+                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.toM0(5, 4)) this.statHold = true;
                     // DMG: LYC changed in the dot before the mode-0 request (m0a): the old match still blocks it
                     // (Gambatte MStatIrqEvent::lycRegChange, DMG: lycReg_ kept unless cc + 1 < the m0 event).
                     // m0enable lycdisable_ff45_scx3_3 (with the DMG m0a rule in irqSources).
                     if (was && !this.lycLine && (this.stat & 0x40) && !this.mmu.cgbHardware && this.mode === 0 && this.m0a) this.statHold = true;
-                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.mode === 0 && !this.inV && !this.lcdOnLine && this.ly < 143) {
-                        // CGB: LYC changed within 5 + 1 - ds cc of the mode-2 event: the old match still blocks the
-                        // next line's mode-2 request (Gambatte MStatIrqEvent::lycRegChange keeps lycRegSrc_ if the
-                        // change is that close to the next mode-0 or mode-2 interrupt). Double speed 5 T as Gambatte;
-                        // single speed FITTED 3 dots before L (4-6 break lycEnable ff45_enable_weirdpoint_lcdoffset1_1).
-                        // m2enable lyc1_m2irq_late_lyc255_2/ds_2, lycEnable ff45_enable_weirdpoint_2/ds_2/ds_lcdoffset1_3.
+                    if (was && !this.lycLine && (this.stat & 0x68) === 0x60 && this.mmu.cgbHardware && this.mode === 0 && !this.inV && !this.lcdOnLine && this.ly < 143) {
+                        // CGB: LYC changed shortly before the next line's mode-2 event: the old match still blocks
+                        // that line's mode-2 request. Gambatte MStatIrqEvent::lycRegChange keeps the old lycReg_
+                        // (which doM2Event tests: blockedByLycIrq) unless cc + 5 * cgb + 1 - ds < min(next m0 irq,
+                        // next m2 irq). The next m2 irq is the mode-2 event of the next line, at its L, only with
+                        // the OAM enable set and the HBlank enable clear (mode2IrqSchedule; with the HBlank enable
+                        // set only line 0's is scheduled, and this line's m0 irq has passed): otherwise there is
+                        // nothing for the old match to block. An LYC write reaches the PPU at cc + 1 in single
+                        // speed (WP_CGB) and at cc in double speed, r dots before L: single speed cc + 6 >= L, i.e.
+                        // r <= 5; double speed cc + 5 >= L in T-cycles, i.e. 2r - halfT <= 5.
+                        // m2enable lyc1_m2irq_late_lyc255_2/ds_2 (STAT $60).
                         const r = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hbAdj - this.cycles;
-                        if (this.dsNow() ? 2 * r - (this.halfT ? 1 : 0) <= 5 : r <= 3) this.m2Hold = true;
+                        if (this.dsNow() ? 2 * r - (this.halfT ? 1 : 0) <= 5 : r <= 5) this.m2Hold = true;
                     }
                     // CGB: LYC changed from the line now matching to the next line's number shortly before the
                     // comparison: that comparison requests nothing (Gambatte LycIrq::regChange keeps the event's
@@ -2361,11 +2417,17 @@ class PPU {
         if (s === 1) return this.mmu.cgbHardware && this.cgbRevision !== 'C' ? 4 : (cgbSs ? C153 : (this.mmu.cgbHardware ? C153D : 4));
         if (s === 2) return this.l153Late() ? 8 : (cgbSs ? L153 : 6);
         if (s === 3) return 8;
-        // FITTED: CGB double speed compares line 0 with LYC one dot later (V + 13). SameBoy (V + 12 in
-        // both speeds) and Gambatte (lyc_irq.cpp schedule: frame cycle 153*456 + 6, scaled by the speed)
-        // have no such step; Gambatte ly0/lycint152_lyc0irq_late_retrigger_ds_1 needs it together with
-        // the five-M-cycle dispatch (cpu.js), and nothing else moves.
-        if (s === 4) return 12 + (this.dsNow() ? Z0D : (cgbSs ? Z0S : 0));
+        // Line 0 compared with LYC from V + 12, both models and speeds: SameBoy display.c (line 153,
+        // LY=LYC of line 0 12 dots after state 6's counterpart V). Gambatte lyc_irq.cpp schedule()
+        // requests the LYC = 0 interrupt at frame cycle 153 * 456 + 6 = V + 13 (V = 153 * 456 - 7:
+        // L = Gambatte's mode-2 interrupt at line cycle 452, V = L - 3), the others at n * 456 - 2 =
+        // L + 2. Single speed: the request follows the comparison by LYC_IRQ_LAG = 1 dot (lines 1-143:
+        // compare L + 1, request L + 2), so V + 12. Double speed: the request comes with the
+        // comparison, 1 dot before Gambatte's on lines 1-143 (L + 1 vs L + 2); the same relation on
+        // line 0 gives V + 12 again.
+        // (V + 13 in double speed breaks ly0 lycint152_lyc0irq_ds_2, lyc0int_m0irq_ds_1, lycEnable
+        // lyc153_late_ff41/ff45_enable_ds_lcdoffset1_2, m2enable lyc0_late_m2enable_lycdisable_ds_1.)
+        if (s === 4) return 12;
         return LINE_DOTS + VB_EARLY;             // line 0's L
     }
 
@@ -2519,7 +2581,12 @@ class PPU {
     // Dots from the dot of the last pixel to the mode-0 STAT request; also the dots between it and
     // the STAT mode change (single speed: STAT reads mode 0 in the dot of the last pixel and the
     // request follows a dot later, SameBoy states 21/22; double speed: both a dot after the last
-    // pixel).
+    // pixel). The request is Gambatte's m0 irq event: Gambatte video.cpp getStat reads mode 0 from
+    // cc + 2 >= m0TimeOfCurrentLine (NextM0Time: xpos 167), and the m0 irq is scheduled at xpos 166
+    // (predictedNextXposTime(lcd_hres + 6)), 1 dot earlier, i.e. 1 cc after STAT mode 0 in single
+    // speed and 0 cc in double speed (where a dot is 2 cc). STAT is read at the same point here
+    // as Gambatte's cc, so the m0 irq is 1 dot after STAT mode 0 in single speed, 0 in double
+    // speed: this lag. The FF41/FF45 rules that compare a write with Gambatte's m0 irq use it.
     m0Lag() {
         const io = this.mmu.ioHandler;
         return io && io.doubleSpeed ? 0 : 1;
@@ -2614,8 +2681,9 @@ class PPU {
             : (mmu.dmaStart === 1 ? this.cycles - (ds ? 1 : 2) : 999);
         // The DMA also owns OAM through its end step, the M-cycle after the one that wrote byte 159
         // (Gambatte updateOamDma pos 160 -> endOamDma; SameBoy GB_is_dma_active: dest != 0xA1), from the
-        // same point in the M-cycle as the start rule. Not while halted: FITTED (oamdma_late_halt_stat_2).
-        const dmaTo = mmu.dmaActive && mmu.dmaIndex === 160 && !(mmu.ioHandler && mmu.ioHandler.cpu && mmu.ioHandler.cpu.halted)
+        // same point in the M-cycle as the start rule. A HALT entered with the end step pending completes it
+        // before the DMA freezes (CPU.freezeDma), so a halted CPU never holds it pending here.
+        const dmaTo = mmu.dmaActive && mmu.dmaIndex === 160
             ? this.cycles - (ds ? 1 : 2) : -999;
         const dma0 = dmaFrom < 999 || dmaTo > -999;
         const cpu = dma0 ? mmu.ioHandler && mmu.ioHandler.cpu : null;
@@ -2642,23 +2710,28 @@ class PPU {
         this.spCount = count;
     }
 
-    // OBJ height of OAM entry i during the OAM scan (Gambatte SpriteMapper::OamReader::update: the
-    // CGB latches LCDC.2 in both dots of an entry and ORs them, the DMG takes the second dot only).
-    // szHist holds the LCDC.2 writes of this line's scan (dot, value), szHist0 the value at L; a
-    // write is seen by a sample at dot s if it reached the PPU before s (dot < s). Sample dots,
-    // FITTED to Gambatte sprites/late_sizechange* (all 38 single and double speed cases; the OR /
-    // second-dot structure is Gambatte's, the offsets are not mapped from its line cycles): CGB
-    // SCAN_CGB + 2i + 1 and + 2 in double speed (where the OBJ size bit has no PIPE_WP, see
-    // writePhase), one dot later in single speed (+ PIPE_WP); DMG SCAN_DMG + 2i.
+    // OBJ height of OAM entry i during the OAM scan. szHist holds the LCDC.2 writes of this line's
+    // scan (dot from L at which the write reached the PPU, value), szHist0 the value at L; a write
+    // is seen by a sample at dot s if it reached the PPU before s (dot < s).
+    // Gambatte SpriteMapper::OamReader::update reads OAM position p (entry p >> 1) at line cycle p
+    // (toPosCycles = lineCycles + 1 > p: processed with the size in force before that cycle); the
+    // CGB latches the size at both positions of an entry and ORs them, the DMG takes the odd one
+    // only. Line cycle 0 is L + 4 (L = line cycle 452 of the line before). LCD::lcdcChange applies
+    // the OBJ size at cc + 2 (DMG: second setLcdc; CGB: setLcdc(data, cc + 2); double speed 2 cc =
+    // 1 dot); position p sees it if lineCycles(cc + delay) + 1 <= p, i.e. cc < L + 4 + p - delay. The write reaches the PPU here at cc + w, w its phase as writePhase gives it for an
+    // OBJ-size write (DMG WP_DMG -2 + PIPE_WP = -1; CGB WP_CGB 0 + PIPE_WP = 1; double speed
+    // WP_CGB_2X -2 T + 2 PIPE_WP T = 0): s = p + 4 - delay + w. DMG p = 2i + 1: 2i + 2; CGB p = 2i,
+    // 2i + 1: single speed 2i + 3, 2i + 4, double speed 2i + 3, 2i + 4. Gambatte
+    // sprites/late_sizechange* (38 cases; DMG 2i + 3 breaks 5, CGB single speed +-1 breaks 2-3).
     objBig(i) {
         const h = this.szHist;
         if (!this.mmu.cgbHardware) {
-            const s = SCAN_DMG + 2 * i;
+            const s = (2 * i + 1) + 4 - 2 + (WP_DMG[0] + PIPE_WP);
             let v = this.szHist0;
             for (let k = 0; k < h.length && h[k] < s; k += 2) v = h[k + 1];
             return v;
         }
-        const s1 = SCAN_CGB + 1 + 2 * i + (this.dsNow() ? 0 : PIPE_WP);
+        const s1 = 2 * i + (this.dsNow() ? 4 - 1 + (WP_CGB_2X[0] + 2 * PIPE_WP) / 2 : 4 - 2 + WP_CGB[0] + PIPE_WP);
         let v1 = this.szHist0, v2 = this.szHist0;
         for (let k = 0; k < h.length; k += 2) {
             if (h[k] < s1) v1 = h[k + 1];
@@ -2959,9 +3032,16 @@ class PPU {
         const spX = this.spX, ord = m.ord, count = this.spCount;
         const dmg = !this.mmu.cgbHardware;
         const objLoAt = dmg ? OBJ_LO_AT : CGB_OBJ_LO_AT;
-        // The window's WY = LY check is Gambatte's plotPixel at xpos = WX, one dot before the check of the window start here (DMG):
-        // a WY write counts if its delay (WY2_*) has passed by then (window/arg/late_wy_FFto2_ly2_scx3_3).
-        const wyLag = dmg ? 1 : 0; // FITTED (measured 1-dot DMG offset, see above)
+        // A WY write made in mode 3 counts for the window start check at dot d if d >= wyAt + wyLag. FITTED: wyLag = 1 on
+        // the DMG, 0 on the CGB. Gambatte (see WY2_*) has the new WY seen from cc + 3 (DMG) / cc + 7 (CGB), so relative to
+        // Gambatte's plotPixel at xpos = WX this check sees a DMG write at Gambatte's own dot and a CGB write one dot early;
+        // Gambatte's xpos timeline is the same on both models (M3Start at line cycle 83 + cgb, its spin ends with
+        // nextCall(1 - cgb); xpos 167 at line cycle 251 + SCX % 8 on both), so no Gambatte rule gives a model difference
+        // here, and the trigger below (lx = WX - 7, enable bit as of the dot before) is the same on both models too.
+        // wyLag 0 breaks window/arg/late_wy_FFto2_ly2_scx3_3@dmg, 2 breaks late_wy_10to1_ly1_2, FFto0_ly0_2,
+        // FFto2_ly2_2, FFto2_ly2_wx0f_2 (@dmg). A derivation needs the dot of Gambatte's plotPixel(xpos = WX) on this
+        // timeline per model.
+        const wyLag = dmg ? 1 : 0;
         const late = dmg ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
         // pixel output (registers and palettes cannot change during one call)
         const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
@@ -3122,10 +3202,15 @@ class PPU {
             // Fine scroll (SameBoy render_pixel_if_possible): from the dummy tile on, pixels are
             // dropped until the position's low 3 bits equal SCX's, compared with SCX live at every
             // pop; no match by position -9: the count restarts (8 pixels more, mode 3 longer).
-            // FITTED: the DMG compares SCX as of the previous dot (one T-cycle later than its other
-            // SCX reads, whose -2 write phase is SameBoy's): Gambatte enable_display/
-            // ly0_late_scx7_m3stat_scx3_2 (DMG out84 vs CGB, same write cycle), scx_during_m3/
-            // scx_0761c0_2/3 and scx_m3_extend_1 (DMG only) need it; nothing fails with it.
+            // The DMG compares SCX as of the previous dot, the CGB SCX as of this dot: Gambatte
+            // ppu.cpp M3Start::f1 tests xpos % 8 == scx % 8 at line cycle m3StartLineCycle(cgb) +
+            // xpos = 83 + cgb + xpos, a dot earlier on the DMG than on the CGB, and then realigns
+            // both models' tile loops (nextCall(1 - cgb): xpos 167 at the same line cycle). The
+            // line model compares at the same dot on both models and SCX writes reach it at the
+            // same distance from Gambatte's scxChange on both (SCROLL_LEAD), so the DMG compare
+            // sees SCX one dot earlier. Gambatte enable_display/ly0_late_scx7_m3stat_scx3_2 (DMG
+            // out84 vs CGB, same write cycle), scx_during_m3/scx_0761c0_2/3, scx_m3_extend_1
+            // (DMG; live SCX on the DMG breaks these 4).
             if (m.lx < -8) {
                 if ((m.lx & 7) === ((dmg ? m.scxPrev : this.scx) & 7)) {
                     m.lx = -8;
@@ -3993,8 +4078,9 @@ class CPU {
         // cc += 4 while still halted). Gambatte oamdma_late_halt_stat_1, oamdmasrc80_halt_*irq_read8000.
         this.dmaFrozen = false;
 
-        // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode. Only the boot
-        // ROM's register hand-over differs here (see reset()); colours are the PPU's business.
+        // Hardware: CGB hardware is a Game Boy Advance (AGB) in its Game Boy mode - the AGB model's switch.
+        // Here: the boot ROM's register hand-over (see reset()); IO: DIV one M-cycle on; PPU: the boot phase;
+        // APU (model MODEL_AGB): mixer, wave RAM, NRx4; MMU: no infrared port. CGB-E otherwise (SameBoy).
         // A hardware property like ppu.cgbRevision: kept across reset(), saved in states.
         this.gbaMode = false;
     }
@@ -4076,6 +4162,13 @@ class CPU {
             this.b = agb ? 0x01 : 0x00; this.c = 0x00;
             this.d = 0xFF; this.e = 0x56;
             this.h = 0x00; this.l = 0x0D;
+        } else if (mmu.sgbModel) {
+            // Super Game Boy (Pan Docs "Power Up Sequence"): A = $01 (SGB) / $FF (SGB2), F = 0, BC = $0014, DE = 0, HL = $C060
+            this.a = mmu.sgbModel === 'sgb2' ? 0xFF : 0x01;
+            this.f = 0x00;
+            this.b = 0x00; this.c = 0x14;
+            this.d = 0x00; this.e = 0x00;
+            this.h = 0xC0; this.l = 0x60;
         } else {
             this.a = 0x01;
             this.f = 0xB0;
@@ -4376,7 +4469,7 @@ class CPU {
         if (this.special & S_HALTED) {
             if (this.hdmaLatch) this.latchHdma();
             if (pending === 0) {
-                this.dmaFrozen = true; // OAM DMA pauses (see dmaFrozen)
+                this.freezeDma(); // OAM DMA pauses (see dmaFrozen)
                 this.justHalted = this.justHalted === 2 ? 1 : 0;
                 this.pend += 4;
                 return this.endStep();
@@ -4436,12 +4529,24 @@ class CPU {
         return this.endStep();
     }
 
+    // OAM DMA pauses for HALT (see dmaFrozen). At the first halted step a DMA whose end step is pending
+    // (byte 159 copied, dmaIndex 160: the release M-cycle still to come) completes it first: Gambatte
+    // Memory::halt runs updateOamDma(cc + 4) - which reaches pos 160 -> endOamDma there - before
+    // intreq_.halt() freezes the DMA. Only that step: a DMA with bytes left stays frozen where it is
+    // (stepping every DMA one more M-cycle here breaks oamdmasrc80_halt_*_read8000 and
+    // hdma_transition_oamdma_2). Gambatte oamdma_late_halt_stat_2 (DMG and CGB).
+    freezeDma() {
+        const mmu = this.mmu;
+        if (!this.dmaFrozen && this.bus !== null && mmu.dmaActive && mmu.dmaIndex === 160) mmu.stepOamDma(1);
+        this.dmaFrozen = true;
+    }
+
     // Fast-forward `cycles` T-cycles (a positive multiple of 4) while halted.
     // Equivalent to cycles/4 halted step() calls in which no interrupt became
     // pending; the caller guarantees that (see IO.cyclesUntilNextIrq()).
     idle(cycles) {
         if (this.hdmaLatch) this.latchHdma();
-        this.dmaFrozen = true;
+        this.freezeDma();
         this.justHalted = this.justHalted === 2 && cycles === 4 ? 1 : 0; // as the halted steps would leave it
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
@@ -5278,6 +5383,7 @@ class CPU {
             locked: this.locked,
             justHalted: this.justHalted,
             dmaFrozen: this.dmaFrozen,
+            hdmaLatch: this.hdmaLatch, // HALT's HBlank DMA latch still to come (see latchHdma)
             prefetchOp: (this.special & S_PREFETCH) !== 0 ? this.prefetchOp : -1,
             gbaMode: this.gbaMode
         };
@@ -5304,6 +5410,8 @@ class CPU {
         const jh = data.justHalted; // absent in older states: 0; a boolean in older states (true = 2)
         this.justHalted = typeof jh === 'number' ? Math.min(2, Math.max(0, jh | 0)) : (jh ? 2 : 0);
         this.dmaFrozen = !!data.dmaFrozen && this.halted;
+        // HALT's HBlank DMA latch still to come; absent in older states: none (as before)
+        this.hdmaLatch = !!data.hdmaLatch && this.halted;
         const pf = data.prefetchOp; // absent in older states: none
         if (typeof pf === 'number' && pf >= 0) { this.prefetchOp = pf & 0x1FF; this.special |= S_PREFETCH; }
         this.gbaMode = !!data.gbaMode; // absent in older states: CGB
@@ -5357,16 +5465,14 @@ const HDMA_HALT_REQ = 2;  // a block was requested but not copied yet
 // its prefetch of the next opcode one M-cycle later (the PPU's request is at SameBoy state 33, as Gambatte's).
 // In CPU T-cycles: HDMA_HALT_EARLY_DOTS dot(s), i.e. 2 T-cycles in double speed, + 4 for the late end.
 const HDMA_HALT_EARLY_DOTS = 0;
-// OAM DMA M-cycle during a VRAM DMA copy (see hdmaOamStep): it takes the byte the copy moved HDMA_OAM_K
-// CPU T-cycles before its end, counted from the stall start (in single speed the second of the M-cycle's
-// two bytes, as SameBoy GB_hdma_run with dma_cycles_modulo == 2). FITTED: Gambatte
-// hdma_transition_oamdma_1 (copy at wake, no setup) and oamdmasrcC000_hdmasrc0000 (with setup) both
-// want the same stall-relative index; 0 and 4 each fail one of them.
-const HDMA_OAM_K = 2;
+// The OAM DMA's tick, CPU T-cycles before the end of the CPU M-cycle in which this core steps it:
+// SameBoy GB_write_memory GB_IO_DMA sets dma_cycles_modulo = 2 (see hdmaOamStep).
+const OAM_DMA_PHASE = 2;
 // Mirrors of ppu.js constants (not exported there) for predicting the PPU's timing (see
 // MMU.hdmaPeriodAt, MMU.hdmaReqDueT); keep them equal:
 const PPU_HDMA_AFTER_IRQ = 1; // HDMA_AFTER_IRQ: the HBlank DMA request, dots after the mode-0 request
-const PPU_VB_EARLY = 3;       // VB_EARLY: line 143's mode 0 ends this many dots before its L
+const PPU_LINE_DOTS = 456;    // LINE_DOTS: dots per line
+const PPU_MODE2_DOTS = 81;    // MODE2_DOTS: from L to mode 3 in this PPU model
 // Leaving HALT: Gambatte's unhalt time (the cc of the next opcode fetch, accessed at the start of
 // its M-cycle there, at the end here) is one M-cycle after MMU.unhaltHdma runs (see there).
 const WAKE_SAMPLE_T = 4;
@@ -5506,6 +5612,7 @@ class MMU {
 
         this.cgbMode = false;     // cartridge uses CGB features (header flag 0x80/0xC0)
         this.cgbHardware = false; // running on CGB hardware (superset of cgbMode; DMG carts run in compatibility mode)
+        this.sgbModel = '';       // 'sgb' | 'sgb2': the SNES cartridge's Super Game Boy CPU (a DMG-class machine, never in CGB mode)
         this.vbk = 0;
         this.svbk = 0;
 
@@ -5539,6 +5646,15 @@ class MMU {
         this.ppuBlocks = !!ppu && typeof ppu.vramBlocked === 'function';
     }
     attachIO(io) { this.ioHandler = io; }
+
+    // The console: '' (a Game Boy / Color, as the cartridge header says) or 'sgb' / 'sgb2' (never in CGB mode).
+    setSgbModel(model) {
+        this.sgbModel = model === 'sgb' || model === 'sgb2' ? model : '';
+        if (!this.rom) return;
+        const flag = this.rom[mmm01HeaderBase(this.rom) + 0x143];
+        this.cgbMode = !this.sgbModel && (flag === 0x80 || flag === 0xC0);
+        this.cgbHardware = this.cgbMode;
+    }
     attachAPU(apu) { this.apu = apu; apu.mmu = this; }
 
     // ------------------------------------------------------------------
@@ -5548,7 +5664,7 @@ class MMU {
         this.rom = romData;
         // MMM01 multicarts boot the menu in the last 32 KiB, which carries the real header
         const hdr = mmm01HeaderBase(romData);
-        this.cgbMode = this.rom[hdr + 0x143] === 0x80 || this.rom[hdr + 0x143] === 0xC0;
+        this.cgbMode = !this.sgbModel && (this.rom[hdr + 0x143] === 0x80 || this.rom[hdr + 0x143] === 0xC0);
         this.cgbHardware = this.cgbMode;
 
         const type = this.rom[hdr + 0x147] | 0;
@@ -5891,7 +6007,9 @@ class MMU {
             case 0xFF56: { // RP: bit 1 = 0 while the sensor sees light (needs read enable 3 in bits 6-7)
                 if (!this.cgbMode) return 0xFF;
                 const v = this.io[0x56];
-                const seen = (v & 0xC0) === 0xC0 && (this.irLight || (v & 1) !== 0); // own LED is seen too
+                // AGB: no IR port, bit 1 never reports light (SameBoy GB_IO_RP read `model <= GB_MODEL_CGB_E`, ir_run;
+                // Gambatte memory.cpp FF56 !agbFlag_; Pan Docs "FF56 - RP": "the GBA does not include an infra-red port")
+                const seen = (v & 0xC0) === 0xC0 && (this.irLight || (v & 1) !== 0) && !this.agbHardware(); // own LED is seen too
                 return (v & 0xC1) | (seen ? 0x3C : 0x3E);
             }
             case 0xFF72: case 0xFF73: return this.cgbHardware ? this.io[addr & 0x7F] : 0xFF;
@@ -6094,9 +6212,16 @@ class MMU {
 
     irIn(lightOn) { this.irLight = !!lightOn; }
 
+    /** CGB hardware that is a Game Boy Advance (the AGB switch cpu.gbaMode). */
+    agbHardware() {
+        const io = this.ioHandler;
+        return this.cgbHardware && !!(io && io.cpu && io.cpu.gbaMode);
+    }
+
     /** Re-evaluate the emitted light after FF56 / mapper / state changes and notify the host. */
     irLedRecompute() {
-        const on = (this.cgbMode && (this.io[0x56] & 1) !== 0) || (this.mapper !== null && this.mapper.irLed === 1);
+        // AGB: FF56 drives no LED (Gambatte memory.cpp FF56 write: setIrSignal only if !agbFlag_)
+        const on = (this.cgbMode && (this.io[0x56] & 1) !== 0 && !this.agbHardware()) || (this.mapper !== null && this.mapper.irLed === 1);
         if (on === this.irLedOut) return;
         this.irLedOut = on;
         if (this.irCb !== null) this.irCb(on);
@@ -6466,10 +6591,20 @@ class MMU {
     // Memory::dma: ioamhram_[src & 0xFF] = data, 'p & 0xE7' for FEA0+ except on the AGB; SameBoy
     // GB_hdma_run: write_oam(hdma_current_src, byte)). Gambatte dma/hdma_transition_oamdma_1,
     // oamdma/oamdmasrcC000_hdmasrc0000. Returns false outside the copy.
+    // Which byte (SameBoy): GB_hdma_run advances one byte time (`cycles` = 2 CPU T-cycles, 4 in double
+    // speed) before the first byte, so byte i is read (i + 1) byte times after the stall start; in single
+    // speed it goes to OAM only with dma_cycles_modulo == 2, i.e. when read 2 T-cycles after an OAM DMA
+    // tick, in double speed every byte. The OAM DMA ticks OAM_DMA_PHASE T-cycles off the CPU's M-cycle
+    // grid (GB_IO_DMA write: dma_cycles_modulo = 2, kept by the whole M-cycles that follow), so in the
+    // M-cycle ending `e` T-cycles into the stall its tick is at t = e - OAM_DMA_PHASE, and the byte that
+    // reaches OAM is the first one read after t: j = floor(t / bt) (single speed: the read at t itself
+    // comes at modulo 0, the one at t + 2 is written - the second of the M-cycle's two bytes). The
+    // index is stall-relative with and without the setup M-cycle (GB_hdma_run is the same after a HALT
+    // wake): Gambatte hdma_transition_oamdma_1 (copy at wake), oamdmasrcC000_hdmasrc0000 (with setup).
     hdmaOamStep() {
         const h = this.hdmaOam;
         const e = h.total - this.hdmaStall; // CPU T-cycles of the stall through this M-cycle
-        const j = Math.floor((e - HDMA_OAM_K) / h.bt);
+        const j = Math.floor((e - OAM_DMA_PHASE) / h.bt);
         if (this.hdmaStall === 0 || j >= h.log.length >> 1) { this.hdmaOam = null; return false; }
         if (e <= 0 || j < 0) return false; // not in the stall yet
         const p = h.log[2 * j], v = h.log[2 * j + 1];
@@ -6595,6 +6730,17 @@ class MMU {
         if (this.ppu && typeof this.ppu.clk === 'number') this.hdmaHaltT = this.ppuT();
     }
 
+    // For a savestate: [CPU T-cycles since HALT, double speed, PPU half dot] while HALT's latch is still
+    // to come, else -1. The speed and half dot are those of the save, so load() can place HALT on the
+    // PPU clock without the PPU or IO being loaded yet (ppu.clk itself is kept across a load).
+    hdmaHaltAgoNow() {
+        const cpu = this.ioHandler && this.ioHandler.cpu;
+        const p = this.ppu;
+        if (!cpu || !cpu.hdmaLatch || !p || typeof p.clk !== 'number') return -1;
+        const ds = this.ioHandler.doubleSpeed ? 1 : 0;
+        return [this.ppuT() - this.hdmaHaltT, ds, ds ? (p.halfT | 0) : 0];
+    }
+
     /** The CPU enters HALT (CPU.latchHdma): latch the HBlank DMA line. */
     haltHdma() {
         if (!this.cgbHardware) return;
@@ -6674,7 +6820,7 @@ class MMU {
     hdmaPeriodAt(dt) {
         const p = this.ppu;
         if (!this.hdmaActive || p === null || typeof p.mode !== 'number') return false;
-        if (typeof p.cyclesUntilNextEvent !== 'function') return (p.lcdc & 0x80) !== 0 && p.mode === 0 && !(p.ly >= 144); // no PPU timing (unit-test buses)
+        if (typeof p.predictMode3Len !== 'function') return (p.lcdc & 0x80) !== 0 && p.mode === 0 && !(p.ly >= 144); // no PPU timing (unit-test buses)
         const req = this.hdmaReqDueT();
         const t = this.ppuT() + dt;
         if (req >= 0) return t >= req;
@@ -6682,11 +6828,24 @@ class MMU {
         // at L itself (double speed: and its first T-cycle) the previous line's period still holds
         if (p.mode === 2 && p.m2a && p.ly >= 1 && p.ly < 144 && (p.lcdc & 0x80)) return t <= ((p.clk - p.cycles) << ds) + ds;
         if (p.mode !== 0 || !(p.lcdc & 0x80) || p.ly >= 144 || p.inV || p.lcdOnLine) return false;
-        // dots to L: mode 0 ends at L, on line 143 VB_EARLY dots before it. NOTE: cyclesUntilNextEvent()
-        // is also cut short by a delayed STAT request from an LYC write (PPU lycIrqAt) and in the
-        // first mode-0 dot without a request due (m0a); no test covers those.
-        const rem = p.cyclesUntilNextEvent() + (p.ly === 143 ? PPU_VB_EARLY : 0);
-        return t <= ((p.clk + rem) << ds) + ds;
+        return t <= ((p.clk + this.ppuDotsToL(p)) << ds) + ds;
+    }
+
+    // Line timing from the PPU's own line state, not PPU.cyclesUntilNextEvent(): that one is also cut
+    // short by the PPU's intermediate events (a delayed STAT request after an LYC write, lycIrqAt; the
+    // first mode-0 dot, m0a; the HBlank DMA request), which are not ends of the mode.
+    // Mode 0 (not the LCD-on line, not VBlank): dots to L. `cycles` counts from the end of mode 3 and
+    // mode 0 lasts LINE_DOTS - MODE2_DOTS - mode3Len + hbAdj dots (ppu.js mode-0 case; line 143's mode
+    // 0 ends VB_EARLY dots before L, but the period still lasts through L).
+    ppuDotsToL(p) {
+        const r = PPU_LINE_DOTS - PPU_MODE2_DOTS - p.mode3Len + p.hbAdj - p.cycles;
+        return r > 0 ? r : 1;
+    }
+
+    // Mode 3: dots to its end, the length the PPU predicts (ppu.js cyclesUntilNextEvent, mode 3).
+    ppuDotsToM3End(p) {
+        const r = (p.accuracy === 'fast' ? p.mode3Len : p.predictMode3Len()) - p.cycles;
+        return r > 0 ? r : 1;
     }
 
     // ppuT() time of this line's HBlank DMA request (MMU.stepHDMA) while the PPU has yet to make it
@@ -6696,12 +6855,9 @@ class MMU {
         const p = this.ppu;
         if (!(p.lcdc & 0x80) || p.ly >= 144 || p.inV || p.lcdOnLine) return -1;
         if (p.mode === 0) return p.hdmaDue ? this.hdmaReqT() : -1;
-        if (p.mode !== 3 || typeof p.cyclesUntilNextEvent !== 'function') return -1; // (unit-test buses: no PPU timing)
-        // mode 3 ends after cyclesUntilNextEvent() dots. NOTE: a delayed STAT request pending from an
-        // LYC write (PPU lycIrqAt, a few dots) cuts that short and the prediction comes early; no
-        // test covers it.
+        if (p.mode !== 3 || typeof p.predictMode3Len !== 'function') return -1; // (unit-test buses: no PPU timing)
         const ds = this.ioHandler && this.ioHandler.doubleSpeed ? 1 : 0;
-        return (p.clk + p.cyclesUntilNextEvent() + p.m0Lag() + PPU_HDMA_AFTER_IRQ) << ds;
+        return (p.clk + this.ppuDotsToM3End(p) + p.m0Lag() + PPU_HDMA_AFTER_IRQ) << ds;
     }
 
     // A request the PPU makes before the instant `t` (ppuT) is made while the CPU is still halted
@@ -6809,6 +6965,7 @@ class MMU {
             opri: this.opri,
             cgbMode: this.cgbMode,
             cgbHardware: this.cgbHardware,
+            sgbModel: this.sgbModel,
             vbk: this.vbk,
             svbk: this.svbk,
             hdma1: this.hdma1,
@@ -6822,6 +6979,9 @@ class MMU {
             hdmaDest: this.hdmaDest,
             hdmaLength: this.hdmaLength,
             hdmaHalt: this.hdmaHalt,
+            // HALT's time while its HBlank DMA latch is still to come (CPU.hdmaLatch), relative to now:
+            // ppuT() runs on the PPU's clock, which is not saved (see load)
+            hdmaHaltAgo: this.hdmaHaltAgoNow(),
             hdmaDropLy: this.hdmaDropLy,
             hdmaStall: this.hdmaStall,
             hdmaOam: this.hdmaOam,
@@ -6886,6 +7046,7 @@ class MMU {
         this.opri = d(data.opri, 0);
         this.cgbMode = !!data.cgbMode;
         this.cgbHardware = data.cgbHardware !== undefined ? !!data.cgbHardware : this.cgbMode;
+        this.sgbModel = data.sgbModel === 'sgb' || data.sgbModel === 'sgb2' ? data.sgbModel : ''; // absent in older states: none
         this.vbk = d(data.vbk, 0);
         this.svbk = d(data.svbk, 0);
 
@@ -6900,6 +7061,13 @@ class MMU {
         this.hdmaDest = d(data.hdmaDest, 0x8000) & 0xFFFF;
         this.hdmaLength = d(data.hdmaLength, 0);
         this.hdmaHalt = Math.min(2, Math.max(0, d(data.hdmaHalt, 0) | 0));
+        // HALT's time on the PPU clock (see hdmaHaltAgoNow): ppuT() as it will be once the PPU (half dot)
+        // and IO (speed) are loaded. Absent in older states: no latch pending (CPU.load drops it too).
+        const ha = data.hdmaHaltAgo;
+        if (Array.isArray(ha) && this.ppu && typeof this.ppu.clk === 'number') {
+            const ago = Math.min(64, Math.max(0, ha[0] | 0));
+            this.hdmaHaltT = (ha[1] ? this.ppu.clk * 2 + ((ha[2] | 0) & 1) : this.ppu.clk) - ago;
+        }
         this.hdmaDropLy = typeof data.hdmaDropLy === 'number' ? data.hdmaDropLy | 0 : -1;
         if (data.hdmaRun === undefined && !this.hdmaActive) {
             // older states latched HDMA1-4 only when a transfer started: rebuild the counters
@@ -8199,7 +8367,10 @@ const MODEL_DMG = 0;
 const MODEL_CGB_C = 3;
 const MODEL_CGB_D = 4;
 const MODEL_CGB_E = 5;
-const CGB_REVISIONS = { C: MODEL_CGB_C, D: MODEL_CGB_D, E: MODEL_CGB_E };
+// Game Boy Advance (AGB/AGS) in its GBC mode: SameBoy GB_MODEL_AGB_A = 0x207, above CGB_E (0x205), so every
+// `<= CGB_C` / `< CGB_D` test treats it like a late CGB and SameBoy's AGB conditionals read `model > CGB_E`.
+const MODEL_AGB = 7;
+const CGB_REVISIONS = { C: MODEL_CGB_C, D: MODEL_CGB_D, E: MODEL_CGB_E, AGB: MODEL_AGB };
 // NR10 write while a sweep calculation's reload timer has just expired, CGB-C double speed
 // (SameBoy nr10_write_glitch: "Two of my CGB-Cs, CGB-A" instance table).
 const NR10_CORRUPTION = [7, 7, 5, 7, 3, 3, 5, 7];
@@ -8231,6 +8402,26 @@ function envelopeWriteGlitch(ch, val) {
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
 
+// The PSG at the boot ROM's hand-over (PC=0100) as Gambatte sets it, setPostBiosState (initstate.cpp):
+//   spu.cycleCounter = (cgb ? 0x1E00 : 0x2400) | (cc >> 1 & 0x1FF)      -> frame sequencer position (>> 12) & 7
+//   ch1.duty.pos = cgb ? 6 : 3
+//   ch1.duty.nextPosUpdate = (spu.cycleCounter & ~1) + (cgb ? (37 - agb) * 2 : 69 * 2)
+// with cc = 0x102A0 (+4 on the AGB) / 0x102A0 + 0x8D2C, so cc >> 1 is even and the next duty step is
+// exactly that many 2 MHz ticks ahead. Gambatte's values for the CGB hold for a CGB-flagged cartridge
+// (the compat-mode boot path of a DMG cartridge takes longer and is not covered by them).
+// DMG cross-check against the boot ROM itself: its listing's instruction sequence (VRAM clear, NR52=80
+// NR11=80 NR12=F3, logo, the scroll loop polling LY=90 with the two NR13/NR14 notes at H=62/64, logo and
+// header check, FF50 write) run through this core from power-on to PC=0100 takes 23440324 cycles: with
+// Gambatte's power-on DIV phase (setInitState: cc = 8, divLastUpdate = 0) DIV ends at 0xABCC (mooneye
+// boot_div), the NR52 and last NR14 writing instructions start 23210896 and 5621852 cycles before, and the APU this core
+// computes from those writes is at frame-sequencer step 1 with ch1 at duty position 2, 24 cycles before
+// its step to 3 - the same steps as Gambatte's position 3 with the next step 276 cycles ahead.
+// (No CGB boot ROM listing is at hand; the CGB values rest on Gambatte alone.)
+function postBootPsg(cgb, agb) {
+    const count = cgb ? 0x1E00 : 0x2400;
+    return { fsPos: (count >> 12) & 7, pos: cgb ? 6 : 3, next: cgb ? (37 - (agb ? 1 : 0)) * 2 : 69 * 2 };
+}
+
 const DMG_POWER_ON_WAVE = [0x84, 0x40, 0x43, 0xAA, 0x2D, 0x78, 0x92, 0x3C, 0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA];
 
 class APU {
@@ -8246,7 +8437,8 @@ class APU {
         this.cgbMode = true;
         this.mmu = null;
         // CGB revision for the quirks SameBoy models per revision ('C' stands for CGB-0..C,
-        // 'D', 'E'). Configuration, not machine state. SameSuite targets CGB-E.
+        // 'D', 'E'; 'AGB' = Game Boy Advance, also selected by cpu.gbaMode). Configuration, not machine state.
+        // SameSuite targets CGB-E.
         this.cgbRevision = 'E';
 
         // Audio Registers
@@ -8538,7 +8730,10 @@ class APU {
 
     // Hardware model number (MODEL_*), from cgbMode and cgbRevision.
     get model() {
-        return this.cgbMode ? (CGB_REVISIONS[this.cgbRevision] ?? MODEL_CGB_E) : MODEL_DMG;
+        if (!this.cgbMode) return MODEL_DMG;
+        // AGB: cgbRevision 'AGB', or the machine's AGB switch (cpu.gbaMode, reached through mmu.ioHandler)
+        const io = this.mmu && this.mmu.ioHandler;
+        return io && io.cpu && io.cpu.gbaMode ? MODEL_AGB : (CGB_REVISIONS[this.cgbRevision] ?? MODEL_CGB_E);
     }
 
     // CGB double speed: the APU then gets one 2 MHz tick per CPU M-cycle instead of two.
@@ -8641,6 +8836,21 @@ class APU {
             return;
         }
         this.setPostBootState();
+        if (this.mmu !== null && this.mmu.sgbModel) this.sgbPostBootState();
+    }
+
+    // Super Game Boy: its boot ROM plays no chime (Pan Docs "Power Up Sequence": NR52 = $F0, channel 1 not
+    // running). The registers keep what it wrote (NR11 $80, NR12 $F3, NR50 $77, NR51 $F3) and the final NR13 $C1 / NR14 $07 (no trigger).
+    // Runs after setPostBootState, whose channel-1 duty state is the chime's (postBootPsg): a channel never triggered
+    // since the APU's power-on has its duty unit where power-on left it (position 0, no step pending - PulseChannel.reset;
+    // Gambatte DutyUnit: nextPosUpdate disabled until the first trigger). The frame sequencer keeps the DMG hand-over's step.
+    sgbPostBootState() {
+        const ch1 = this.ch1;
+        ch1.enabled = false;
+        ch1.vol = 0;
+        this.nr14 = 0x07;
+        ch1.dutyPos = 0; ch1.timer = 0;
+        ch1.gPos = 0; ch1.gNext = -1;
     }
 
     // Register state the boot ROM leaves behind (its chime ran on channel 1, which is
@@ -8655,19 +8865,35 @@ class APU {
         ch1.enabled = true;
         ch1.vol = 0;
         ch1.envRunning = false;
-        // The chime's last note: NR13=C1 NR14=87 (frequency 7C1, a duty step every 252 cycles); the
-        // duty position / step phase it has reached at the hand-over is a property of the boot ROM
-        // FITTED to Gambatte ch1_init_pos_1..8 (hardware): not derived from the boot ROM. A derivation
-        // needs the chime loop's cycle counts and the APU power-on write time relative to DIV, which the
-        // boot ROM disassembly gives only together with the unmodelled boot ROM's exact DIV phase.
+        // The chime's last note: NR13=C1 NR14=87 (frequency 7C1, a duty step every 252 cycles).
         this.nr13 = 0xC1; this.nr14 = 0x87;
         ch1.freq = 0x7C1;
-        // Frame sequencer step at the hand-over: the DMG boot ROM powers the APU on early and
-        // the number of DIV-APU events since then leaves the sequencer one step ahead of the
-        // CGB boot ROM's (FITTED, not derived; Gambatte ch2_init_env_counter_timing_2..4, reset_env_counter_timing_11).
-        this.fsStep = this.cgbMode ? 0 : 1;
         ch1.dutyLatch = ch1.duty;
-        if (this.cgbMode) { ch1.dutyPos = 6; ch1.timer = 146; } else { ch1.dutyPos = 2; ch1.timer = 22; }
+        const io = this.mmu && this.mmu.ioHandler;
+        const p = postBootPsg(this.cgbMode, !!(io && io.cpu && io.cpu.gbaMode));
+        // Frame sequencer. Gambatte clocks the length counters when its tick counter crosses a
+        // multiple of 0x2000 (length_counter.cpp: ((cc >> 13) + n) << 13), the sweep at multiples of
+        // 0x4000 (channel1.cpp SweepUnit: ((cc + 2 + cgb * 2) >> 14) + period) << 14) and the envelopes
+        // at 0x1000 mod 0x8000 (envelope_unit.cpp: cc - ((cc - 0x1000) & 0x7FFF) + period * 0x8000).
+        // This core's step s (length on even steps, sweep on 2 and 6, envelope on 7) is therefore the
+        // crossing into Gambatte position (s + 2) & 7, and fsStep, the step about to run, is the
+        // current position - 1: CGB 1 -> 0, DMG 2 -> 1. (The phase within the step, the counter's low
+        // 12 bits, is DIV's: (cc >> 1) & 0x1FF over 0xE00 / 0x400 is (DIV counter >> 1) & 0xFFF for
+        // DIV 0x1EA0 / 0xABCC, which io.reset() gives fsTimer.)
+        this.fsStep = (p.fsPos - 1) & 7;
+        // Duty unit: the step at Gambatte's nextPosUpdate, `p.next` 2 MHz ticks = 2 * p.next CPU
+        // cycles away (normal speed); this core's countdown counts the same cycles to the same step.
+        // (DMG: 276 cycles, more than one period of 252 - Gambatte's position 3 holds that long.)
+        ch1.dutyPos = p.pos;
+        ch1.timer = p.next * APU_TICK;
+        // The shadow of Gambatte's PSG (see pulseNearStep) starts from the same state: ticks counted
+        // from the hand-over (lastUpdate_ = cc - 1: PSG::loadState with spu.lastUpdate = 0). Its bits
+        // below the step are left 0 (Gambatte: DIV's phase, even like 0): the shadow only uses tick
+        // differences and parity, and gDivReset / gPowerOn move the pending steps with the count.
+        this.gCount = p.fsPos << 12;
+        ch1.gPeriod = (2048 - ch1.freq) * 2;
+        ch1.gPos = p.pos;
+        ch1.gNext = this.gCount + p.next;
     }
 
     step(cycles) {
@@ -9045,6 +9271,15 @@ class APU {
         // fsStep is the step about to run (used by the NRx4 extra-clocking rules).
         const step = this.fsStep;
 
+        // AGB: channel 3 stopped by its length counter keeps another wave byte as its sample (SameBoy GB_apu_div_event,
+        // `is_active[GB_WAVE] && model > GB_MODEL_CGB_E`): sample_countdown 0 (read due on the next tick) - the byte
+        // ((index + 1) & 0xF) >> 1, countdown 9 - byte 0. Countdown n = a read n + 1 ticks ahead (WaveChannel.trigger).
+        const ch3 = this.ch3;
+        if ((step & 1) === 0 && ch3.enabled && ch3.lenEnabled && ch3.len === 1 && this.model > MODEL_CGB_E) {
+            const n = Math.ceil(ch3.timer / APU_TICK) - 1;
+            if (n === 0) ch3.sampleBuf = ch3.waveRam[((ch3.pos + 1) & 0xF) >> 1];
+            else if (n === 9) ch3.sampleBuf = ch3.waveRam[0];
+        }
         if ((step & 1) === 0) { // 0, 2, 4, 6 -> Length
             this.ch1.tickLength();
             this.ch2.tickLength();
@@ -9109,6 +9344,7 @@ class APU {
         if (rm & 2) right += s2;
         if (rm & 4) right += s3;
         if (rm & 8) right += s4;
+        if (this.model > MODEL_CGB_E) { left = this.agbMix(s1, s2, s3, s4, lm); right = this.agbMix(s1, s2, s3, s4, rm); }
 
         // Master Volume (NR50)
         // Vol is 0-7, mapped to 1-8.
@@ -9159,6 +9395,22 @@ class APU {
         this.head = (this.head + 1) & mask;
 
         this.count++;
+    }
+
+    // AGB mixer (SameBoy apu.c update_sample_internal / GB_apu_is_DAC_enabled for `model > GB_MODEL_CGB_E`; Pan Docs
+    // "Game Boy Advance audio"): mixing is digital, there are no channel DACs. Per channel SameBoy outputs
+    // 0xF - x with x = 2 * sample + bias when routed (NR51), else a silence value; bias = the current volume of an
+    // active pulse / noise channel; channel 3 is inverted (sample ^ 0xF, bias 0) and its silence is 14 (pulse /
+    // noise: 0). This mixer adds samples with the opposite sign and half the scale (CGB: x = 2 * sample, here
+    // sample), so the same channel term is x / 2. s1..s4: the channels' mean samples over this output sample.
+    agbMix(s1, s2, s3, s4, mask) {
+        const c1 = this.ch1, c2 = this.ch2, c4 = this.ch4;
+        let v = 0;
+        if ((mask & 1) && !c1.muted) v += s1 + (c1.enabled ? c1.vol / 2 : 0);
+        if ((mask & 2) && !c2.muted) v += s2 + (c2.enabled ? c2.vol / 2 : 0);
+        v += (mask & 4) && !this.ch3.muted ? 15 - s3 : 7;
+        if ((mask & 8) && !c4.muted) v += s4 + (c4.enabled ? c4.vol / 2 : 0);
+        return v;
     }
 
     postBatch() {
@@ -9223,6 +9475,9 @@ class APU {
     waveIndex(addr) {
         const ch3 = this.ch3;
         if (!ch3.enabled) return addr - 0xFF30;
+        // AGB: no access while channel 3 plays - reads FF, writes ignored (SameBoy GB_apu_read / GB_apu_write,
+        // `model > GB_MODEL_CGB_E`; Gambatte Channel3::waveRamRead/Write agb_; Pan Docs "Wave pattern RAM")
+        if (this.model > MODEL_CGB_E) return -1;
         return ch3.accessIndex(this.cgbMode);
     }
 
@@ -9277,6 +9532,14 @@ class APU {
         return this.ch3.getOutput() | (this.ch4.getOutput() << 4);
     }
 
+    // PulseChannel.setFreq `old`: SameBoy GB_apu_write NR14/NR24 runs its >= $700 -> < $700 frequency-change step on
+    // CGB-D/E always, on every other model only when sample_countdown is odd ("On an AGB, as well as on CGB C and
+    // earlier ... it behaves slightly different"): SameSuite channel_1_freq_change_timing-A / -cgb0BC vs -cgbDE.
+    oldFreqChange() {
+        const m = this.model;
+        return m <= MODEL_CGB_C || m > MODEL_CGB_E;
+    }
+
     // NRx4 length-enable / trigger bookkeeping shared by all channels.
     // Returns true when the channel should be triggered.
     // Extra length clocking: if the next frame sequencer step doesn't clock
@@ -9323,7 +9586,7 @@ class APU {
                 this.nr14 = val;
                 const ch1 = this.ch1;
                 this.gFreq(ch1, (ch1.freq & 0x0FF) | ((val & 7) << 8));
-                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
+                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.oldFreqChange());
                 const wasActive = ch1.enabled;
                 if (this.writeLenTrigger(ch1, val, 64)) {
                     this.pulseNearStep(ch1, wasActive);
@@ -9340,7 +9603,7 @@ class APU {
                 this.nr24 = val;
                 const ch2 = this.ch2;
                 this.gFreq(ch2, (ch2.freq & 0x0FF) | ((val & 7) << 8));
-                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
+                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.oldFreqChange());
                 const wasActive = ch2.enabled;
                 if (this.writeLenTrigger(ch2, val, 64)) {
                     this.pulseNearStep(ch2, wasActive);
@@ -10214,7 +10477,881 @@ class NoiseChannel {
     }
 }
 
-return { MODEL_DMG, MODEL_CGB_C, MODEL_CGB_D, MODEL_CGB_E, APU };
+return { MODEL_DMG, MODEL_CGB_C, MODEL_CGB_D, MODEL_CGB_E, MODEL_AGB, APU };
+})();
+
+// ---- js/sgb-border.js ----
+__modules["sgb-border"] = (function () {
+// Original, procedurally generated 256x224 frame for the "default SGB border" option.
+// Nothing here is taken from Nintendo's built-in borders: a dark blue gradient with a faint
+// diagonal weave, a bevelled window around the 160x144 game area (at 48,40), a thin inset rule
+// and a diamond in each corner. Deterministic: the same pixels on every call.
+
+const W = 256, H = 224, GX = 48, GY = 40, GW = 160, GH = 144;
+
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function pack(r, g, b) {
+    r = r < 0 ? 0 : r > 255 ? 255 : r | 0;
+    g = g < 0 ? 0 : g > 255 ? 255 : g | 0;
+    b = b < 0 ? 0 : b > 255 ? 255 : b | 0;
+    return LITTLE_ENDIAN
+        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
+        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
+}
+
+// Returns a Uint32Array(256*224) of packed RGBA pixels (alpha 255); the pixels of the game
+// window (x 48..207, y 40..183) are 0 = transparent.
+function buildDefaultBorder() {
+    const out = new Uint32Array(W * H);
+    for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+            const inWin = x >= GX && x < GX + GW && y >= GY && y < GY + GH;
+            if (inWin) continue;
+            // base: vertical gradient, darker towards the corners
+            const t = y / (H - 1);
+            let r = 26 - 18 * t, g = 34 - 22 * t, b = 78 - 44 * t;
+            const cx = (x - W / 2) / (W / 2), cy = (y - H / 2) / (H / 2);
+            const vig = 1 - 0.22 * (cx * cx + cy * cy);
+            r *= vig; g *= vig; b *= vig;
+            // faint diagonal weave
+            if ((((x + y) >> 2) & 1) === 0) { r += 5; g += 6; b += 9; }
+            // inset rule 8 px from the screen edge
+            const ex = Math.min(x, W - 1 - x), ey = Math.min(y, H - 1 - y), e = Math.min(ex, ey);
+            if (e === 8) { r = 70; g = 120; b = 170; }
+            else if (e === 9) { r = 14; g = 22; b = 48; }
+            // corner diamonds (Manhattan distance to a point 20 px in from each corner)
+            const dxc = ex - 20, dyc = ey - 20;
+            const man = Math.abs(dxc) + Math.abs(dyc);
+            if (man <= 9) { r = 200; g = 170; b = 90; if (man >= 8) { r = 120; g = 96; b = 40; } else if (man <= 3) { r = 250; g = 232; b = 160; } }
+            // bevel around the game window
+            const dx = x < GX ? GX - x : (x >= GX + GW ? x - (GX + GW - 1) : 0);
+            const dy = y < GY ? GY - y : (y >= GY + GH ? y - (GY + GH - 1) : 0);
+            const d = Math.max(dx, dy);
+            if (d >= 1 && d <= 6) {
+                if (d === 1) { r = 2; g = 3; b = 8; }
+                else if (d <= 5) {
+                    const topLeft = dy >= dx ? y < GY : x < GX;
+                    const k = 6 - d; // 4..1, strongest next to the window
+                    if (topLeft) { r = 90 + 30 * k; g = 105 + 28 * k; b = 140 + 25 * k; }
+                    else { r = 30 - 4 * k; g = 36 - 5 * k; b = 62 - 8 * k; }
+                }
+            }
+            out[y * W + x] = pack(r, g, b);
+        }
+    }
+    return out;
+}
+
+const DEFAULT_BORDER_W = W;
+const DEFAULT_BORDER_H = H;
+
+return { buildDefaultBorder, DEFAULT_BORDER_W, DEFAULT_BORDER_H };
+})();
+
+// ---- js/sgb.js ----
+__modules["sgb"] = (function () {
+// Super Game Boy: command packets, colours, attributes, border and multiplayer joypad IDs.
+//
+// Protocol (writes to P1/JOYP, only P14=bit4 and P15=bit5 matter):
+//   $00 (both low)  : reset pulse, starts a 128-bit packet
+//   $20 (P14=0,P15=1): data bit 0     $10 (P14=1,P15=0): data bit 1
+//   $30 (both high) : idle, separates the pulses
+// A packet is 16 bytes, LSB first, followed by one stop bit. Commands may span
+// 1..7 packets; every packet starts with its own reset pulse.
+//
+// SGB handling only becomes active if the ROM header declares SGB support
+// (0x146 == 0x03 and old licensee 0x14B == 0x33), the cartridge runs on DMG hardware (never
+// for CGB carts) and the host has not switched the SGB features off (`enabled`).
+//
+// Implemented: PAL01/23/03/12, PAL_SET, PAL_TRN, PAL_PRI (flag only), ATTR_BLK/LIN/DIV/CHR,
+// ATTR_TRN, ATTR_SET, MASK_EN, MLT_REQ (joypad IDs, per-player input via setPlayerInput),
+// CHR_TRN, PCT_TRN (border), ICON_EN bit 2 (suppresses further commands), SOUND (decoded and
+// reported through onSound/onMute; no SNES audio is played). Parsed and stored, no effect:
+// ATRC_EN, TEST_EN, OBJ_TRN, SOU_TRN, PAL_PRI. Accepted and ignored: DATA_SND, DATA_TRN, JUMP
+// (they need a SNES CPU) and unknown codes (>= $1A are stubs on real hardware).
+//
+// Default border (setDefaultBorder): an original generated 256x224 frame (js/sgb-border.js),
+// shown while no game border has been transferred. Game borders always win.
+//
+// Display: the first display-related command attaches this object as the PPU's SGB output
+// (ppu.setSgbOutput): the line renderers then write shade indices 0..3 (after BGP/OBPx) into
+// `shades`, and frameDone() (called by the PPU at VBlank) colours them per 8x8 cell with the
+// four SGB palettes into the PPU's 160x144 frameBuffer. MASK_EN is applied there (the GB side
+// keeps rendering, so VRAM transfers work while the screen is frozen). VRAM transfers (*_TRN)
+// read the picture as displayed: the 4 KiB are re-encoded from the shades of the first frame
+// that was completely drawn after the command (tiles 0..255 = screen cells in reading order).
+// With a border (PCT_TRN received) and `showBorder`, `borderShown` is true and present()
+// draws a 256x224 picture (border, game picture at 48,40) to the canvas instead.
+const { Utils } = __modules["utils"];
+const { buildDefaultBorder } = __modules["sgb-border"];
+
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+function pack(r, g, b) {
+    return LITTLE_ENDIAN
+        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
+        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
+}
+// SNES colours are shown on a TV: plain x*255/31 scaling, no LCD correction.
+function rgb555(v) {
+    return pack(((v & 0x1F) * 255 / 31) | 0, (((v >> 5) & 0x1F) * 255 / 31) | 0, (((v >> 10) & 0x1F) * 255 / 31) | 0);
+}
+const BLACK = pack(0, 0, 0);
+
+const SGB_BORDER_W = 256;
+const SGB_BORDER_H = 224;
+const GAME_X = 48, GAME_Y = 40;
+// VBlanks after a *_TRN command until the transfer is read: the frame in which the command
+// arrived is only partly drawn, the next one is complete.
+const TRANSFER_WAIT = 2;
+const BLOBS = ['sysPal', 'atf', 'chr', 'pct', 'attr'];
+
+class SGB {
+    constructor(ppu) {
+        this.ppu = ppu;
+
+        // Host settings (not part of the machine state)
+        this.enabled = true;        // "Super Game Boy features"
+        this.showBorder = true;     // "Show SGB border"
+        this.onDisplayChange = null; // (borderShown) => void, called when borderShown changes
+        this.borderShown = false;
+        this.defaultBorder = 'off';  // 'off' | 'sgb-games' | 'always'
+        this.hostPlayers = 4;        // pads the host provides (players above it press nothing)
+        this.pads = [null, {}, {}, {}]; // buttons of players 2-4 (player 1 is the IO's own pad)
+        this._soundCbs = [];
+        this._muteCbs = [];
+        this._playerCbs = [];
+        this._lastPlayers = 1;
+        this._pt = new Uint32Array(4); // plain DMG colours while only the default border is shown
+        this._defaultLayer = null;
+
+        // Packet receiver
+        this.packet = new Uint8Array(16);
+        this.bitIndex = 0;      // bits received in the current packet (0..128)
+        this.prevState = 3;     // previous P14/P15 state (0..3)
+        this.receiving = false; // between a reset pulse and the end of the packet
+        this.cmdBuf = new Uint8Array(7 * 16);
+        this.cmdPackets = 0;    // total packets expected for the current command
+        this.cmdGot = 0;        // packets received so far
+
+        // Machine state
+        this.active = false;    // a packet start was seen
+        this.colour = false;    // a display command was received: the SGB colours the picture
+        this.pal = new Uint16Array(16);     // palettes 0-3 x colours 0-3 (colour 0 shared)
+        this.attr = new Uint8Array(360);    // palette per 8x8 cell, 20x18
+        this.sysPal = new Uint8Array(4096); // PAL_TRN: 512 system palettes
+        this.atf = new Uint8Array(4050);    // ATTR_TRN: 45 attribute files
+        this.chr = new Uint8Array(8192);    // CHR_TRN: 256 border tiles, 4bpp SNES format
+        this.pct = new Uint8Array(0x880);   // PCT_TRN: 32x28 map + palettes 4-7
+        this.hasBorder = false;
+        this.mlt = 0;           // MLT_REQ: players - 1 (0, 1, 3; 2 = the invalid mode: three joypads)
+        this.player = 0;        // current joypad (0..3)
+        this.palPri = false;
+        this.muted = false;         // SOUND: mute on (volume A = 3)
+        this.iconBits = 0;          // ICON_EN disable bits (bit 2: no further commands)
+        this.attractDisable = false;// ATRC_EN
+        this.testEn = false;        // TEST_EN
+        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] }; // OBJ_TRN
+        this.pendCmd = -1;      // *_TRN command waiting for its frame
+        this.pendArg = 0;
+        this.pendWait = 0;
+
+        // Output (host side)
+        this.shades = new Uint32Array(160 * 144); // written by the PPU while attached
+        this.shown = new Uint32Array(160 * 144);  // last displayed (not frozen) picture
+        this.pal32 = new Uint32Array(16);
+        this.out32 = null;
+        this.borderImage = null;
+        this.border32 = null;
+        this.borderLayer = null;  // border pixels, 0 = transparent
+        this.borderDirty = true;
+        this._b64 = {};
+        this.updatePal32();
+    }
+
+    reset() {
+        this.receiving = false;
+        this.bitIndex = 0;
+        this.prevState = 3;
+        this.packet.fill(0);
+        this.cmdPackets = 0;
+        this.cmdGot = 0;
+        this.active = false;
+        this.colour = false;
+        this.pal.fill(0);
+        this.attr.fill(0);
+        this.sysPal.fill(0);
+        this.atf.fill(0);
+        this.chr.fill(0);
+        this.pct.fill(0);
+        this.hasBorder = false;
+        this.mlt = 0;
+        this.player = 0;
+        this.palPri = false;
+        this.iconBits = 0;
+        this.attractDisable = false;
+        this.testEn = false;
+        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] };
+        this.pendCmd = -1;
+        this.pendArg = 0;
+        this.pendWait = 0;
+        this.shown.fill(0);
+        this._b64 = {};
+        this.updatePal32();
+        this.syncOutput();
+        this.setMuted(false);
+        this.emitPlayers();
+    }
+
+    isSgbRom() {
+        const mmu = this.ppu && this.ppu.mmu;
+        const rom = mmu && mmu.rom;
+        return this.enabled && !!rom && rom.length > 0x14B && rom[0x146] === 0x03 && rom[0x14B] === 0x33 && !mmu.cgbHardware;
+    }
+
+    // ---- Host settings ---------------------------------------------------------
+
+    setEnabled(on) {
+        on = !!on;
+        if (on === this.enabled) return;
+        this.enabled = on;
+        if (!on) {
+            this.receiving = false;
+            if (this.ppu && this.ppu.setSgbMask) this.ppu.setSgbMask(0);
+        }
+        this.syncOutput();
+    }
+
+    setShowBorder(on) {
+        this.showBorder = !!on;
+        this.syncOutput();
+    }
+
+    // 'off': only game borders. 'sgb-games': also the generated frame for SGB-capable carts that
+    // have not sent a border. 'always': also for every DMG cart (never for CGB carts/hardware).
+    setDefaultBorder(mode) {
+        if (mode !== 'off' && mode !== 'sgb-games' && mode !== 'always') mode = 'off';
+        this.defaultBorder = mode;
+        this.syncOutput();
+    }
+
+    // Call after a ROM has been loaded if reset() has not run since (reset() does it too).
+    refresh() { this.syncOutput(); }
+
+    get colouring() { return this.enabled && this.colour; }
+    get gameBorder() { return this.enabled && this.colour && this.hasBorder; }
+
+    defaultBorderApplies() {
+        if (this.defaultBorder === 'off' || this.gameBorder) return false;
+        const mmu = this.ppu && this.ppu.mmu;
+        if (!mmu || mmu.cgbHardware || mmu.cgbMode) return false;
+        return this.defaultBorder === 'always' ? true : this.isSgbRom();
+    }
+
+    // Attaches / detaches the PPU output stage and updates borderShown. The output stage is also
+    // attached (plain DMG colours) when only the default border is shown, so present() is used.
+    syncOutput() {
+        const ppu = this.ppu;
+        const attach = this.showBorder ? (this.colouring || this.defaultBorderApplies()) : this.colouring;
+        if (ppu && typeof ppu.setSgbOutput === 'function') ppu.setSgbOutput(attach ? this : null);
+        this.borderDirty = true;
+        this.updateDisplay();
+    }
+
+    updateDisplay() {
+        const shown = this.showBorder && (this.gameBorder || this.defaultBorderApplies());
+        if (shown === this.borderShown) return;
+        this.borderShown = shown;
+        if (this.onDisplayChange) this.onDisplayChange(shown);
+    }
+
+    // ---- Host callbacks ---------------------------------------------------------
+
+    // cb(request) for every SOUND command; returns an unsubscribe function.
+    onSound(cb) { return this.addCb(this._soundCbs, cb); }
+    // cb(muted, { fade: true }) when the SGB mute state changes (SOUND volume A = 3 -> mute on).
+    onMute(cb) { return this.addCb(this._muteCbs, cb); }
+    // cb(players) when MLT_REQ changes the number of players (1, 2 or 4).
+    onPlayersChange(cb) { return this.addCb(this._playerCbs, cb); }
+    addCb(list, cb) {
+        if (typeof cb !== 'function') return () => {};
+        list.push(cb);
+        return () => { const i = list.indexOf(cb); if (i >= 0) list.splice(i, 1); };
+    }
+    setMuted(on, notify = true) {
+        on = !!on;
+        if (on === this.muted) return;
+        this.muted = on;
+        if (notify) for (const cb of this._muteCbs.slice()) cb(on, { fade: true });
+    }
+    emitPlayers() {
+        const n = this.players;
+        if (n === this._lastPlayers) return;
+        this._lastPlayers = n;
+        for (const cb of this._playerCbs.slice()) cb(n);
+    }
+
+    // ---- Multiplayer host API ---------------------------------------------------
+
+    // Number of active players requested by MLT_REQ: 1, 2 or 4.
+    get players() { return this.mlt === 0 ? 1 : this.mlt + 1; }
+    // Pads the host provides (1-4). Players above it read as "no buttons pressed".
+    setPlayers(n) { n = n | 0; this.hostPlayers = n < 1 ? 1 : n > 4 ? 4 : n; }
+    // Buttons of player 2-4 (index 1..3): { a, b, select, start, right, left, up, down }.
+    // Player 1 (index 0) is the normal joypad of the IO.
+    setPlayerInput(player, buttons) {
+        player |= 0;
+        if (player < 1 || player > 3) return;
+        this.pads[player] = buttons && typeof buttons === 'object' ? buttons : {};
+    }
+
+    // ---- Joypad ------------------------------------------------------------------
+
+    // Called by IO on every write to P1.
+    handleJoypadWrite(val) {
+        const state = (val >> 4) & 3; // bit0 = P14, bit1 = P15
+        const prev = this.prevState;
+        this.prevState = state;
+
+        // MLT_REQ: the next joypad is selected when P15 goes from low to high - in a mode with an even number of
+        // joypads (2 or 4: mlt odd). Every rising edge counts, also the ones inside the packets a game sends
+        // (the reset pulse, each '1' bit and the stop bit): SameSuite sgb/command_mlt_req.
+        if ((this.mlt & 1) && (state & 2) && !(prev & 2)) this.player = (this.player + 1) & this.mlt;
+
+        if (state === 0) {
+            if (!this.isSgbRom()) return;
+            this.active = true;
+            this.receiving = true;
+            this.bitIndex = 0;
+            this.packet.fill(0);
+            return;
+        }
+
+        if (!this.receiving || state === 3) return;
+        // A bit is a pulse: only count it when preceded by idle (or the reset pulse). Repeated
+        // writes of the same level (wide pulses) are one pulse. A direct change between the two
+        // data levels ($10 <-> $20) is a falling edge on the other line: a new bit as well.
+        if (prev === state) return;
+        if (prev !== 3 && prev !== 0 && !(prev === 1 && state === 2) && !(prev === 2 && state === 1)) return;
+
+        const bit = state === 1 ? 1 : 0; // $10 -> 1, $20 -> 0
+        if (bit) this.packet[this.bitIndex >> 3] |= 1 << (this.bitIndex & 7);
+        this.bitIndex++;
+
+        if (this.bitIndex === 128) {
+            // Packet complete (the stop bit that follows is ignored)
+            this.receiving = false;
+            this.packetComplete();
+        }
+    }
+
+    // P1 read with MLT_REQ active: the joypad ID while both lines are high, no buttons for
+    // players 2-4. -1: read the joypad normally.
+    readJoypad(joypadState) {
+        if (!this.mlt || !this.enabled) return -1;
+        const sel = joypadState & 0x30;
+        if (sel === 0x30) return 0xC0 | 0x30 | (0x0F - this.player);
+        if (this.player !== 0) {
+            const b = this.player < this.hostPlayers ? this.pads[this.player] || {} : {};
+            let out = 0x0F;
+            if (!(sel & 0x20)) {
+                if (b.a) out &= ~1;
+                if (b.b) out &= ~2;
+                if (b.select) out &= ~4;
+                if (b.start) out &= ~8;
+            }
+            if (!(sel & 0x10)) {
+                if (b.right) out &= ~1;
+                if (b.left) out &= ~2;
+                if (b.up) out &= ~4;
+                if (b.down) out &= ~8;
+            }
+            return 0xC0 | sel | out;
+        }
+        return -1;
+    }
+
+    // ---- Commands ----------------------------------------------------------------
+
+    packetComplete() {
+        if (this.cmdGot === 0) {
+            let n = this.packet[0] & 7;
+            if (n === 0) n = 1;
+            this.cmdPackets = n;
+            this.cmdBuf.fill(0);
+        }
+        this.cmdBuf.set(this.packet, this.cmdGot * 16);
+        this.cmdGot++;
+        if (this.cmdGot >= this.cmdPackets) {
+            this.cmdGot = 0;
+            this.processCommand(this.cmdBuf[0] >> 3, this.cmdBuf);
+        }
+    }
+
+    processCommand(cmd, d) {
+        const w = (i) => d[i] | (d[i + 1] << 8);
+        if ((this.iconBits & 4) && cmd !== 0x0E) return; // ICON_EN: "register file transfer" off
+        switch (cmd) {
+            case 0x00: this.setPals(0, 1, d); break;   // PAL01
+            case 0x01: this.setPals(2, 3, d); break;   // PAL23
+            case 0x02: this.setPals(0, 3, d); break;   // PAL03
+            case 0x03: this.setPals(1, 2, d); break;   // PAL12
+            case 0x04: this.startColour(); this.attrBlk(d); break;
+            case 0x05: this.startColour(); this.attrLin(d); break;
+            case 0x06: this.startColour(); this.attrDiv(d); break;
+            case 0x07: this.startColour(); this.attrChr(d); break;
+            case 0x0A: { // PAL_SET
+                this.startColour();
+                for (let p = 0; p < 4; p++) {
+                    const id = w(1 + p * 2) & 0x1FF;
+                    for (let c = 0; c < 4; c++) {
+                        const o = (id * 4 + c) * 2;
+                        this.pal[p * 4 + c] = (this.sysPal[o] | (this.sysPal[o + 1] << 8)) & 0x7FFF;
+                    }
+                }
+                this.shareColour0(this.pal[0]);
+                const flags = d[9];
+                if (flags & 0x80) this.applyAtf(flags & 0x3F);
+                if (flags & 0x40) this.ppu.setSgbMask(0);
+                break;
+            }
+            case 0x0B: this.requestTransfer(cmd, 0); break;      // PAL_TRN
+            case 0x08: this.doSound(d); break;                    // SOUND
+            case 0x09: break;                                     // SOU_TRN: APU data, not played
+            case 0x0C: this.attractDisable = (d[1] & 1) !== 0; break; // ATRC_EN
+            case 0x0D: this.testEn = (d[1] & 1) !== 0; break;     // TEST_EN
+            case 0x0E: this.iconBits = d[1] & 7; break;           // ICON_EN
+            case 0x0F: case 0x10: case 0x12: break;               // DATA_SND, DATA_TRN, JUMP: SNES only
+            case 0x18:                                            // OBJ_TRN: stored, not drawn
+                this.obj = { enable: (d[1] & 1) !== 0, changeColour: (d[1] & 2) !== 0,
+                    palettes: [w(2) & 0x1FF, w(4) & 0x1FF, w(6) & 0x1FF, w(8) & 0x1FF] };
+                break;
+            case 0x11: {                                          // MLT_REQ
+                // Mode 3 = 4 players, 1 = 2 players, 0 = one. The invalid mode 2 acts as three joypads whose
+                // counter takes one extra step (a glitched player 3; SameSuite sgb/command_mlt_req). The
+                // current joypad is ANDed with the new mode (players - 1); a switch from one player starts at 0.
+                this.mlt = d[1] & 3;
+                if (this.mlt === 2) this.player++;
+                this.player &= this.mlt;
+                this.emitPlayers();
+                break;
+            }
+            case 0x13: this.requestTransfer(cmd, d[1]); break;   // CHR_TRN
+            case 0x14: this.requestTransfer(cmd, 0); break;      // PCT_TRN
+            case 0x15: this.requestTransfer(cmd, 0); break;      // ATTR_TRN
+            case 0x16:                                           // ATTR_SET
+                this.startColour();
+                this.applyAtf(d[1] & 0x3F);
+                if (d[1] & 0x40) this.ppu.setSgbMask(0);
+                break;
+            case 0x17:                                           // MASK_EN
+                this.startColour();
+                this.ppu.setSgbMask(d[1] & 3);
+                break;
+            case 0x19: this.palPri = (d[1] & 1) !== 0; break;    // PAL_PRI
+            default:
+                break; // sound / SNES data / unknown commands are accepted and ignored
+        }
+    }
+
+    // SOUND: decode per Pan Docs. Volume A = 3 (bits 2-3 both set) is "mute on"; any other
+    // volume turns the mute off again. The SNES sound engine itself is not emulated.
+    doSound(d) {
+        const attr = d[3];
+        const pitchA = attr & 3, volumeA = (attr >> 2) & 3, pitchB = (attr >> 4) & 3, volumeB = (attr >> 6) & 3;
+        const req = {
+            effectA: d[1], effectB: d[2], attributes: attr,
+            pitch: { a: pitchA, b: pitchB }, volume: { a: volumeA, b: volumeB },
+            pitchA, pitchB, volumeA, volumeB,
+            musicScore: d[4], mute: volumeA === 3,
+        };
+        for (const cb of this._soundCbs.slice()) cb(req);
+        this.setMuted(req.mute);
+    }
+
+    // The first display command switches the PPU to SGB output. Until the game sets palettes,
+    // all four show the host's DMG colours, so the picture does not change.
+    startColour() {
+        if (this.colour) return;
+        this.colour = true;
+        const cols = (this.ppu && this.ppu.colors) || [[255, 255, 255], [170, 170, 170], [85, 85, 85], [0, 0, 0]];
+        for (let p = 0; p < 4; p++) {
+            for (let c = 0; c < 4; c++) {
+                const [r, g, b] = cols[c];
+                this.pal[p * 4 + c] = (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10);
+            }
+        }
+        this.updatePal32();
+        this.syncOutput();
+    }
+
+    setPals(a, b, d) {
+        this.startColour();
+        const w = (i) => (d[i] | (d[i + 1] << 8)) & 0x7FFF;
+        for (let c = 1; c < 4; c++) {
+            this.pal[a * 4 + c] = w(1 + c * 2);
+            this.pal[b * 4 + c] = w(7 + c * 2);
+        }
+        this.shareColour0(w(1));
+    }
+
+    // Colour 0 is the backdrop, shared by all palettes (the last one written wins).
+    shareColour0(c0) {
+        for (let p = 0; p < 4; p++) this.pal[p * 4] = c0;
+        this.updatePal32();
+    }
+
+    updatePal32() {
+        for (let i = 0; i < 16; i++) this.pal32[i] = rgb555(this.pal[i]);
+        this.borderDirty = true; // the backdrop shows through the border
+    }
+
+    attrChanged() { this._b64.attr = null; }
+
+    attrBlk(d) {
+        const n = Math.min(d[1], 18);
+        for (let k = 0; k < n; k++) {
+            const o = 2 + k * 6;
+            const ctrl = d[o] & 7, p = d[o + 1];
+            const x1 = d[o + 2] & 0x1F, y1 = d[o + 3] & 0x1F, x2 = d[o + 4] & 0x1F, y2 = d[o + 5] & 0x1F;
+            const pin = p & 3, pout = (p >> 4) & 3;
+            let pline = (p >> 2) & 3, line = (ctrl & 2) !== 0;
+            // Changing only the inside or only the outside also changes the surrounding line.
+            if (ctrl === 1) { pline = pin; line = true; } else if (ctrl === 4) { pline = pout; line = true; }
+            for (let y = 0; y < 18; y++) {
+                for (let x = 0; x < 20; x++) {
+                    let v = -1;
+                    if (x < x1 || x > x2 || y < y1 || y > y2) { if (ctrl & 4) v = pout; }
+                    else if (x > x1 && x < x2 && y > y1 && y < y2) { if (ctrl & 1) v = pin; }
+                    else if (line) v = pline;
+                    if (v >= 0) this.attr[y * 20 + x] = v;
+                }
+            }
+        }
+        this.attrChanged();
+    }
+
+    attrLin(d) {
+        const n = Math.min(d[1], 110);
+        for (let k = 0; k < n; k++) {
+            const b = d[2 + k], line = b & 0x1F, p = (b >> 5) & 3;
+            if (b & 0x80) { if (line < 18) this.attr.fill(p, line * 20, line * 20 + 20); }
+            else if (line < 20) { for (let y = 0; y < 18; y++) this.attr[y * 20 + line] = p; }
+        }
+        this.attrChanged();
+    }
+
+    attrDiv(d) {
+        const b = d[1], c = d[2] & 0x1F;
+        const pBR = b & 3, pTL = (b >> 2) & 3, pLine = (b >> 4) & 3, horiz = (b & 0x40) !== 0;
+        for (let y = 0; y < 18; y++) {
+            for (let x = 0; x < 20; x++) {
+                const v = horiz ? y : x;
+                this.attr[y * 20 + x] = v < c ? pTL : (v === c ? pLine : pBR);
+            }
+        }
+        this.attrChanged();
+    }
+
+    attrChr(d) {
+        let x = d[1], y = d[2];
+        const n = Math.min(d[3] | (d[4] << 8), 360, (d.length - 6) * 4);
+        const vertical = (d[5] & 1) !== 0;
+        if (x >= 20 || y >= 18) return;
+        for (let i = 0; i < n; i++) {
+            this.attr[y * 20 + x] = (d[6 + (i >> 2)] >> (6 - 2 * (i & 3))) & 3;
+            if (vertical) { if (++y === 18) { y = 0; if (++x === 20) x = 0; } }
+            else if (++x === 20) { x = 0; if (++y === 18) y = 0; }
+        }
+        this.attrChanged();
+    }
+
+    applyAtf(n) {
+        if (n >= 45) return;
+        const base = n * 90;
+        for (let y = 0; y < 18; y++) {
+            for (let x = 0; x < 20; x++) {
+                this.attr[y * 20 + x] = (this.atf[base + y * 5 + (x >> 2)] >> (6 - 2 * (x & 3))) & 3;
+            }
+        }
+        this.attrChanged();
+    }
+
+    // ---- VRAM transfers --------------------------------------------------------
+
+    requestTransfer(cmd, arg) {
+        this.startColour(); // the transfer is read from the SGB's copy of the picture
+        this.pendCmd = cmd;
+        this.pendArg = arg;
+        // The transfer reads the first picture drawn completely after the command. Sent during
+        // active display that is the frame after the current one (two VBlanks away); sent during
+        // VBlank (this frame was already handed over) it is the next VBlank.
+        this.pendWait = this.ppu && this.ppu.ly >= 144 ? 1 : TRANSFER_WAIT;
+    }
+
+    // The 4 KiB a transfer receives: the displayed tiles 0..255 (20 per row) as 2bpp data.
+    readTransfer() {
+        const out = new Uint8Array(4096), s = this.shades;
+        for (let t = 0; t < 256; t++) {
+            const cx = t % 20, cy = (t / 20) | 0;
+            for (let r = 0; r < 8; r++) {
+                const base = (cy * 8 + r) * 160 + cx * 8;
+                let lo = 0, hi = 0;
+                for (let x = 0; x < 8; x++) {
+                    const v = s[base + x];
+                    lo = (lo << 1) | (v & 1);
+                    hi = (hi << 1) | ((v >> 1) & 1);
+                }
+                out[t * 16 + r * 2] = lo;
+                out[t * 16 + r * 2 + 1] = hi;
+            }
+        }
+        return out;
+    }
+
+    finishTransfer() {
+        const cmd = this.pendCmd, data = this.readTransfer();
+        this.pendCmd = -1;
+        switch (cmd) {
+            case 0x0B: this.sysPal.set(data); this._b64.sysPal = null; break;
+            case 0x13:
+                this.chr.set(data, (this.pendArg & 1) * 4096);
+                this._b64.chr = null;
+                this.borderDirty = true;
+                break;
+            case 0x14:
+                this.pct.set(data.subarray(0, this.pct.length));
+                this._b64.pct = null;
+                this.hasBorder = true;
+                this.borderDirty = true;
+                this.updateDisplay();
+                break;
+            case 0x15: this.atf.set(data.subarray(0, this.atf.length)); this._b64.atf = null; break;
+        }
+    }
+
+    // ---- Output --------------------------------------------------------------------
+
+    // Called by the PPU when a frame is complete (VBlank) while attached.
+    frameDone() {
+        if (this.pendCmd >= 0 && --this.pendWait <= 0) this.finishTransfer();
+        const mask = this.colouring ? this.ppu.sgbMask : 0;
+        if (mask !== 1) this.shown.set(this.shades); // 1 = freeze: keep the old picture
+        this.composeGame(mask);
+    }
+
+    composeGame(mask) {
+        if (!this.out32) this.out32 = new Uint32Array(this.ppu.frameBuffer.data.buffer);
+        const out = this.out32, pal32 = this.pal32;
+        if (!this.colouring) { // default border only: the plain DMG colours of the host
+            const cols = this.ppu.colors, pt = this._pt;
+            for (let c = 0; c < 4; c++) pt[c] = pack(cols[c][0], cols[c][1], cols[c][2]);
+            const sh = this.shades;
+            for (let i = 0; i < 160 * 144; i++) out[i] = pt[sh[i] & 3];
+            return;
+        }
+        if (mask === 2) { out.fill(BLACK); return; }
+        if (mask === 3) { out.fill(pal32[0]); return; }
+        const src = this.shown, attr = this.attr;
+        let i = 0;
+        for (let y = 0; y < 144; y++) {
+            const row = (y >> 3) * 20;
+            for (let cx = 0; cx < 20; cx++) {
+                const base = attr[row + cx] << 2;
+                for (let k = 0; k < 8; k++, i++) out[i] = pal32[base + (src[i] & 3)];
+            }
+        }
+    }
+
+    // Draws the border picture (border + game picture at 48,40) to a 2D context.
+    present(ctx) {
+        if (!this.borderImage) {
+            this.borderImage = typeof ImageData !== 'undefined'
+                ? new ImageData(SGB_BORDER_W, SGB_BORDER_H)
+                : { width: SGB_BORDER_W, height: SGB_BORDER_H, data: new Uint8ClampedArray(SGB_BORDER_W * SGB_BORDER_H * 4) };
+            this.border32 = new Uint32Array(this.borderImage.data.buffer);
+            this.borderLayer = new Uint32Array(SGB_BORDER_W * SGB_BORDER_H);
+            this.borderDirty = true;
+        }
+        if (this.borderDirty) this.renderBorder();
+        if (!this.out32) this.out32 = new Uint32Array(this.ppu.frameBuffer.data.buffer);
+        const out = this.out32, b = this.border32, layer = this.borderLayer;
+        for (let y = 0; y < 144; y++) {
+            let li = (y + GAME_Y) * SGB_BORDER_W + GAME_X, gi = y * 160;
+            for (let x = 0; x < 160; x++, li++, gi++) {
+                const l = layer[li];
+                b[li] = l !== 0 ? l : out[gi];
+            }
+        }
+        if (ctx) ctx.putImageData(this.borderImage, 0, 0);
+        return this.borderImage;
+    }
+
+    // Border layer from CHR_TRN tiles and the PCT_TRN map (colour 0 transparent), and the
+    // part of the picture outside the game area (backdrop where transparent).
+    renderBorder() {
+        this.borderDirty = false;
+        const layer = this.borderLayer, pct = this.pct, chr = this.chr;
+        if (!layer) return;
+        if (!this.gameBorder) { // generated default frame (window area transparent)
+            if (!this._defaultLayer) this._defaultLayer = buildDefaultBorder();
+            layer.set(this._defaultLayer);
+            this.border32.set(this._defaultLayer);
+            return;
+        }
+        const bp = new Uint32Array(64);
+        for (let i = 0; i < 64; i++) bp[i] = rgb555(pct[0x800 + i * 2] | (pct[0x801 + i * 2] << 8));
+        for (let ty = 0; ty < 28; ty++) {
+            for (let tx = 0; tx < 32; tx++) {
+                const e = pct[(ty * 32 + tx) * 2] | (pct[(ty * 32 + tx) * 2 + 1] << 8);
+                const t = (e & 0xFF) * 32, pb = ((e >> 10) & 3) * 16, hf = (e & 0x4000) !== 0, vf = (e & 0x8000) !== 0;
+                for (let r = 0; r < 8; r++) {
+                    const row = vf ? 7 - r : r;
+                    const p0 = chr[t + row * 2], p1 = chr[t + row * 2 + 1], p2 = chr[t + 16 + row * 2], p3 = chr[t + 17 + row * 2];
+                    let li = (ty * 8 + r) * SGB_BORDER_W + tx * 8;
+                    for (let c = 0; c < 8; c++, li++) {
+                        const bit = hf ? c : 7 - c;
+                        const idx = ((p0 >> bit) & 1) | (((p1 >> bit) & 1) << 1) | (((p2 >> bit) & 1) << 2) | (((p3 >> bit) & 1) << 3);
+                        layer[li] = idx ? bp[pb + idx] : 0;
+                    }
+                }
+            }
+        }
+        const b = this.border32, back = this.pal32[0];
+        for (let y = 0; y < SGB_BORDER_H; y++) {
+            const inY = y >= GAME_Y && y < GAME_Y + 144;
+            for (let x = 0; x < SGB_BORDER_W; x++) {
+                if (inY && x >= GAME_X && x < GAME_X + 160) continue;
+                const i = y * SGB_BORDER_W + x;
+                b[i] = layer[i] !== 0 ? layer[i] : back;
+            }
+        }
+    }
+
+    // ---- Save states ------------------------------------------------------------
+
+    blob(name) {
+        return this._b64[name] || (this._b64[name] = Utils.bytesToBase64(this[name]));
+    }
+
+    save() {
+        const out = {
+            active: this.active,
+            colour: this.colour,
+            pal: Array.from(this.pal),
+            hasBorder: this.hasBorder,
+            mlt: this.mlt,
+            player: this.player,
+            palPri: this.palPri,
+            muted: this.muted,
+            iconBits: this.iconBits,
+            attractDisable: this.attractDisable,
+            testEn: this.testEn,
+            obj: { enable: this.obj.enable, changeColour: this.obj.changeColour, palettes: this.obj.palettes.slice() },
+            pendCmd: this.pendCmd,
+            pendArg: this.pendArg,
+            pendWait: this.pendWait,
+            packet: Array.from(this.packet),
+            bitIndex: this.bitIndex,
+            prevState: this.prevState,
+            receiving: this.receiving,
+            cmdBuf: Array.from(this.cmdBuf),
+            cmdPackets: this.cmdPackets,
+            cmdGot: this.cmdGot,
+        };
+        // big tables as (cached) base64 strings: unchanged ones are shared by rewind snapshots
+        for (const k of BLOBS) out[k] = this.blob(k);
+        return out;
+    }
+
+    // Missing state (older savestates): SGB defaults (inactive, no colours, no border).
+    load(data) {
+        this.reset();
+        if (!data || typeof data !== 'object') return;
+        const num = (v, lo, hi, def) => (Number.isInteger(v) && v >= lo && v <= hi ? v : def);
+        this.active = !!data.active;
+        this.colour = !!data.colour;
+        if (Array.isArray(data.pal)) this.pal.set(data.pal.slice(0, 16).map((v) => v & 0x7FFF));
+        for (const k of BLOBS) {
+            if (typeof data[k] !== 'string') continue;
+            try {
+                const bytes = Utils.base64ToBytes(data[k]);
+                this[k].set(bytes.subarray(0, this[k].length));
+                if (k === 'attr') for (let i = 0; i < 360; i++) this.attr[i] &= 3;
+            } catch (e) { /* damaged: keep the default */ }
+        }
+        this._b64 = {};
+        this.hasBorder = !!data.hasBorder;
+        this.mlt = [0, 1, 2, 3].includes(data.mlt) ? data.mlt : 0;
+        this.player = num(data.player, 0, 3, 0) & this.mlt;
+        this.palPri = !!data.palPri;
+        this.iconBits = num(data.iconBits, 0, 7, 0);
+        this.attractDisable = !!data.attractDisable;
+        this.testEn = !!data.testEn;
+        if (data.obj && typeof data.obj === 'object') {
+            const p = Array.isArray(data.obj.palettes) ? data.obj.palettes : [];
+            this.obj = { enable: !!data.obj.enable, changeColour: !!data.obj.changeColour,
+                palettes: [0, 1, 2, 3].map((i) => num(p[i], 0, 511, 0)) };
+        }
+        this.setMuted(!!data.muted);
+        this.pendCmd = [0x0B, 0x13, 0x14, 0x15].includes(data.pendCmd) ? data.pendCmd : -1;
+        this.pendArg = num(data.pendArg, 0, 255, 0);
+        this.pendWait = num(data.pendWait, 0, TRANSFER_WAIT, 0);
+        if (Array.isArray(data.packet)) this.packet.set(data.packet.slice(0, 16));
+        this.bitIndex = num(data.bitIndex, 0, 127, 0);
+        this.prevState = num(data.prevState, 0, 3, 3);
+        this.receiving = !!data.receiving;
+        if (Array.isArray(data.cmdBuf)) this.cmdBuf.set(data.cmdBuf.slice(0, 112));
+        this.cmdPackets = num(data.cmdPackets, 0, 7, 0);
+        this.cmdGot = num(data.cmdGot, 0, 6, 0);
+        if (this.cmdGot >= Math.max(1, this.cmdPackets)) this.cmdGot = 0;
+        this.updatePal32();
+        this.syncOutput();
+        this.emitPlayers();
+    }
+}
+
+// ---- Super Game Boy hardware hand-over ---------------------------------------------------------
+// The SGB boot ROM (not shipped, not run) sends the cartridge header $0104-$014F to the SNES
+// through the same JOYP packet protocol that games use: six 16-byte packets (command $F1, $F3 ...
+// $FB, checksum byte, 14 header bytes, the bytes past $014F as zero). Pan Docs "Power Up Sequence":
+// the packet routine sends a set bit one M-cycle faster than a reset bit, so the time the boot ROM
+// takes - and with it the divider at the hand-over to $0100 - depends on the header ("static for a
+// given header"). The model: DIV counter (T-cycles, 16 bit) = base - 4 * (number of set bits sent).
+// `base` is FITTED to Mooneye boot_div-S / boot_div2-S (two headers that differ in the global
+// checksum only; both fit the one-M-cycle-per-bit slope exactly, as the same value for SGB and
+// SGB2). The boot ROM's wait of 4 VBlanks per packet, which groups the durations on the real
+// machine, is not modelled.
+// FITTED: base $DD74 is not derived. Any value from $DD74 to $DD77 passes boot_div-S / boot_div2-S
+// equally, so the tests leave the counter's low 2 bits unconstrained; $DD74 is the lowest of them.
+const SGB_BOOT = { base: 0xDD74 };
+
+// The first Super Game Boy runs its CPU at the SNES master clock / 5 (NTSC: 21.477272 MHz / 5 = 4.295454 MHz), 2.41 % faster than a
+// Game Boy (4.194304 MHz). The SGB2 has its own 4.194304 MHz crystal. Used by the host loop for pacing and audio rate (js/main.js);
+// the emulated machine itself counts cycles only.
+const SGB_CLOCK_RATIO = 21477272.727 / 5 / 4194304;
+
+// Set bits in the packets the SGB boot ROM sends for this ROM image (command bytes, checksums, header).
+function sgbBootBits(rom) {
+    const ones = (v) => { let n = 0; for (; v; v >>= 1) n += v & 1; return n; };
+    let total = 0;
+    for (let k = 0; k < 6; k++) {
+        let sum = 0;
+        for (let i = 0; i < 14; i++) {
+            const a = 0x104 + 14 * k + i;
+            const v = a <= 0x14F && rom && a < rom.length ? rom[a] : 0;
+            sum += v; total += ones(v);
+        }
+        total += ones(sum & 0xFF) + ones(0xF1 + 2 * k);
+    }
+    return total;
+}
+
+// Internal divider (T-cycle counter) when the SGB / SGB2 boot ROM hands over to the cartridge.
+function sgbBootDiv(rom) {
+    return (SGB_BOOT.base - 4 * sgbBootBits(rom)) & 0xFFFF;
+}
+
+return { SGB_BORDER_W, SGB_BORDER_H, SGB, SGB_BOOT, SGB_CLOCK_RATIO, sgbBootBits, sgbBootDiv };
 })();
 
 // ---- js/io.js ----
@@ -10222,6 +11359,7 @@ __modules["io"] = (function () {
 // Joypad (FF00), serial port (FF01/FF02), timer (FF04-FF07), gamepad polling
 // and CGB speed switch (FF4D).
 const { Bindings, BUTTON_ACTIONS, keyToken } = __modules["settings"];
+const { sgbBootDiv } = __modules["sgb"];
 
 // TIMA is clocked by the falling edge of one bit of the internal 16-bit
 // divider counter, selected by TAC bits 0-1 (00: 4096 Hz, 01: 262144 Hz,
@@ -10531,8 +11669,8 @@ class IO {
         }
         // Post-boot state: P1 reads CF (both groups selected); the internal divider
         // is at ABCC when the DMG boot ROM hands over at 0100.
-        this.joypadState = this.cgbHardware ? 0xFF : 0xCF; // CGB boot ROM leaves no group selected
-        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) + this.agbBootExtra() : DMG_BOOT_DIV;
+        this.joypadState = this.cgbHardware || this.mmu.sgbModel ? 0xFF : 0xCF; // CGB / SGB boot ROM leaves no group selected
+        this.divCounter = this.cgbHardware ? (this.mmu.cgbMode ? CGB_NATIVE_BOOT_DIV : CGB_BOOT_DIV) + this.agbBootExtra() : this.mmu.sgbModel ? sgbBootDiv(this.mmu.rom) : DMG_BOOT_DIV;
         this.serialClock = (this.divCounter & 0x100) !== 0; // flipped at each bit-7 fall since power-on, nothing else touched it
         if (this.mmu.apu) this.mmu.apu.fsTimer = this.divCounter & 0x1FFF; // frame sequencer follows DIV
         this.tima = 0;
@@ -11003,834 +12141,6 @@ class IO {
 }
 
 return { IO };
-})();
-
-// ---- js/sgb-border.js ----
-__modules["sgb-border"] = (function () {
-// Original, procedurally generated 256x224 frame for the "default SGB border" option.
-// Nothing here is taken from Nintendo's built-in borders: a dark blue gradient with a faint
-// diagonal weave, a bevelled window around the 160x144 game area (at 48,40), a thin inset rule
-// and a diamond in each corner. Deterministic: the same pixels on every call.
-
-const W = 256, H = 224, GX = 48, GY = 40, GW = 160, GH = 144;
-
-const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
-function pack(r, g, b) {
-    r = r < 0 ? 0 : r > 255 ? 255 : r | 0;
-    g = g < 0 ? 0 : g > 255 ? 255 : g | 0;
-    b = b < 0 ? 0 : b > 255 ? 255 : b | 0;
-    return LITTLE_ENDIAN
-        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
-        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
-}
-
-// Returns a Uint32Array(256*224) of packed RGBA pixels (alpha 255); the pixels of the game
-// window (x 48..207, y 40..183) are 0 = transparent.
-function buildDefaultBorder() {
-    const out = new Uint32Array(W * H);
-    for (let y = 0; y < H; y++) {
-        for (let x = 0; x < W; x++) {
-            const inWin = x >= GX && x < GX + GW && y >= GY && y < GY + GH;
-            if (inWin) continue;
-            // base: vertical gradient, darker towards the corners
-            const t = y / (H - 1);
-            let r = 26 - 18 * t, g = 34 - 22 * t, b = 78 - 44 * t;
-            const cx = (x - W / 2) / (W / 2), cy = (y - H / 2) / (H / 2);
-            const vig = 1 - 0.22 * (cx * cx + cy * cy);
-            r *= vig; g *= vig; b *= vig;
-            // faint diagonal weave
-            if ((((x + y) >> 2) & 1) === 0) { r += 5; g += 6; b += 9; }
-            // inset rule 8 px from the screen edge
-            const ex = Math.min(x, W - 1 - x), ey = Math.min(y, H - 1 - y), e = Math.min(ex, ey);
-            if (e === 8) { r = 70; g = 120; b = 170; }
-            else if (e === 9) { r = 14; g = 22; b = 48; }
-            // corner diamonds (Manhattan distance to a point 20 px in from each corner)
-            const dxc = ex - 20, dyc = ey - 20;
-            const man = Math.abs(dxc) + Math.abs(dyc);
-            if (man <= 9) { r = 200; g = 170; b = 90; if (man >= 8) { r = 120; g = 96; b = 40; } else if (man <= 3) { r = 250; g = 232; b = 160; } }
-            // bevel around the game window
-            const dx = x < GX ? GX - x : (x >= GX + GW ? x - (GX + GW - 1) : 0);
-            const dy = y < GY ? GY - y : (y >= GY + GH ? y - (GY + GH - 1) : 0);
-            const d = Math.max(dx, dy);
-            if (d >= 1 && d <= 6) {
-                if (d === 1) { r = 2; g = 3; b = 8; }
-                else if (d <= 5) {
-                    const topLeft = dy >= dx ? y < GY : x < GX;
-                    const k = 6 - d; // 4..1, strongest next to the window
-                    if (topLeft) { r = 90 + 30 * k; g = 105 + 28 * k; b = 140 + 25 * k; }
-                    else { r = 30 - 4 * k; g = 36 - 5 * k; b = 62 - 8 * k; }
-                }
-            }
-            out[y * W + x] = pack(r, g, b);
-        }
-    }
-    return out;
-}
-
-const DEFAULT_BORDER_W = W;
-const DEFAULT_BORDER_H = H;
-
-return { buildDefaultBorder, DEFAULT_BORDER_W, DEFAULT_BORDER_H };
-})();
-
-// ---- js/sgb.js ----
-__modules["sgb"] = (function () {
-// Super Game Boy: command packets, colours, attributes, border and multiplayer joypad IDs.
-//
-// Protocol (writes to P1/JOYP, only P14=bit4 and P15=bit5 matter):
-//   $00 (both low)  : reset pulse, starts a 128-bit packet
-//   $20 (P14=0,P15=1): data bit 0     $10 (P14=1,P15=0): data bit 1
-//   $30 (both high) : idle, separates the pulses
-// A packet is 16 bytes, LSB first, followed by one stop bit. Commands may span
-// 1..7 packets; every packet starts with its own reset pulse.
-//
-// SGB handling only becomes active if the ROM header declares SGB support
-// (0x146 == 0x03 and old licensee 0x14B == 0x33), the cartridge runs on DMG hardware (never
-// for CGB carts) and the host has not switched the SGB features off (`enabled`).
-//
-// Implemented: PAL01/23/03/12, PAL_SET, PAL_TRN, PAL_PRI (flag only), ATTR_BLK/LIN/DIV/CHR,
-// ATTR_TRN, ATTR_SET, MASK_EN, MLT_REQ (joypad IDs, per-player input via setPlayerInput),
-// CHR_TRN, PCT_TRN (border), ICON_EN bit 2 (suppresses further commands), SOUND (decoded and
-// reported through onSound/onMute; no SNES audio is played). Parsed and stored, no effect:
-// ATRC_EN, TEST_EN, OBJ_TRN, SOU_TRN, PAL_PRI. Accepted and ignored: DATA_SND, DATA_TRN, JUMP
-// (they need a SNES CPU) and unknown codes (>= $1A are stubs on real hardware).
-//
-// Default border (setDefaultBorder): an original generated 256x224 frame (js/sgb-border.js),
-// shown while no game border has been transferred. Game borders always win.
-//
-// Display: the first display-related command attaches this object as the PPU's SGB output
-// (ppu.setSgbOutput): the line renderers then write shade indices 0..3 (after BGP/OBPx) into
-// `shades`, and frameDone() (called by the PPU at VBlank) colours them per 8x8 cell with the
-// four SGB palettes into the PPU's 160x144 frameBuffer. MASK_EN is applied there (the GB side
-// keeps rendering, so VRAM transfers work while the screen is frozen). VRAM transfers (*_TRN)
-// read the picture as displayed: the 4 KiB are re-encoded from the shades of the first frame
-// that was completely drawn after the command (tiles 0..255 = screen cells in reading order).
-// With a border (PCT_TRN received) and `showBorder`, `borderShown` is true and present()
-// draws a 256x224 picture (border, game picture at 48,40) to the canvas instead.
-const { Utils } = __modules["utils"];
-const { buildDefaultBorder } = __modules["sgb-border"];
-
-const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
-function pack(r, g, b) {
-    return LITTLE_ENDIAN
-        ? (((255 << 24) | (b << 16) | (g << 8) | r) >>> 0)
-        : (((r << 24) | (g << 16) | (b << 8) | 255) >>> 0);
-}
-// SNES colours are shown on a TV: plain x*255/31 scaling, no LCD correction.
-function rgb555(v) {
-    return pack(((v & 0x1F) * 255 / 31) | 0, (((v >> 5) & 0x1F) * 255 / 31) | 0, (((v >> 10) & 0x1F) * 255 / 31) | 0);
-}
-const BLACK = pack(0, 0, 0);
-
-const SGB_BORDER_W = 256;
-const SGB_BORDER_H = 224;
-const GAME_X = 48, GAME_Y = 40;
-// VBlanks after a *_TRN command until the transfer is read: the frame in which the command
-// arrived is only partly drawn, the next one is complete.
-const TRANSFER_WAIT = 2;
-const BLOBS = ['sysPal', 'atf', 'chr', 'pct', 'attr'];
-
-class SGB {
-    constructor(ppu) {
-        this.ppu = ppu;
-
-        // Host settings (not part of the machine state)
-        this.enabled = true;        // "Super Game Boy features"
-        this.showBorder = true;     // "Show SGB border"
-        this.onDisplayChange = null; // (borderShown) => void, called when borderShown changes
-        this.borderShown = false;
-        this.defaultBorder = 'off';  // 'off' | 'sgb-games' | 'always'
-        this.hostPlayers = 4;        // pads the host provides (players above it press nothing)
-        this.pads = [null, {}, {}, {}]; // buttons of players 2-4 (player 1 is the IO's own pad)
-        this._soundCbs = [];
-        this._muteCbs = [];
-        this._playerCbs = [];
-        this._lastPlayers = 1;
-        this._pt = new Uint32Array(4); // plain DMG colours while only the default border is shown
-        this._defaultLayer = null;
-
-        // Packet receiver
-        this.packet = new Uint8Array(16);
-        this.bitIndex = 0;      // bits received in the current packet (0..128)
-        this.prevState = 3;     // previous P14/P15 state (0..3)
-        this.receiving = false; // between a reset pulse and the end of the packet
-        this.cmdBuf = new Uint8Array(7 * 16);
-        this.cmdPackets = 0;    // total packets expected for the current command
-        this.cmdGot = 0;        // packets received so far
-
-        // Machine state
-        this.active = false;    // a packet start was seen
-        this.colour = false;    // a display command was received: the SGB colours the picture
-        this.pal = new Uint16Array(16);     // palettes 0-3 x colours 0-3 (colour 0 shared)
-        this.attr = new Uint8Array(360);    // palette per 8x8 cell, 20x18
-        this.sysPal = new Uint8Array(4096); // PAL_TRN: 512 system palettes
-        this.atf = new Uint8Array(4050);    // ATTR_TRN: 45 attribute files
-        this.chr = new Uint8Array(8192);    // CHR_TRN: 256 border tiles, 4bpp SNES format
-        this.pct = new Uint8Array(0x880);   // PCT_TRN: 32x28 map + palettes 4-7
-        this.hasBorder = false;
-        this.mlt = 0;           // MLT_REQ: players - 1 (0, 1 or 3)
-        this.player = 0;        // current joypad (0..3)
-        this.palPri = false;
-        this.muted = false;         // SOUND: mute on (volume A = 3)
-        this.iconBits = 0;          // ICON_EN disable bits (bit 2: no further commands)
-        this.attractDisable = false;// ATRC_EN
-        this.testEn = false;        // TEST_EN
-        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] }; // OBJ_TRN
-        this.pendCmd = -1;      // *_TRN command waiting for its frame
-        this.pendArg = 0;
-        this.pendWait = 0;
-
-        // Output (host side)
-        this.shades = new Uint32Array(160 * 144); // written by the PPU while attached
-        this.shown = new Uint32Array(160 * 144);  // last displayed (not frozen) picture
-        this.pal32 = new Uint32Array(16);
-        this.out32 = null;
-        this.borderImage = null;
-        this.border32 = null;
-        this.borderLayer = null;  // border pixels, 0 = transparent
-        this.borderDirty = true;
-        this._b64 = {};
-        this.updatePal32();
-    }
-
-    reset() {
-        this.receiving = false;
-        this.bitIndex = 0;
-        this.prevState = 3;
-        this.packet.fill(0);
-        this.cmdPackets = 0;
-        this.cmdGot = 0;
-        this.active = false;
-        this.colour = false;
-        this.pal.fill(0);
-        this.attr.fill(0);
-        this.sysPal.fill(0);
-        this.atf.fill(0);
-        this.chr.fill(0);
-        this.pct.fill(0);
-        this.hasBorder = false;
-        this.mlt = 0;
-        this.player = 0;
-        this.palPri = false;
-        this.iconBits = 0;
-        this.attractDisable = false;
-        this.testEn = false;
-        this.obj = { enable: false, changeColour: false, palettes: [0, 0, 0, 0] };
-        this.pendCmd = -1;
-        this.pendArg = 0;
-        this.pendWait = 0;
-        this.shown.fill(0);
-        this._b64 = {};
-        this.updatePal32();
-        this.syncOutput();
-        this.setMuted(false);
-        this.emitPlayers();
-    }
-
-    isSgbRom() {
-        const mmu = this.ppu && this.ppu.mmu;
-        const rom = mmu && mmu.rom;
-        return this.enabled && !!rom && rom.length > 0x14B && rom[0x146] === 0x03 && rom[0x14B] === 0x33 && !mmu.cgbHardware;
-    }
-
-    // ---- Host settings ---------------------------------------------------------
-
-    setEnabled(on) {
-        on = !!on;
-        if (on === this.enabled) return;
-        this.enabled = on;
-        if (!on) {
-            this.receiving = false;
-            if (this.ppu && this.ppu.setSgbMask) this.ppu.setSgbMask(0);
-        }
-        this.syncOutput();
-    }
-
-    setShowBorder(on) {
-        this.showBorder = !!on;
-        this.syncOutput();
-    }
-
-    // 'off': only game borders. 'sgb-games': also the generated frame for SGB-capable carts that
-    // have not sent a border. 'always': also for every DMG cart (never for CGB carts/hardware).
-    setDefaultBorder(mode) {
-        if (mode !== 'off' && mode !== 'sgb-games' && mode !== 'always') mode = 'off';
-        this.defaultBorder = mode;
-        this.syncOutput();
-    }
-
-    // Call after a ROM has been loaded if reset() has not run since (reset() does it too).
-    refresh() { this.syncOutput(); }
-
-    get colouring() { return this.enabled && this.colour; }
-    get gameBorder() { return this.enabled && this.colour && this.hasBorder; }
-
-    defaultBorderApplies() {
-        if (this.defaultBorder === 'off' || this.gameBorder) return false;
-        const mmu = this.ppu && this.ppu.mmu;
-        if (!mmu || mmu.cgbHardware || mmu.cgbMode) return false;
-        return this.defaultBorder === 'always' ? true : this.isSgbRom();
-    }
-
-    // Attaches / detaches the PPU output stage and updates borderShown. The output stage is also
-    // attached (plain DMG colours) when only the default border is shown, so present() is used.
-    syncOutput() {
-        const ppu = this.ppu;
-        const attach = this.showBorder ? (this.colouring || this.defaultBorderApplies()) : this.colouring;
-        if (ppu && typeof ppu.setSgbOutput === 'function') ppu.setSgbOutput(attach ? this : null);
-        this.borderDirty = true;
-        this.updateDisplay();
-    }
-
-    updateDisplay() {
-        const shown = this.showBorder && (this.gameBorder || this.defaultBorderApplies());
-        if (shown === this.borderShown) return;
-        this.borderShown = shown;
-        if (this.onDisplayChange) this.onDisplayChange(shown);
-    }
-
-    // ---- Host callbacks ---------------------------------------------------------
-
-    // cb(request) for every SOUND command; returns an unsubscribe function.
-    onSound(cb) { return this.addCb(this._soundCbs, cb); }
-    // cb(muted, { fade: true }) when the SGB mute state changes (SOUND volume A = 3 -> mute on).
-    onMute(cb) { return this.addCb(this._muteCbs, cb); }
-    // cb(players) when MLT_REQ changes the number of players (1, 2 or 4).
-    onPlayersChange(cb) { return this.addCb(this._playerCbs, cb); }
-    addCb(list, cb) {
-        if (typeof cb !== 'function') return () => {};
-        list.push(cb);
-        return () => { const i = list.indexOf(cb); if (i >= 0) list.splice(i, 1); };
-    }
-    setMuted(on, notify = true) {
-        on = !!on;
-        if (on === this.muted) return;
-        this.muted = on;
-        if (notify) for (const cb of this._muteCbs.slice()) cb(on, { fade: true });
-    }
-    emitPlayers() {
-        const n = this.players;
-        if (n === this._lastPlayers) return;
-        this._lastPlayers = n;
-        for (const cb of this._playerCbs.slice()) cb(n);
-    }
-
-    // ---- Multiplayer host API ---------------------------------------------------
-
-    // Number of active players requested by MLT_REQ: 1, 2 or 4.
-    get players() { return this.mlt === 0 ? 1 : this.mlt + 1; }
-    // Pads the host provides (1-4). Players above it read as "no buttons pressed".
-    setPlayers(n) { n = n | 0; this.hostPlayers = n < 1 ? 1 : n > 4 ? 4 : n; }
-    // Buttons of player 2-4 (index 1..3): { a, b, select, start, right, left, up, down }.
-    // Player 1 (index 0) is the normal joypad of the IO.
-    setPlayerInput(player, buttons) {
-        player |= 0;
-        if (player < 1 || player > 3) return;
-        this.pads[player] = buttons && typeof buttons === 'object' ? buttons : {};
-    }
-
-    // ---- Joypad ------------------------------------------------------------------
-
-    // Called by IO on every write to P1.
-    handleJoypadWrite(val) {
-        const state = (val >> 4) & 3; // bit0 = P14, bit1 = P15
-        const prev = this.prevState;
-        this.prevState = state;
-
-        // MLT_REQ: the next joypad is selected when P15 goes from low to high
-        if (this.mlt && (state & 2) && !(prev & 2)) this.player = (this.player + 1) & this.mlt;
-
-        if (state === 0) {
-            if (!this.isSgbRom()) return;
-            this.active = true;
-            this.receiving = true;
-            this.bitIndex = 0;
-            this.packet.fill(0);
-            return;
-        }
-
-        if (!this.receiving || state === 3) return;
-        // A bit is a pulse: only count it when preceded by idle (or the reset pulse). Repeated
-        // writes of the same level (wide pulses) are one pulse. A direct change between the two
-        // data levels ($10 <-> $20) is a falling edge on the other line: a new bit as well.
-        if (prev === state) return;
-        if (prev !== 3 && prev !== 0 && !(prev === 1 && state === 2) && !(prev === 2 && state === 1)) return;
-
-        const bit = state === 1 ? 1 : 0; // $10 -> 1, $20 -> 0
-        if (bit) this.packet[this.bitIndex >> 3] |= 1 << (this.bitIndex & 7);
-        this.bitIndex++;
-
-        if (this.bitIndex === 128) {
-            // Packet complete (the stop bit that follows is ignored)
-            this.receiving = false;
-            this.packetComplete();
-        }
-    }
-
-    // P1 read with MLT_REQ active: the joypad ID while both lines are high, no buttons for
-    // players 2-4. -1: read the joypad normally.
-    readJoypad(joypadState) {
-        if (!this.mlt || !this.enabled) return -1;
-        const sel = joypadState & 0x30;
-        if (sel === 0x30) return 0xC0 | 0x30 | (0x0F - this.player);
-        if (this.player !== 0) {
-            const b = this.player < this.hostPlayers ? this.pads[this.player] || {} : {};
-            let out = 0x0F;
-            if (!(sel & 0x20)) {
-                if (b.a) out &= ~1;
-                if (b.b) out &= ~2;
-                if (b.select) out &= ~4;
-                if (b.start) out &= ~8;
-            }
-            if (!(sel & 0x10)) {
-                if (b.right) out &= ~1;
-                if (b.left) out &= ~2;
-                if (b.up) out &= ~4;
-                if (b.down) out &= ~8;
-            }
-            return 0xC0 | sel | out;
-        }
-        return -1;
-    }
-
-    // ---- Commands ----------------------------------------------------------------
-
-    packetComplete() {
-        if (this.cmdGot === 0) {
-            let n = this.packet[0] & 7;
-            if (n === 0) n = 1;
-            this.cmdPackets = n;
-            this.cmdBuf.fill(0);
-        }
-        this.cmdBuf.set(this.packet, this.cmdGot * 16);
-        this.cmdGot++;
-        if (this.cmdGot >= this.cmdPackets) {
-            this.cmdGot = 0;
-            this.processCommand(this.cmdBuf[0] >> 3, this.cmdBuf);
-        }
-    }
-
-    processCommand(cmd, d) {
-        const w = (i) => d[i] | (d[i + 1] << 8);
-        if ((this.iconBits & 4) && cmd !== 0x0E) return; // ICON_EN: "register file transfer" off
-        switch (cmd) {
-            case 0x00: this.setPals(0, 1, d); break;   // PAL01
-            case 0x01: this.setPals(2, 3, d); break;   // PAL23
-            case 0x02: this.setPals(0, 3, d); break;   // PAL03
-            case 0x03: this.setPals(1, 2, d); break;   // PAL12
-            case 0x04: this.startColour(); this.attrBlk(d); break;
-            case 0x05: this.startColour(); this.attrLin(d); break;
-            case 0x06: this.startColour(); this.attrDiv(d); break;
-            case 0x07: this.startColour(); this.attrChr(d); break;
-            case 0x0A: { // PAL_SET
-                this.startColour();
-                for (let p = 0; p < 4; p++) {
-                    const id = w(1 + p * 2) & 0x1FF;
-                    for (let c = 0; c < 4; c++) {
-                        const o = (id * 4 + c) * 2;
-                        this.pal[p * 4 + c] = (this.sysPal[o] | (this.sysPal[o + 1] << 8)) & 0x7FFF;
-                    }
-                }
-                this.shareColour0(this.pal[0]);
-                const flags = d[9];
-                if (flags & 0x80) this.applyAtf(flags & 0x3F);
-                if (flags & 0x40) this.ppu.setSgbMask(0);
-                break;
-            }
-            case 0x0B: this.requestTransfer(cmd, 0); break;      // PAL_TRN
-            case 0x08: this.doSound(d); break;                    // SOUND
-            case 0x09: break;                                     // SOU_TRN: APU data, not played
-            case 0x0C: this.attractDisable = (d[1] & 1) !== 0; break; // ATRC_EN
-            case 0x0D: this.testEn = (d[1] & 1) !== 0; break;     // TEST_EN
-            case 0x0E: this.iconBits = d[1] & 7; break;           // ICON_EN
-            case 0x0F: case 0x10: case 0x12: break;               // DATA_SND, DATA_TRN, JUMP: SNES only
-            case 0x18:                                            // OBJ_TRN: stored, not drawn
-                this.obj = { enable: (d[1] & 1) !== 0, changeColour: (d[1] & 2) !== 0,
-                    palettes: [w(2) & 0x1FF, w(4) & 0x1FF, w(6) & 0x1FF, w(8) & 0x1FF] };
-                break;
-            case 0x11: {                                          // MLT_REQ
-                const was = this.mlt;
-                this.mlt = [0, 1, 0, 3][d[1] & 3];
-                this.player = was === 0 ? 0 : this.player & this.mlt; // 1 -> 2/4 players: player 1
-                this.emitPlayers();
-                break;
-            }
-            case 0x13: this.requestTransfer(cmd, d[1]); break;   // CHR_TRN
-            case 0x14: this.requestTransfer(cmd, 0); break;      // PCT_TRN
-            case 0x15: this.requestTransfer(cmd, 0); break;      // ATTR_TRN
-            case 0x16:                                           // ATTR_SET
-                this.startColour();
-                this.applyAtf(d[1] & 0x3F);
-                if (d[1] & 0x40) this.ppu.setSgbMask(0);
-                break;
-            case 0x17:                                           // MASK_EN
-                this.startColour();
-                this.ppu.setSgbMask(d[1] & 3);
-                break;
-            case 0x19: this.palPri = (d[1] & 1) !== 0; break;    // PAL_PRI
-            default:
-                break; // sound / SNES data / unknown commands are accepted and ignored
-        }
-    }
-
-    // SOUND: decode per Pan Docs. Volume A = 3 (bits 2-3 both set) is "mute on"; any other
-    // volume turns the mute off again. The SNES sound engine itself is not emulated.
-    doSound(d) {
-        const attr = d[3];
-        const pitchA = attr & 3, volumeA = (attr >> 2) & 3, pitchB = (attr >> 4) & 3, volumeB = (attr >> 6) & 3;
-        const req = {
-            effectA: d[1], effectB: d[2], attributes: attr,
-            pitch: { a: pitchA, b: pitchB }, volume: { a: volumeA, b: volumeB },
-            pitchA, pitchB, volumeA, volumeB,
-            musicScore: d[4], mute: volumeA === 3,
-        };
-        for (const cb of this._soundCbs.slice()) cb(req);
-        this.setMuted(req.mute);
-    }
-
-    // The first display command switches the PPU to SGB output. Until the game sets palettes,
-    // all four show the host's DMG colours, so the picture does not change.
-    startColour() {
-        if (this.colour) return;
-        this.colour = true;
-        const cols = (this.ppu && this.ppu.colors) || [[255, 255, 255], [170, 170, 170], [85, 85, 85], [0, 0, 0]];
-        for (let p = 0; p < 4; p++) {
-            for (let c = 0; c < 4; c++) {
-                const [r, g, b] = cols[c];
-                this.pal[p * 4 + c] = (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10);
-            }
-        }
-        this.updatePal32();
-        this.syncOutput();
-    }
-
-    setPals(a, b, d) {
-        this.startColour();
-        const w = (i) => (d[i] | (d[i + 1] << 8)) & 0x7FFF;
-        for (let c = 1; c < 4; c++) {
-            this.pal[a * 4 + c] = w(1 + c * 2);
-            this.pal[b * 4 + c] = w(7 + c * 2);
-        }
-        this.shareColour0(w(1));
-    }
-
-    // Colour 0 is the backdrop, shared by all palettes (the last one written wins).
-    shareColour0(c0) {
-        for (let p = 0; p < 4; p++) this.pal[p * 4] = c0;
-        this.updatePal32();
-    }
-
-    updatePal32() {
-        for (let i = 0; i < 16; i++) this.pal32[i] = rgb555(this.pal[i]);
-        this.borderDirty = true; // the backdrop shows through the border
-    }
-
-    attrChanged() { this._b64.attr = null; }
-
-    attrBlk(d) {
-        const n = Math.min(d[1], 18);
-        for (let k = 0; k < n; k++) {
-            const o = 2 + k * 6;
-            const ctrl = d[o] & 7, p = d[o + 1];
-            const x1 = d[o + 2] & 0x1F, y1 = d[o + 3] & 0x1F, x2 = d[o + 4] & 0x1F, y2 = d[o + 5] & 0x1F;
-            const pin = p & 3, pout = (p >> 4) & 3;
-            let pline = (p >> 2) & 3, line = (ctrl & 2) !== 0;
-            // Changing only the inside or only the outside also changes the surrounding line.
-            if (ctrl === 1) { pline = pin; line = true; } else if (ctrl === 4) { pline = pout; line = true; }
-            for (let y = 0; y < 18; y++) {
-                for (let x = 0; x < 20; x++) {
-                    let v = -1;
-                    if (x < x1 || x > x2 || y < y1 || y > y2) { if (ctrl & 4) v = pout; }
-                    else if (x > x1 && x < x2 && y > y1 && y < y2) { if (ctrl & 1) v = pin; }
-                    else if (line) v = pline;
-                    if (v >= 0) this.attr[y * 20 + x] = v;
-                }
-            }
-        }
-        this.attrChanged();
-    }
-
-    attrLin(d) {
-        const n = Math.min(d[1], 110);
-        for (let k = 0; k < n; k++) {
-            const b = d[2 + k], line = b & 0x1F, p = (b >> 5) & 3;
-            if (b & 0x80) { if (line < 18) this.attr.fill(p, line * 20, line * 20 + 20); }
-            else if (line < 20) { for (let y = 0; y < 18; y++) this.attr[y * 20 + line] = p; }
-        }
-        this.attrChanged();
-    }
-
-    attrDiv(d) {
-        const b = d[1], c = d[2] & 0x1F;
-        const pBR = b & 3, pTL = (b >> 2) & 3, pLine = (b >> 4) & 3, horiz = (b & 0x40) !== 0;
-        for (let y = 0; y < 18; y++) {
-            for (let x = 0; x < 20; x++) {
-                const v = horiz ? y : x;
-                this.attr[y * 20 + x] = v < c ? pTL : (v === c ? pLine : pBR);
-            }
-        }
-        this.attrChanged();
-    }
-
-    attrChr(d) {
-        let x = d[1], y = d[2];
-        const n = Math.min(d[3] | (d[4] << 8), 360, (d.length - 6) * 4);
-        const vertical = (d[5] & 1) !== 0;
-        if (x >= 20 || y >= 18) return;
-        for (let i = 0; i < n; i++) {
-            this.attr[y * 20 + x] = (d[6 + (i >> 2)] >> (6 - 2 * (i & 3))) & 3;
-            if (vertical) { if (++y === 18) { y = 0; if (++x === 20) x = 0; } }
-            else if (++x === 20) { x = 0; if (++y === 18) y = 0; }
-        }
-        this.attrChanged();
-    }
-
-    applyAtf(n) {
-        if (n >= 45) return;
-        const base = n * 90;
-        for (let y = 0; y < 18; y++) {
-            for (let x = 0; x < 20; x++) {
-                this.attr[y * 20 + x] = (this.atf[base + y * 5 + (x >> 2)] >> (6 - 2 * (x & 3))) & 3;
-            }
-        }
-        this.attrChanged();
-    }
-
-    // ---- VRAM transfers --------------------------------------------------------
-
-    requestTransfer(cmd, arg) {
-        this.startColour(); // the transfer is read from the SGB's copy of the picture
-        this.pendCmd = cmd;
-        this.pendArg = arg;
-        // The transfer reads the first picture drawn completely after the command. Sent during
-        // active display that is the frame after the current one (two VBlanks away); sent during
-        // VBlank (this frame was already handed over) it is the next VBlank.
-        this.pendWait = this.ppu && this.ppu.ly >= 144 ? 1 : TRANSFER_WAIT;
-    }
-
-    // The 4 KiB a transfer receives: the displayed tiles 0..255 (20 per row) as 2bpp data.
-    readTransfer() {
-        const out = new Uint8Array(4096), s = this.shades;
-        for (let t = 0; t < 256; t++) {
-            const cx = t % 20, cy = (t / 20) | 0;
-            for (let r = 0; r < 8; r++) {
-                const base = (cy * 8 + r) * 160 + cx * 8;
-                let lo = 0, hi = 0;
-                for (let x = 0; x < 8; x++) {
-                    const v = s[base + x];
-                    lo = (lo << 1) | (v & 1);
-                    hi = (hi << 1) | ((v >> 1) & 1);
-                }
-                out[t * 16 + r * 2] = lo;
-                out[t * 16 + r * 2 + 1] = hi;
-            }
-        }
-        return out;
-    }
-
-    finishTransfer() {
-        const cmd = this.pendCmd, data = this.readTransfer();
-        this.pendCmd = -1;
-        switch (cmd) {
-            case 0x0B: this.sysPal.set(data); this._b64.sysPal = null; break;
-            case 0x13:
-                this.chr.set(data, (this.pendArg & 1) * 4096);
-                this._b64.chr = null;
-                this.borderDirty = true;
-                break;
-            case 0x14:
-                this.pct.set(data.subarray(0, this.pct.length));
-                this._b64.pct = null;
-                this.hasBorder = true;
-                this.borderDirty = true;
-                this.updateDisplay();
-                break;
-            case 0x15: this.atf.set(data.subarray(0, this.atf.length)); this._b64.atf = null; break;
-        }
-    }
-
-    // ---- Output --------------------------------------------------------------------
-
-    // Called by the PPU when a frame is complete (VBlank) while attached.
-    frameDone() {
-        if (this.pendCmd >= 0 && --this.pendWait <= 0) this.finishTransfer();
-        const mask = this.colouring ? this.ppu.sgbMask : 0;
-        if (mask !== 1) this.shown.set(this.shades); // 1 = freeze: keep the old picture
-        this.composeGame(mask);
-    }
-
-    composeGame(mask) {
-        if (!this.out32) this.out32 = new Uint32Array(this.ppu.frameBuffer.data.buffer);
-        const out = this.out32, pal32 = this.pal32;
-        if (!this.colouring) { // default border only: the plain DMG colours of the host
-            const cols = this.ppu.colors, pt = this._pt;
-            for (let c = 0; c < 4; c++) pt[c] = pack(cols[c][0], cols[c][1], cols[c][2]);
-            const sh = this.shades;
-            for (let i = 0; i < 160 * 144; i++) out[i] = pt[sh[i] & 3];
-            return;
-        }
-        if (mask === 2) { out.fill(BLACK); return; }
-        if (mask === 3) { out.fill(pal32[0]); return; }
-        const src = this.shown, attr = this.attr;
-        let i = 0;
-        for (let y = 0; y < 144; y++) {
-            const row = (y >> 3) * 20;
-            for (let cx = 0; cx < 20; cx++) {
-                const base = attr[row + cx] << 2;
-                for (let k = 0; k < 8; k++, i++) out[i] = pal32[base + (src[i] & 3)];
-            }
-        }
-    }
-
-    // Draws the border picture (border + game picture at 48,40) to a 2D context.
-    present(ctx) {
-        if (!this.borderImage) {
-            this.borderImage = typeof ImageData !== 'undefined'
-                ? new ImageData(SGB_BORDER_W, SGB_BORDER_H)
-                : { width: SGB_BORDER_W, height: SGB_BORDER_H, data: new Uint8ClampedArray(SGB_BORDER_W * SGB_BORDER_H * 4) };
-            this.border32 = new Uint32Array(this.borderImage.data.buffer);
-            this.borderLayer = new Uint32Array(SGB_BORDER_W * SGB_BORDER_H);
-            this.borderDirty = true;
-        }
-        if (this.borderDirty) this.renderBorder();
-        if (!this.out32) this.out32 = new Uint32Array(this.ppu.frameBuffer.data.buffer);
-        const out = this.out32, b = this.border32, layer = this.borderLayer;
-        for (let y = 0; y < 144; y++) {
-            let li = (y + GAME_Y) * SGB_BORDER_W + GAME_X, gi = y * 160;
-            for (let x = 0; x < 160; x++, li++, gi++) {
-                const l = layer[li];
-                b[li] = l !== 0 ? l : out[gi];
-            }
-        }
-        if (ctx) ctx.putImageData(this.borderImage, 0, 0);
-        return this.borderImage;
-    }
-
-    // Border layer from CHR_TRN tiles and the PCT_TRN map (colour 0 transparent), and the
-    // part of the picture outside the game area (backdrop where transparent).
-    renderBorder() {
-        this.borderDirty = false;
-        const layer = this.borderLayer, pct = this.pct, chr = this.chr;
-        if (!layer) return;
-        if (!this.gameBorder) { // generated default frame (window area transparent)
-            if (!this._defaultLayer) this._defaultLayer = buildDefaultBorder();
-            layer.set(this._defaultLayer);
-            this.border32.set(this._defaultLayer);
-            return;
-        }
-        const bp = new Uint32Array(64);
-        for (let i = 0; i < 64; i++) bp[i] = rgb555(pct[0x800 + i * 2] | (pct[0x801 + i * 2] << 8));
-        for (let ty = 0; ty < 28; ty++) {
-            for (let tx = 0; tx < 32; tx++) {
-                const e = pct[(ty * 32 + tx) * 2] | (pct[(ty * 32 + tx) * 2 + 1] << 8);
-                const t = (e & 0xFF) * 32, pb = ((e >> 10) & 3) * 16, hf = (e & 0x4000) !== 0, vf = (e & 0x8000) !== 0;
-                for (let r = 0; r < 8; r++) {
-                    const row = vf ? 7 - r : r;
-                    const p0 = chr[t + row * 2], p1 = chr[t + row * 2 + 1], p2 = chr[t + 16 + row * 2], p3 = chr[t + 17 + row * 2];
-                    let li = (ty * 8 + r) * SGB_BORDER_W + tx * 8;
-                    for (let c = 0; c < 8; c++, li++) {
-                        const bit = hf ? c : 7 - c;
-                        const idx = ((p0 >> bit) & 1) | (((p1 >> bit) & 1) << 1) | (((p2 >> bit) & 1) << 2) | (((p3 >> bit) & 1) << 3);
-                        layer[li] = idx ? bp[pb + idx] : 0;
-                    }
-                }
-            }
-        }
-        const b = this.border32, back = this.pal32[0];
-        for (let y = 0; y < SGB_BORDER_H; y++) {
-            const inY = y >= GAME_Y && y < GAME_Y + 144;
-            for (let x = 0; x < SGB_BORDER_W; x++) {
-                if (inY && x >= GAME_X && x < GAME_X + 160) continue;
-                const i = y * SGB_BORDER_W + x;
-                b[i] = layer[i] !== 0 ? layer[i] : back;
-            }
-        }
-    }
-
-    // ---- Save states ------------------------------------------------------------
-
-    blob(name) {
-        return this._b64[name] || (this._b64[name] = Utils.bytesToBase64(this[name]));
-    }
-
-    save() {
-        const out = {
-            active: this.active,
-            colour: this.colour,
-            pal: Array.from(this.pal),
-            hasBorder: this.hasBorder,
-            mlt: this.mlt,
-            player: this.player,
-            palPri: this.palPri,
-            muted: this.muted,
-            iconBits: this.iconBits,
-            attractDisable: this.attractDisable,
-            testEn: this.testEn,
-            obj: { enable: this.obj.enable, changeColour: this.obj.changeColour, palettes: this.obj.palettes.slice() },
-            pendCmd: this.pendCmd,
-            pendArg: this.pendArg,
-            pendWait: this.pendWait,
-            packet: Array.from(this.packet),
-            bitIndex: this.bitIndex,
-            prevState: this.prevState,
-            receiving: this.receiving,
-            cmdBuf: Array.from(this.cmdBuf),
-            cmdPackets: this.cmdPackets,
-            cmdGot: this.cmdGot,
-        };
-        // big tables as (cached) base64 strings: unchanged ones are shared by rewind snapshots
-        for (const k of BLOBS) out[k] = this.blob(k);
-        return out;
-    }
-
-    // Missing state (older savestates): SGB defaults (inactive, no colours, no border).
-    load(data) {
-        this.reset();
-        if (!data || typeof data !== 'object') return;
-        const num = (v, lo, hi, def) => (Number.isInteger(v) && v >= lo && v <= hi ? v : def);
-        this.active = !!data.active;
-        this.colour = !!data.colour;
-        if (Array.isArray(data.pal)) this.pal.set(data.pal.slice(0, 16).map((v) => v & 0x7FFF));
-        for (const k of BLOBS) {
-            if (typeof data[k] !== 'string') continue;
-            try {
-                const bytes = Utils.base64ToBytes(data[k]);
-                this[k].set(bytes.subarray(0, this[k].length));
-                if (k === 'attr') for (let i = 0; i < 360; i++) this.attr[i] &= 3;
-            } catch (e) { /* damaged: keep the default */ }
-        }
-        this._b64 = {};
-        this.hasBorder = !!data.hasBorder;
-        this.mlt = [0, 1, 3].includes(data.mlt) ? data.mlt : 0;
-        this.player = num(data.player, 0, 3, 0) & this.mlt;
-        this.palPri = !!data.palPri;
-        this.iconBits = num(data.iconBits, 0, 7, 0);
-        this.attractDisable = !!data.attractDisable;
-        this.testEn = !!data.testEn;
-        if (data.obj && typeof data.obj === 'object') {
-            const p = Array.isArray(data.obj.palettes) ? data.obj.palettes : [];
-            this.obj = { enable: !!data.obj.enable, changeColour: !!data.obj.changeColour,
-                palettes: [0, 1, 2, 3].map((i) => num(p[i], 0, 511, 0)) };
-        }
-        this.setMuted(!!data.muted);
-        this.pendCmd = [0x0B, 0x13, 0x14, 0x15].includes(data.pendCmd) ? data.pendCmd : -1;
-        this.pendArg = num(data.pendArg, 0, 255, 0);
-        this.pendWait = num(data.pendWait, 0, TRANSFER_WAIT, 0);
-        if (Array.isArray(data.packet)) this.packet.set(data.packet.slice(0, 16));
-        this.bitIndex = num(data.bitIndex, 0, 127, 0);
-        this.prevState = num(data.prevState, 0, 3, 3);
-        this.receiving = !!data.receiving;
-        if (Array.isArray(data.cmdBuf)) this.cmdBuf.set(data.cmdBuf.slice(0, 112));
-        this.cmdPackets = num(data.cmdPackets, 0, 7, 0);
-        this.cmdGot = num(data.cmdGot, 0, 6, 0);
-        if (this.cmdGot >= Math.max(1, this.cmdPackets)) this.cmdGot = 0;
-        this.updatePal32();
-        this.syncOutput();
-        this.emitPlayers();
-    }
-}
-
-return { SGB_BORDER_W, SGB_BORDER_H, SGB };
 })();
 
 // ---- js/link.js ----
@@ -14209,7 +14519,7 @@ const { MMU } = __modules["mmu"];
 const { PPU } = __modules["ppu"];
 const { APU } = __modules["apu"];
 const { IO } = __modules["io"];
-const { SGB } = __modules["sgb"];
+const { SGB, SGB_CLOCK_RATIO } = __modules["sgb"];
 const { Utils } = __modules["utils"];
 const { StateStore } = __modules["storage"];
 const { RecentRoms } = __modules["recent"];
@@ -14225,7 +14535,7 @@ const { LinkPort, BroadcastTransport, createRtcHost, createRtcGuest, DEFAULT_STU
 // PRINTER
 const { GBPrinter, pageToRGBA } = __modules["printer"];
 // Hardware options (PPU accuracy, SGB default border)
-const { PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES } = __modules["settings"];
+const { PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES, SGB_MODELS } = __modules["settings"];
 
 const SLOT_COUNT = 4;
 const THUMB_W = 80;
@@ -14468,6 +14778,7 @@ class Gameboy {
     bootRom(romData, name) {
         this.flushBatteryRam();          // save the previous game, if any
         this.romName = name;
+        this.mmu.sgbModel = this.settings.get('sgbModel'); // the console, read by loadRom
         this.mmu.loadRom(romData);
         this.setupCartSensors();
         this.dbgRomLoaded(); // DEBUGGER
@@ -14477,7 +14788,7 @@ class Gameboy {
         this.applyVolume();
         this.romLoaded = true;
         this.reset();                    // resets components and starts the loop
-        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.turboMode ? 3 : 1);
+        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.speedFactor());
         document.getElementById('status-text').textContent = "Running: " + name;
     }
 
@@ -14758,13 +15069,22 @@ class Gameboy {
         // A boot ROM the user supplied: map it and put the MMU in power-on state, then the machine
         // starts at PC=0 instead of the post-boot hand-over (cold = true). The flag goes along as the
         // third argument of cpu.reset and the first of the others (they ignore it until they use it).
+        const model = this.settings.get('sgbModel');
+        if (this.romLoaded && model !== this.mmu.sgbModel) this.mmu.setSgbModel(model); // a console change takes effect here
         const cold = this.romLoaded && !!this.mmu.startBoot();
         this.cpu.gbaMode = !!this.settings.get('gbaMode');
         this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode, cold);
         this.ppu.reset(cold, true);
         this.apu.reset(cold);
         this.io.reset(cold);
+        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.speedFactor());
         if (this.romLoaded) this.start();
+    }
+
+    // Emulated cycles per Game Boy cycle of wall-clock time: turbo x3; the first Super Game Boy's CPU clock is 2.41 % fast (the
+    // audio follows: more emulated cycles per output sample, i.e. a slightly higher pitch, as on the SNES).
+    speedFactor() {
+        return (this.turboMode ? 3 : 1) * (this.mmu.sgbModel === 'sgb' ? SGB_CLOCK_RATIO : 1);
     }
 
     togglePause() {
@@ -14808,7 +15128,7 @@ class Gameboy {
             btnMobile.style.color = this.turboMode ? "#5849c2" : "#bbb"; // Visual feedback
         }
 
-        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.turboMode ? 3 : 1);
+        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.speedFactor());
 
         console.log("Turbo Mode:", this.turboMode);
     }
@@ -15518,6 +15838,11 @@ class Gameboy {
             if (SGB_DEFAULT_BORDER_MODES.includes(v)) this.settings.set('sgbDefaultBorder', v);
             this.applyVideoSettings();
         });
+        on('opt-sgb-model', 'change', () => {
+            const v = $('opt-sgb-model').value;
+            if (SGB_MODELS.includes(v)) this.settings.set('sgbModel', v);
+            this.applyVideoSettings();
+        });
         on('opt-ppu-accuracy', 'change', () => {
             const v = $('opt-ppu-accuracy').value;
             if (PPU_ACCURACY_MODES.includes(v)) this.settings.set('ppuAccuracy', v);
@@ -15545,7 +15870,7 @@ class Gameboy {
         if (typeof this.ppu.setColorCorrection === 'function') this.ppu.setColorCorrection(s.get('colorCorrection'));
         const pal = DMG_PALETTES[s.get('dmgPalette')] || DMG_PALETTES.green;
         this.ppu.setDmgColors(pal.colors);
-        this.sgb.setEnabled(s.get('sgb'));
+        this.sgb.setEnabled(s.get('sgb') || !!s.get('sgbModel')); // a Super Game Boy console has its features
         this.sgb.setShowBorder(s.get('sgbBorder'));
         this.sgb.setDefaultBorder(s.get('sgbDefaultBorder'));
         this.cpu.gbaMode = !!s.get('gbaMode'); // read by the next reset
@@ -15578,6 +15903,7 @@ class Gameboy {
         val('opt-color-correction', s.get('colorCorrection'));
         val('opt-dmg-palette', s.get('dmgPalette'));
         val('opt-sgb-default-border', s.get('sgbDefaultBorder'));
+        val('opt-sgb-model', s.get('sgbModel'));
         val('opt-ppu-accuracy', s.get('ppuAccuracy'));
         chk('opt-gba-mode', s.get('gbaMode'));
         chk('opt-rumble', s.get('rumble'));
@@ -16560,6 +16886,7 @@ class Gameboy {
         let speedMult = 1;
         if (this.io.doubleSpeed) speedMult = 2;
         if (this.turboMode) speedMult *= 3;
+        if (this.mmu.sgbModel === 'sgb') speedMult *= SGB_CLOCK_RATIO;
 
         // GB clock: 4194.304 cycles per ms, plus any remainder from the previous frame
         const budget = safeElapsed * 4194.304 * speedMult + this.cycleDebt;

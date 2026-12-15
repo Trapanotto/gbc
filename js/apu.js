@@ -29,7 +29,10 @@ export const MODEL_DMG = 0;
 export const MODEL_CGB_C = 3;
 export const MODEL_CGB_D = 4;
 export const MODEL_CGB_E = 5;
-const CGB_REVISIONS = { C: MODEL_CGB_C, D: MODEL_CGB_D, E: MODEL_CGB_E };
+// Game Boy Advance (AGB/AGS) in its GBC mode: SameBoy GB_MODEL_AGB_A = 0x207, above CGB_E (0x205), so every
+// `<= CGB_C` / `< CGB_D` test treats it like a late CGB and SameBoy's AGB conditionals read `model > CGB_E`.
+export const MODEL_AGB = 7;
+const CGB_REVISIONS = { C: MODEL_CGB_C, D: MODEL_CGB_D, E: MODEL_CGB_E, AGB: MODEL_AGB };
 // NR10 write while a sweep calculation's reload timer has just expired, CGB-C double speed
 // (SameBoy nr10_write_glitch: "Two of my CGB-Cs, CGB-A" instance table).
 const NR10_CORRUPTION = [7, 7, 5, 7, 3, 3, 5, 7];
@@ -61,6 +64,26 @@ function envelopeWriteGlitch(ch, val) {
 const MAX_RATE_ADJ = 0.005;     // dynamic rate control limit (+-0.5 %)
 const WORKLET_RING_FRAMES = 8192; // must match audio-worklet.js
 
+// The PSG at the boot ROM's hand-over (PC=0100) as Gambatte sets it, setPostBiosState (initstate.cpp):
+//   spu.cycleCounter = (cgb ? 0x1E00 : 0x2400) | (cc >> 1 & 0x1FF)      -> frame sequencer position (>> 12) & 7
+//   ch1.duty.pos = cgb ? 6 : 3
+//   ch1.duty.nextPosUpdate = (spu.cycleCounter & ~1) + (cgb ? (37 - agb) * 2 : 69 * 2)
+// with cc = 0x102A0 (+4 on the AGB) / 0x102A0 + 0x8D2C, so cc >> 1 is even and the next duty step is
+// exactly that many 2 MHz ticks ahead. Gambatte's values for the CGB hold for a CGB-flagged cartridge
+// (the compat-mode boot path of a DMG cartridge takes longer and is not covered by them).
+// DMG cross-check against the boot ROM itself: its listing's instruction sequence (VRAM clear, NR52=80
+// NR11=80 NR12=F3, logo, the scroll loop polling LY=90 with the two NR13/NR14 notes at H=62/64, logo and
+// header check, FF50 write) run through this core from power-on to PC=0100 takes 23440324 cycles: with
+// Gambatte's power-on DIV phase (setInitState: cc = 8, divLastUpdate = 0) DIV ends at 0xABCC (mooneye
+// boot_div), the NR52 and last NR14 writing instructions start 23210896 and 5621852 cycles before, and the APU this core
+// computes from those writes is at frame-sequencer step 1 with ch1 at duty position 2, 24 cycles before
+// its step to 3 - the same steps as Gambatte's position 3 with the next step 276 cycles ahead.
+// (No CGB boot ROM listing is at hand; the CGB values rest on Gambatte alone.)
+function postBootPsg(cgb, agb) {
+    const count = cgb ? 0x1E00 : 0x2400;
+    return { fsPos: (count >> 12) & 7, pos: cgb ? 6 : 3, next: cgb ? (37 - (agb ? 1 : 0)) * 2 : 69 * 2 };
+}
+
 const DMG_POWER_ON_WAVE = [0x84, 0x40, 0x43, 0xAA, 0x2D, 0x78, 0x92, 0x3C, 0x60, 0x59, 0x59, 0xB0, 0x34, 0xB8, 0x2E, 0xDA];
 
 export class APU {
@@ -76,7 +99,8 @@ export class APU {
         this.cgbMode = true;
         this.mmu = null;
         // CGB revision for the quirks SameBoy models per revision ('C' stands for CGB-0..C,
-        // 'D', 'E'). Configuration, not machine state. SameSuite targets CGB-E.
+        // 'D', 'E'; 'AGB' = Game Boy Advance, also selected by cpu.gbaMode). Configuration, not machine state.
+        // SameSuite targets CGB-E.
         this.cgbRevision = 'E';
 
         // Audio Registers
@@ -368,7 +392,10 @@ export class APU {
 
     // Hardware model number (MODEL_*), from cgbMode and cgbRevision.
     get model() {
-        return this.cgbMode ? (CGB_REVISIONS[this.cgbRevision] ?? MODEL_CGB_E) : MODEL_DMG;
+        if (!this.cgbMode) return MODEL_DMG;
+        // AGB: cgbRevision 'AGB', or the machine's AGB switch (cpu.gbaMode, reached through mmu.ioHandler)
+        const io = this.mmu && this.mmu.ioHandler;
+        return io && io.cpu && io.cpu.gbaMode ? MODEL_AGB : (CGB_REVISIONS[this.cgbRevision] ?? MODEL_CGB_E);
     }
 
     // CGB double speed: the APU then gets one 2 MHz tick per CPU M-cycle instead of two.
@@ -471,6 +498,21 @@ export class APU {
             return;
         }
         this.setPostBootState();
+        if (this.mmu !== null && this.mmu.sgbModel) this.sgbPostBootState();
+    }
+
+    // Super Game Boy: its boot ROM plays no chime (Pan Docs "Power Up Sequence": NR52 = $F0, channel 1 not
+    // running). The registers keep what it wrote (NR11 $80, NR12 $F3, NR50 $77, NR51 $F3) and the final NR13 $C1 / NR14 $07 (no trigger).
+    // Runs after setPostBootState, whose channel-1 duty state is the chime's (postBootPsg): a channel never triggered
+    // since the APU's power-on has its duty unit where power-on left it (position 0, no step pending - PulseChannel.reset;
+    // Gambatte DutyUnit: nextPosUpdate disabled until the first trigger). The frame sequencer keeps the DMG hand-over's step.
+    sgbPostBootState() {
+        const ch1 = this.ch1;
+        ch1.enabled = false;
+        ch1.vol = 0;
+        this.nr14 = 0x07;
+        ch1.dutyPos = 0; ch1.timer = 0;
+        ch1.gPos = 0; ch1.gNext = -1;
     }
 
     // Register state the boot ROM leaves behind (its chime ran on channel 1, which is
@@ -485,19 +527,35 @@ export class APU {
         ch1.enabled = true;
         ch1.vol = 0;
         ch1.envRunning = false;
-        // The chime's last note: NR13=C1 NR14=87 (frequency 7C1, a duty step every 252 cycles); the
-        // duty position / step phase it has reached at the hand-over is a property of the boot ROM
-        // FITTED to Gambatte ch1_init_pos_1..8 (hardware): not derived from the boot ROM. A derivation
-        // needs the chime loop's cycle counts and the APU power-on write time relative to DIV, which the
-        // boot ROM disassembly gives only together with the unmodelled boot ROM's exact DIV phase.
+        // The chime's last note: NR13=C1 NR14=87 (frequency 7C1, a duty step every 252 cycles).
         this.nr13 = 0xC1; this.nr14 = 0x87;
         ch1.freq = 0x7C1;
-        // Frame sequencer step at the hand-over: the DMG boot ROM powers the APU on early and
-        // the number of DIV-APU events since then leaves the sequencer one step ahead of the
-        // CGB boot ROM's (FITTED, not derived; Gambatte ch2_init_env_counter_timing_2..4, reset_env_counter_timing_11).
-        this.fsStep = this.cgbMode ? 0 : 1;
         ch1.dutyLatch = ch1.duty;
-        if (this.cgbMode) { ch1.dutyPos = 6; ch1.timer = 146; } else { ch1.dutyPos = 2; ch1.timer = 22; }
+        const io = this.mmu && this.mmu.ioHandler;
+        const p = postBootPsg(this.cgbMode, !!(io && io.cpu && io.cpu.gbaMode));
+        // Frame sequencer. Gambatte clocks the length counters when its tick counter crosses a
+        // multiple of 0x2000 (length_counter.cpp: ((cc >> 13) + n) << 13), the sweep at multiples of
+        // 0x4000 (channel1.cpp SweepUnit: ((cc + 2 + cgb * 2) >> 14) + period) << 14) and the envelopes
+        // at 0x1000 mod 0x8000 (envelope_unit.cpp: cc - ((cc - 0x1000) & 0x7FFF) + period * 0x8000).
+        // This core's step s (length on even steps, sweep on 2 and 6, envelope on 7) is therefore the
+        // crossing into Gambatte position (s + 2) & 7, and fsStep, the step about to run, is the
+        // current position - 1: CGB 1 -> 0, DMG 2 -> 1. (The phase within the step, the counter's low
+        // 12 bits, is DIV's: (cc >> 1) & 0x1FF over 0xE00 / 0x400 is (DIV counter >> 1) & 0xFFF for
+        // DIV 0x1EA0 / 0xABCC, which io.reset() gives fsTimer.)
+        this.fsStep = (p.fsPos - 1) & 7;
+        // Duty unit: the step at Gambatte's nextPosUpdate, `p.next` 2 MHz ticks = 2 * p.next CPU
+        // cycles away (normal speed); this core's countdown counts the same cycles to the same step.
+        // (DMG: 276 cycles, more than one period of 252 - Gambatte's position 3 holds that long.)
+        ch1.dutyPos = p.pos;
+        ch1.timer = p.next * APU_TICK;
+        // The shadow of Gambatte's PSG (see pulseNearStep) starts from the same state: ticks counted
+        // from the hand-over (lastUpdate_ = cc - 1: PSG::loadState with spu.lastUpdate = 0). Its bits
+        // below the step are left 0 (Gambatte: DIV's phase, even like 0): the shadow only uses tick
+        // differences and parity, and gDivReset / gPowerOn move the pending steps with the count.
+        this.gCount = p.fsPos << 12;
+        ch1.gPeriod = (2048 - ch1.freq) * 2;
+        ch1.gPos = p.pos;
+        ch1.gNext = this.gCount + p.next;
     }
 
     step(cycles) {
@@ -875,6 +933,15 @@ export class APU {
         // fsStep is the step about to run (used by the NRx4 extra-clocking rules).
         const step = this.fsStep;
 
+        // AGB: channel 3 stopped by its length counter keeps another wave byte as its sample (SameBoy GB_apu_div_event,
+        // `is_active[GB_WAVE] && model > GB_MODEL_CGB_E`): sample_countdown 0 (read due on the next tick) - the byte
+        // ((index + 1) & 0xF) >> 1, countdown 9 - byte 0. Countdown n = a read n + 1 ticks ahead (WaveChannel.trigger).
+        const ch3 = this.ch3;
+        if ((step & 1) === 0 && ch3.enabled && ch3.lenEnabled && ch3.len === 1 && this.model > MODEL_CGB_E) {
+            const n = Math.ceil(ch3.timer / APU_TICK) - 1;
+            if (n === 0) ch3.sampleBuf = ch3.waveRam[((ch3.pos + 1) & 0xF) >> 1];
+            else if (n === 9) ch3.sampleBuf = ch3.waveRam[0];
+        }
         if ((step & 1) === 0) { // 0, 2, 4, 6 -> Length
             this.ch1.tickLength();
             this.ch2.tickLength();
@@ -939,6 +1006,7 @@ export class APU {
         if (rm & 2) right += s2;
         if (rm & 4) right += s3;
         if (rm & 8) right += s4;
+        if (this.model > MODEL_CGB_E) { left = this.agbMix(s1, s2, s3, s4, lm); right = this.agbMix(s1, s2, s3, s4, rm); }
 
         // Master Volume (NR50)
         // Vol is 0-7, mapped to 1-8.
@@ -989,6 +1057,22 @@ export class APU {
         this.head = (this.head + 1) & mask;
 
         this.count++;
+    }
+
+    // AGB mixer (SameBoy apu.c update_sample_internal / GB_apu_is_DAC_enabled for `model > GB_MODEL_CGB_E`; Pan Docs
+    // "Game Boy Advance audio"): mixing is digital, there are no channel DACs. Per channel SameBoy outputs
+    // 0xF - x with x = 2 * sample + bias when routed (NR51), else a silence value; bias = the current volume of an
+    // active pulse / noise channel; channel 3 is inverted (sample ^ 0xF, bias 0) and its silence is 14 (pulse /
+    // noise: 0). This mixer adds samples with the opposite sign and half the scale (CGB: x = 2 * sample, here
+    // sample), so the same channel term is x / 2. s1..s4: the channels' mean samples over this output sample.
+    agbMix(s1, s2, s3, s4, mask) {
+        const c1 = this.ch1, c2 = this.ch2, c4 = this.ch4;
+        let v = 0;
+        if ((mask & 1) && !c1.muted) v += s1 + (c1.enabled ? c1.vol / 2 : 0);
+        if ((mask & 2) && !c2.muted) v += s2 + (c2.enabled ? c2.vol / 2 : 0);
+        v += (mask & 4) && !this.ch3.muted ? 15 - s3 : 7;
+        if ((mask & 8) && !c4.muted) v += s4 + (c4.enabled ? c4.vol / 2 : 0);
+        return v;
     }
 
     postBatch() {
@@ -1053,6 +1137,9 @@ export class APU {
     waveIndex(addr) {
         const ch3 = this.ch3;
         if (!ch3.enabled) return addr - 0xFF30;
+        // AGB: no access while channel 3 plays - reads FF, writes ignored (SameBoy GB_apu_read / GB_apu_write,
+        // `model > GB_MODEL_CGB_E`; Gambatte Channel3::waveRamRead/Write agb_; Pan Docs "Wave pattern RAM")
+        if (this.model > MODEL_CGB_E) return -1;
         return ch3.accessIndex(this.cgbMode);
     }
 
@@ -1107,6 +1194,14 @@ export class APU {
         return this.ch3.getOutput() | (this.ch4.getOutput() << 4);
     }
 
+    // PulseChannel.setFreq `old`: SameBoy GB_apu_write NR14/NR24 runs its >= $700 -> < $700 frequency-change step on
+    // CGB-D/E always, on every other model only when sample_countdown is odd ("On an AGB, as well as on CGB C and
+    // earlier ... it behaves slightly different"): SameSuite channel_1_freq_change_timing-A / -cgb0BC vs -cgbDE.
+    oldFreqChange() {
+        const m = this.model;
+        return m <= MODEL_CGB_C || m > MODEL_CGB_E;
+    }
+
     // NRx4 length-enable / trigger bookkeeping shared by all channels.
     // Returns true when the channel should be triggered.
     // Extra length clocking: if the next frame sequencer step doesn't clock
@@ -1153,7 +1248,7 @@ export class APU {
                 this.nr14 = val;
                 const ch1 = this.ch1;
                 this.gFreq(ch1, (ch1.freq & 0x0FF) | ((val & 7) << 8));
-                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
+                ch1.setFreq((ch1.freq & 0x0FF) | ((val & 7) << 8), this.oldFreqChange());
                 const wasActive = ch1.enabled;
                 if (this.writeLenTrigger(ch1, val, 64)) {
                     this.pulseNearStep(ch1, wasActive);
@@ -1170,7 +1265,7 @@ export class APU {
                 this.nr24 = val;
                 const ch2 = this.ch2;
                 this.gFreq(ch2, (ch2.freq & 0x0FF) | ((val & 7) << 8));
-                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.model <= MODEL_CGB_C);
+                ch2.setFreq((ch2.freq & 0x0FF) | ((val & 7) << 8), this.oldFreqChange());
                 const wasActive = ch2.enabled;
                 if (this.writeLenTrigger(ch2, val, 64)) {
                     this.pulseNearStep(ch2, wasActive);

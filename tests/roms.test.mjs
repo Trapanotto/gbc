@@ -14,8 +14,10 @@
 //
 // Mooneye hardware-applicability rule: the suffix after the last '-' in the file name names the
 // hardware the test was written for. We run a ROM when the suffix has no hardware tag, or when it
-// targets DMG (dmgABC*, dmgABCmgb, G, GS) or CGB (cgb, cgbABCDE, C) or AGB (A, via cpu.gbaMode). We exclude dmg0, cgb0, mgb,
-// sgb, sgb2 and S (SGB) because this emulator models DMG(ABC), CGB(C/D/E) and AGB register hand-over only.
+// targets DMG (dmgABC*, dmgABCmgb, G, GS) or CGB (cgb, cgbABCDE, C) or AGB (A, and C a second time: the AGB model,
+// cpu.gbaMode / cgbRevision 'AGB') or the Super Game Boy (sgb, sgb2, S = both: run on the 'sgb' and the 'sgb2' model,
+// the second run with the baseline key suffix '@sgb2'). We exclude dmg0, cgb0 and mgb because this emulator models
+// DMG(ABC), CGB(C/D/E), AGB and SGB / SGB2 register hand-over only.
 // Cases that are not applicable (other hardware, ROMs that are not self-checking tests such as most
 // non-FF82-writing GBMicrotest ROMs, the MGB-only madness ROM) are listed as 'excluded' in the summary
 // and are neither run nor counted in pass/total; their baseline keys, if any, are stale and ignored.
@@ -65,7 +67,6 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         if (t === 'dmg0') return 'DMG-CPU 0 only (not modelled)';
         if (t === 'cgb0') return 'CGB-CPU 0 only (not modelled)';
         if (t === 'mgb') return 'MGB only (not modelled)';
-        if (t === 'sgb' || t === 'sgb2' || t === 'S') return 'SGB / SGB2 only (not modelled)';
         return null; // dmg*, G, GS, C, cgb*, A (AGB via gbaMode) or no recognised hardware tag
     }
     const mooneyeApplicable = (file) => mooneyeSkipReason(file) === null;
@@ -76,6 +77,9 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // (rom-runner: CGB hardware + gbaMode).
     const cgbHardwareTest = (file) => /^mooneye\//.test(rel(file)) && /-(C|cgb|cgbABCDE)\.gbc?$/.test(file);
     const dmgHardwareTest = (file) => /-(dmg\w*|G|GS)\.gbc?$/.test(file);
+    // Super Game Boy ROMs (suffix sgb / sgb2 / S, and everything in same-suite/sgb): the model they run on, and for S (both) the second one
+    const sgbHardwareModel = (file) => /-sgb2\.gbc?$/.test(file) ? 'sgb2' : /-(sgb|S)\.gbc?$/.test(file) || /[\\/]sgb[\\/]/.test(file) ? 'sgb' : null;
+    const sgbBothModels = (file) => /-S\.gbc?$/.test(file) || /[\\/]sgb[\\/]/.test(file);
 
     // Per-ROM byte patches [fileOffset, value] applied to the image in memory (runRom opts.patch), same mechanism as
     // tests/oam-bug-timing.test.mjs. blargg oam_bug 7-timing_effect: the shell mirrors all its text into cartridge RAM
@@ -127,9 +131,13 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     // Every group becomes [name, cases]; a case is { key, file, opts, ref? } where key is the baseline key
     // (the ROM path, plus '#subtest' / '@model' when one ROM is run several ways) and ref a reference
     // screenshot that the final frame must match exactly.
-    const suites = groups.map(([name, maxFrames, files, groupModel]) => [name, files.map((f) => ({
+    // A ROM for both Super Game Boy models (-S) becomes two cases: the 'sgb' model under the plain key, 'sgb2' under key@sgb2.
+    const sgbCases = (f, mk) => { const m = sgbHardwareModel(f); return m ? (sgbBothModels(f) ? ['sgb', 'sgb2'] : [m]).map((x, i) => mk(x, i ? `${rel(f)}@${x}` : rel(f))) : null; };
+    const suites = groups.map(([name, maxFrames, files, groupModel]) => [name, files.flatMap((f) => sgbCases(f, (m, key) => ({
+        key, file: f, opts: { maxFrames, model: m },
+    })) || [{
         key: rel(f), file: f, opts: { maxFrames, model: groupModel || (cgbHardwareTest(f) ? 'cgb' : dmgHardwareTest(f) && /^mooneye\//.test(rel(f)) ? 'dmg' : 'auto'), ...(ROM_PATCHES[rel(f)] ? { patch: ROM_PATCHES[rel(f)] } : {}) },
-    }))]);
+    }])]);
     const exists = (f) => existsSync(f) ? f : null;
     const shot = (file, model, ref, maxFrames = 300, cgbRevision = 'D', keyModel = model) => ({
         key: `${rel(file)}@${keyModel}`, file, ref,
@@ -175,20 +183,39 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     if (mbOther.length) suites.push(['mealybug/dma+mbc (cgb)', mbOther]);
 
     // SameSuite: Fibonacci registers at LD B,B = pass. Run on CGB hardware (the suite targets CGB; some apu
-    // tests are CGB-E only). Skipped: sgb/ (SGB-only) and revision-specific ROMs for other revisions
-    // (-A, -cgb0*, -cgbB*); -cgbDE is kept.
+    // tests are CGB-E only). sgb/ (Super Game Boy command interface) runs on the 'sgb' and the 'sgb2' model. Skipped:
+    // revision-specific ROMs for other revisions (-cgb0*, -cgbB*); -cgbDE is kept; -A (AGB) runs on the AGB model
+    // (cgbRevision 'AGB'). The other ROMs are not run as AGB: the apu README lists "the Game Boy Advance line" as not
+    // yet verified.
     const same = path.join(romsDir, 'same-suite');
     const sameFiles = walk(same).filter((f) => {
         // revisions in the tag: 0 (CGB-CPU 0) and B are not modelled; C is (cgbRevision 'C'), D/E are (default 'D')
-        const why = /[\\/]sgb[\\/]/.test(f) ? 'SGB-only' : /-A\.gbc?$/.test(f) ? 'AGB-only' : /-cgb0?(?![\w]*[CDE])\w*\.gbc?$/.test(f) ? 'CGB-CPU 0 / B only (not modelled)' : null;
+        const why = /-cgb0?(?![\w]*[CDE])\w*\.gbc?$/.test(f) ? 'CGB-CPU 0 / B only (not modelled)' : null;
         if (why) exclude(path.dirname(rel(f)), f, why);
         return !why;
     });
     const sameDirs = [...new Set(sameFiles.map((f) => path.dirname(rel(f))))].sort();
     for (const d of sameDirs) {
-        suites.push([d, sameFiles.filter((f) => path.dirname(rel(f)) === d).map((f) => ({
-            key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 600, stopOnLdBB: true, clock: 'emulated', cgbRevision: /-cgb0?B?C\.gbc?$/.test(f) ? 'C' : 'D' },
-        }))]);
+        suites.push([d, sameFiles.filter((f) => path.dirname(rel(f)) === d).flatMap((f) => sgbCases(f, (m, key) => ({
+            key, file: f, opts: { model: m, maxFrames: 600, stopOnLdBB: true, clock: 'emulated' },
+        })) || [{
+            key: rel(f), file: f, opts: { model: 'cgb', maxFrames: 600, stopOnLdBB: true, clock: 'emulated', cgbRevision: /-cgb0?B?C\.gbc?$/.test(f) ? 'C' : /-A\.gbc?$/.test(f) ? 'AGB' : 'D' },
+        }])]);
+    }
+
+    // AGB model, Mooneye naming: 'C' = cgb + agb + ags (README "Test naming"), so every '-C' ROM of Mooneye and of
+    // wilbertpol's fork also runs on the AGB model (key '@agb'), with the same pass condition as its CGB run.
+    // ('-A' = agb + ags ROMs already run on the AGB model: rom-runner implies it from the name.)
+    {
+        const agbC = [];
+        for (const f of walk(mooneye).filter((x) => mooneyeFiles.includes(x) && /-C\.gbc?$/.test(x))) {
+            agbC.push({ key: `${rel(f)}@agb`, file: f, opts: { model: 'cgb', maxFrames: 600, cgbRevision: 'AGB' } });
+        }
+        const wp = path.join(romsDir, 'mooneye-test-suite-wilbertpol');
+        for (const f of walk(wp).filter((x) => /-C\.gbc?$/.test(x) && !/^mooneye-test-suite-wilbertpol\/(manual-only|madness|utils|logic-analysis)\//.test(rel(x)))) {
+            agbC.push({ key: `${rel(f)}@agb`, file: f, opts: { model: 'cgb', maxFrames: 600, stopOnED: true, cgbRevision: 'AGB' } });
+        }
+        if (agbC.length) suites.push(['agb (mooneye -C)', agbC]);
     }
 
     // rtc3test: menu-driven. Script the joypad (sub-test selection, then A), run for the documented test
@@ -242,7 +269,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     }
 
     // --- Mooneye, wilbertpol fork: Fibonacci registers when the ROM executes the undefined opcode 0xED.
-    // Hardware tag rules as for Mooneye above; CGB ('-C', '-cgb') ROMs run on CGB hardware; skipped: A, mgb, S, sgb, sgb2, dmg0, cgb0.
+    // Hardware tag rules as for Mooneye above; CGB ('-C', '-cgb') ROMs run on CGB hardware; sgb, sgb2, S on the Super Game Boy models; skipped: A, mgb, dmg0, cgb0.
     // Skipped directories: manual-only, madness (handled above), utils, logic-analysis (logic analyser captures).
     const wilbert = path.join(romsDir, 'mooneye-test-suite-wilbertpol');
     if (hasDir('mooneye-test-suite-wilbertpol')) {
@@ -255,10 +282,12 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
         const dirs = new Set(files.map((f) => { const r = rel(f).split('/'); return r.length > 3 ? r[1] + '/' + r[2] : r[1]; }));
         for (const d of [...dirs].sort()) {
             const fs = files.filter((f) => { const r = rel(f).split('/'); return (r.length > 3 ? r[1] + '/' + r[2] : r[1]) === d; });
-            suites.push([`wilbertpol/${d}`, fs.map((f) => ({
+            suites.push([`wilbertpol/${d}`, fs.flatMap((f) => sgbCases(f, (m, key) => ({
+                key, file: f, opts: { maxFrames: 600, stopOnED: true, model: m },
+            })) || [{
                 key: rel(f), file: f,
                 opts: { maxFrames: 600, stopOnED: true, model: /-(C|cgb)\.gb$/.test(f) ? 'cgb' : dmgHardwareTest(f) ? 'dmg' : 'auto' },
-            }))]);
+            }])]);
         }
     }
 
@@ -402,12 +431,14 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
     //     '..._dmg08_out<hex>' (and optionally '..._cgb04c_out<hex>') on DMG (and CGB); plain '..._out<hex>': CGB only
     //   * '_outaudio0' / '_outaudio1': the final frame's audio is constant / not constant
     //   * '<rom>_dmg08_cgb04c.png' (both), else '<rom>_cgb04c.png' (CGB) and/or '<rom>_dmg08.png' (DMG): frame equals the PNG
-    // dmg08 -> model 'dmg'; cgb04c -> CGB hardware revision C (cgbRevision 'C'). AGB expectations are not modelled.
+    // dmg08 -> model 'dmg'; cgb04c -> CGB hardware revision C (cgbRevision 'C'). AGB: only the '_gba.png' references
+    // (see below); the testrunner's own AGB runs reuse the CGB expectations ("FIXME: Actual AGB results"), so not those.
     // All of them run by default (about 6000 cases, ~30 s on a 24-thread machine); GAMBATTE_STRIDE=n runs every n-th case.
     if (hasDir('gambatte')) {
         const gdir = path.join(romsDir, 'gambatte');
         const gfiles = walk(gdir);
         const byDir = new Map();
+        const gambatteAgb = [];
         // A BGP write during mode 3 with falling palette bits: at an identical PPU state (traced: same dot, same pixel,
         // same FIFO level) the dmg08 references show the NEW palette for the pixel in the write dot, while Mealybug
         // m3_bgp_change (DMG-blob) and AGE m3-bg-bgp (DMG-CPU C) show old|new, as SameBoy does for every DMG. No
@@ -451,6 +482,26 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
                 if (hasPng(pbase + '_cgb04c.png')) cs.push(mk(f, 'cgb', { png: true, rule: { gref: pbase + '_cgb04c.png' } }));
                 if (hasPng(pbase + '_dmg08.png')) cs.push(mk(f, 'dmg', { png: true, rule: { gref: pbase + '_dmg08.png' } }));
             }
+            // '<rom>_gba.png' (17 dmgpalette_during_m3 ROMs, DMG cartridges): the screen of a Game Boy Advance (in the
+            // CGB's DMG compatibility mode), hardware references of the Gambatte hwtests that the testrunner does not
+            // read (its AGB runs reuse the CGB expectations: "FIXME: Actual AGB results"). Group 'gambatte (agb)'.
+            // Reference provenance: the '_gba.png' files (and the plain '.png' CGB ones next to them) date from the first
+            // hwtests commit (gambatte-core 6274af6, 2007, ROM binaries only). The 13 ROMs in dmgpalette_during_m3/ and
+            // dmgpalette_during_m3/scx3/ were later rebuilt (the current .gb files) with every BGP value complemented
+            // (initial BGP 00 -> FF, the lycint handlers' reload ld a,FF -> ld a,00, inc a / dec a swapped: 00 is written
+            // where FF was and back; the writes stay at the same addresses and cycles - the other changes, jp nz -> jr nz
+            // in the start-up wait and an added IF clear, are before the first interrupt), while the 2007 '.png' / '_gba.png' frames were
+            // kept (the '_dmg08.png' ones show the current build). BGP is only ever 00 or FF, so the new build's frame is the 2007
+            // frame with white and black swapped: those 13 cases compare with the reference's complement (grefInvert).
+            // Checked: the 2007 binaries of all 13 match their '_gba.png' unchanged on this AGB model (and the current
+            // ones differ from them in exactly those bytes besides the header). The 4 halt/ ROMs keep the 2007 BGP values
+            // and compare with the reference as it is.
+            if (hasPng(pbase + '_gba.png')) {
+                gambatteAgb.push({
+                    key: `${rel(f)}#gba@agb`, file: f, gref: pbase + '_gba.png', grefInvert: rel(f).startsWith('gambatte/dmgpalette_during_m3/'),
+                    opts: { model: 'cgb', cgbRevision: 'AGB', runFrames: 16, captureFrame: true, clock: 'emulated' },
+                });
+            }
             for (let i = cs.length - 1; i >= 0; i--) {
                 if (GAMBATTE_DMG_UNIT_DEPENDENT.has(cs[i].key)) { exclude('gambatte', cs[i].key, GAMBATTE_DMG_UNIT_DEPENDENT_REASON); cs.splice(i, 1); }
             }
@@ -465,6 +516,7 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             const cs = byDir.get(g);
             suites.push([g, stride <= 1 ? cs : cs.filter((_, i) => i % stride === 0)]);
         }
+        if (gambatteAgb.length) suites.push(['gambatte (agb)', gambatteAgb]);
     }
 
     const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, 'utf8')) : {};

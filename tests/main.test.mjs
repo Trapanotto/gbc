@@ -1581,7 +1581,7 @@ function cartRom({ type, ramSize = 2, cgb = false } = {}) {
 const gainNow = () => gb.apu.masterGain.gain.value;
 const uiChange = (id, value) => { const el = env.el(id); if (typeof value === 'boolean') el.checked = value; else el.value = value; el.dispatch('change'); };
 const resetHardwareSettings = () => {
-    gb.settings.values = { ...gb.settings.values, ppuAccuracy: 'accurate', sgbDefaultBorder: 'off', rumble: true, gbaMode: false };
+    gb.settings.values = { ...gb.settings.values, ppuAccuracy: 'accurate', sgbDefaultBorder: 'off', rumble: true, gbaMode: false, sgbModel: '' };
     gb.settings.save();
     gb.applySettings();
 };
@@ -1960,6 +1960,43 @@ test('GBA mode: the toggle is stored and the next reset hands over the AGB regis
     resetHardwareSettings();
     env.el('btn-reset').dispatch('click');
     assert.equal(gb.cpu.b, 0x00);
+});
+
+test('Super Game Boy console: the selector is stored; the next reset hands over the SGB registers, the SGB1 clock is 2.4 % fast; states carry the console', async () => {
+    resetHardwareSettings();
+    await loadViaInput(makeRom({ cgb: true }), 'sgb-console.gbc');
+    assert.equal(gb.mmu.cgbMode, true);
+    assert.equal(gb.speedFactor(), 1);
+    env.el('btn-settings').dispatch('click');
+    uiChange('opt-sgb-model', 'bogus');
+    assert.equal(gb.settings.get('sgbModel'), '', 'an unknown value is ignored');
+    uiChange('opt-sgb-model', 'sgb');
+    closeMenuIfOpen();
+    assert.equal(JSON.parse(env.localStorage.getItem(SETTINGS_KEY)).sgbModel, 'sgb');
+    assert.equal(gb.mmu.sgbModel, '', 'applied at reset');
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.mmu.sgbModel, 'sgb');
+    assert.equal(gb.mmu.cgbMode, false, 'the SGB never runs a cartridge in colour mode');
+    assert.deepEqual([gb.cpu.a, gb.cpu.f, gb.cpu.c, gb.cpu.h, gb.cpu.l], [0x01, 0x00, 0x14, 0xC0, 0x60]);
+    assert.equal(gb.sgb.enabled, true);
+    assert.ok(Math.abs(gb.speedFactor() - 1.0241) < 1e-4, 'SNES clock / 5');
+    assert.ok(Math.abs(gb.apu.speed - gb.speedFactor()) < 1e-9, 'the audio follows the clock');
+    env.el('btn-settings').dispatch('click');
+    uiChange('opt-sgb-model', 'sgb2');
+    closeMenuIfOpen();
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.cpu.a, 0xFF);
+    assert.equal(gb.speedFactor(), 1, 'SGB2 has its own crystal');
+    await gb.saveState();
+    resetHardwareSettings();
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.mmu.sgbModel, '');
+    assert.equal(gb.mmu.cgbMode, true, 'back to the cartridge\'s own console');
+    await gb.loadState();
+    assert.equal(gb.mmu.sgbModel, 'sgb2', 'the state carries the console');
+    resetHardwareSettings();
+    env.el('btn-reset').dispatch('click');
+    assert.equal(gb.mmu.cgbMode, true);
 });
 
 // ---- printer ------------------------------------------------------------------------------------

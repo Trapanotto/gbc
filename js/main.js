@@ -3,7 +3,7 @@ import { MMU } from './mmu.js';
 import { PPU } from './ppu.js';
 import { APU } from './apu.js';
 import { IO } from './io.js';
-import { SGB } from './sgb.js';
+import { SGB, SGB_CLOCK_RATIO } from './sgb.js';
 import { Utils } from './utils.js';
 import { StateStore } from './storage.js';
 import { RecentRoms } from './recent.js';
@@ -19,7 +19,7 @@ import { LinkPort, BroadcastTransport, createRtcHost, createRtcGuest, DEFAULT_ST
 // PRINTER
 import { GBPrinter, pageToRGBA } from './printer.js';
 // Hardware options (PPU accuracy, SGB default border)
-import { PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES } from './settings.js';
+import { PPU_ACCURACY_MODES, SGB_DEFAULT_BORDER_MODES, SGB_MODELS } from './settings.js';
 
 const SLOT_COUNT = 4;
 const THUMB_W = 80;
@@ -262,6 +262,7 @@ class Gameboy {
     bootRom(romData, name) {
         this.flushBatteryRam();          // save the previous game, if any
         this.romName = name;
+        this.mmu.sgbModel = this.settings.get('sgbModel'); // the console, read by loadRom
         this.mmu.loadRom(romData);
         this.setupCartSensors();
         this.dbgRomLoaded(); // DEBUGGER
@@ -271,7 +272,7 @@ class Gameboy {
         this.applyVolume();
         this.romLoaded = true;
         this.reset();                    // resets components and starts the loop
-        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.turboMode ? 3 : 1);
+        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.speedFactor());
         document.getElementById('status-text').textContent = "Running: " + name;
     }
 
@@ -552,13 +553,22 @@ class Gameboy {
         // A boot ROM the user supplied: map it and put the MMU in power-on state, then the machine
         // starts at PC=0 instead of the post-boot hand-over (cold = true). The flag goes along as the
         // third argument of cpu.reset and the first of the others (they ignore it until they use it).
+        const model = this.settings.get('sgbModel');
+        if (this.romLoaded && model !== this.mmu.sgbModel) this.mmu.setSgbModel(model); // a console change takes effect here
         const cold = this.romLoaded && !!this.mmu.startBoot();
         this.cpu.gbaMode = !!this.settings.get('gbaMode');
         this.cpu.reset(this.mmu.cgbHardware, this.mmu.cgbMode, cold);
         this.ppu.reset(cold, true);
         this.apu.reset(cold);
         this.io.reset(cold);
+        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.speedFactor());
         if (this.romLoaded) this.start();
+    }
+
+    // Emulated cycles per Game Boy cycle of wall-clock time: turbo x3; the first Super Game Boy's CPU clock is 2.41 % fast (the
+    // audio follows: more emulated cycles per output sample, i.e. a slightly higher pitch, as on the SNES).
+    speedFactor() {
+        return (this.turboMode ? 3 : 1) * (this.mmu.sgbModel === 'sgb' ? SGB_CLOCK_RATIO : 1);
     }
 
     togglePause() {
@@ -602,7 +612,7 @@ class Gameboy {
             btnMobile.style.color = this.turboMode ? "#5849c2" : "#bbb"; // Visual feedback
         }
 
-        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.turboMode ? 3 : 1);
+        if (typeof this.apu.setSpeed === 'function') this.apu.setSpeed(this.speedFactor());
 
         console.log("Turbo Mode:", this.turboMode);
     }
@@ -1312,6 +1322,11 @@ class Gameboy {
             if (SGB_DEFAULT_BORDER_MODES.includes(v)) this.settings.set('sgbDefaultBorder', v);
             this.applyVideoSettings();
         });
+        on('opt-sgb-model', 'change', () => {
+            const v = $('opt-sgb-model').value;
+            if (SGB_MODELS.includes(v)) this.settings.set('sgbModel', v);
+            this.applyVideoSettings();
+        });
         on('opt-ppu-accuracy', 'change', () => {
             const v = $('opt-ppu-accuracy').value;
             if (PPU_ACCURACY_MODES.includes(v)) this.settings.set('ppuAccuracy', v);
@@ -1339,7 +1354,7 @@ class Gameboy {
         if (typeof this.ppu.setColorCorrection === 'function') this.ppu.setColorCorrection(s.get('colorCorrection'));
         const pal = DMG_PALETTES[s.get('dmgPalette')] || DMG_PALETTES.green;
         this.ppu.setDmgColors(pal.colors);
-        this.sgb.setEnabled(s.get('sgb'));
+        this.sgb.setEnabled(s.get('sgb') || !!s.get('sgbModel')); // a Super Game Boy console has its features
         this.sgb.setShowBorder(s.get('sgbBorder'));
         this.sgb.setDefaultBorder(s.get('sgbDefaultBorder'));
         this.cpu.gbaMode = !!s.get('gbaMode'); // read by the next reset
@@ -1372,6 +1387,7 @@ class Gameboy {
         val('opt-color-correction', s.get('colorCorrection'));
         val('opt-dmg-palette', s.get('dmgPalette'));
         val('opt-sgb-default-border', s.get('sgbDefaultBorder'));
+        val('opt-sgb-model', s.get('sgbModel'));
         val('opt-ppu-accuracy', s.get('ppuAccuracy'));
         chk('opt-gba-mode', s.get('gbaMode'));
         chk('opt-rumble', s.get('rumble'));
@@ -2354,6 +2370,7 @@ class Gameboy {
         let speedMult = 1;
         if (this.io.doubleSpeed) speedMult = 2;
         if (this.turboMode) speedMult *= 3;
+        if (this.mmu.sgbModel === 'sgb') speedMult *= SGB_CLOCK_RATIO;
 
         // GB clock: 4194.304 cycles per ms, plus any remainder from the previous frame
         const budget = safeElapsed * 4194.304 * speedMult + this.cycleDebt;

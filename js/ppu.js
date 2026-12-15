@@ -28,20 +28,30 @@ function pack555(v) {
 // default; tests and the ROM runner rely on it). The others mix the channels like Gambatte
 // (R = 13r+2g+b, G = 3g+b, B = 3r+2g+11b, normalised so white stays 255) and then apply a
 // gamma ratio (LCD gamma / display gamma): 'cgb' is the plain Gambatte CGB LCD look
-// (washed-out, slightly shifted colours), 'gba' a darker, more desaturated approximation of a
-// GBC game on the Game Boy Advance screen. Rows sum to 1: white stays white, black black.
+// (washed-out, slightly shifted colours). Rows sum to 1: white stays white, black black.
+// 'gba': the Game Boy Advance screen as SameBoy converts colours for its AGB model (display.c
+// GB_convert_rgb15, `model > GB_MODEL_CGB_E`, default mode MODERN_BALANCED): every 5-bit channel through
+// the AGB curve (scale_channel_with_curve_agb), then green mixed with blue as ((g^1.6 * 5 + b^1.6) / 6)^(1/1.6)
+// (gamma 1.6 of the modes below REDUCE_CONTRAST; the CGB weights are 3:1).
 export const COLOR_CORRECTION_MODES = ['raw', 'cgb', 'gba'];
 const CC_PARAMS = {
     cgb: { gIn: 2.2, gOut: 2.2, m: [13 / 16, 2 / 16, 1 / 16, 0, 12 / 16, 4 / 16, 3 / 16, 2 / 16, 11 / 16] },
-    gba: { gIn: 2.8, gOut: 2.2, m: [0.80, 0.135, 0.065, 0.11, 0.79, 0.10, 0.08, 0.17, 0.75] },
 };
+const AGB_CURVE = [0, 3, 8, 14, 20, 26, 33, 40, 47, 54, 62, 70, 78, 86, 94, 103, 112, 120, 129, 138, 147, 157, 166, 176, 185, 195, 205, 215, 225, 235, 245, 255];
+function agb555(v) {
+    const r = AGB_CURVE[v & 0x1F], g = AGB_CURVE[(v >> 5) & 0x1F], b = AGB_CURVE[(v >> 10) & 0x1F];
+    const mix = (x) => Math.pow(x / 255, 1.6);
+    return pack(r, g === b ? g : Math.round(Math.pow((mix(g) * 5 + mix(b)) / 6, 1 / 1.6) * 255), b);
+}
 const colorLuts = {};
 export function colorLut(mode) {
-    if (!CC_PARAMS[mode]) mode = 'raw';
+    if (!CC_PARAMS[mode] && mode !== 'gba') mode = 'raw';
     if (colorLuts[mode]) return colorLuts[mode];
     const lut = new Uint32Array(32768);
     const p = CC_PARAMS[mode];
-    if (!p) {
+    if (mode === 'gba') {
+        for (let v = 0; v < 32768; v++) lut[v] = agb555(v);
+    } else if (!p) {
         for (let v = 0; v < 32768; v++) lut[v] = pack555(v);
     } else {
         const m = p.m, k = p.gIn / p.gOut;
@@ -106,9 +116,15 @@ const M2_LAG = 1;              // STAT mode 2 / LY=LYC of the new line, dots aft
 const SCAN_DMG = 3, SCAN_CGB = 1; // first OAM entry read, dots after L
 const VB_EARLY = 3;            // lines 144-153 begin this many dots before their L
 const VB_CMP_CLR = VB_EARLY;   // lines 144-152: the previous line compares with LYC until here (dots from V, see vbLine)
-// LCD-on line: mode 3 starts this many dots after the write (SameBoy: DMG 79, CGB 78 - no
-// display state 23 on CGB). FITTED on CGB: 78 fails 41 Mealybug CGB ROMs that pass with 79
-// (their LCD-on line-0 timing), unresolved; so both models use the DMG value.
+// LCD-on line: mode 3 starts this many dots after the write, on both models. SameBoy display.c:
+// DMG 79; its CGB skips display state 23 and gives 78. Gambatte has no model difference here:
+// PPU::setLcdc starts the line at the write (lyCounter.reset(0, cc), line 1's mode-2 interrupt
+// at cc + 452 as here, LCD_ON_HB_ADJ) and getStat shows mode 3 once lineCycles >= 77 and
+// !inactivePeriodAfterDisplayEnable(cc + 1), SpriteMapper enableDisplay: lu_ = cc + 80 + 1, the
+// same on the DMG and the CGB (M3Start's cgb dot is inside the line, not in this point). So the
+// CGB takes the DMG's 79 (78 breaks 250 cases: Mealybug ppu 41, gambatte enable_display 24,
+// scx_during_m3 60, ...; 80 breaks 313). Open: Gambatte's STAT point itself is cc + 80, a dot
+// after the SameBoy DMG value used here.
 const LCD_ON_M3 = 79;
 const LCD_ON_HB_ADJ = -2;      // LCD-on line: its HBlank is this much shorter (L(1) = W + 452)
 // WY written: the PPU compares WY with LY at its next check point, every 8 dots on a grid that
@@ -116,17 +132,33 @@ const LCD_ON_HB_ADJ = -2;      // LCD-on line: its HBlank is this much shorter (
 // + 0 on CGB, + 6 in double speed). With L(1) = W + 452 those points are L + WY_GRID_* + 8k.
 const WY_GRID_DMG = 2, WY_GRID_CGB = 4, WY_GRID_2X = 2;
 // WY written in mode 3: the window can start on this line from this many dots after the write
-// (Gambatte LCD::wyChange: the WY = LY comparison uses wy2, a copy of WY updated cc + 2 on the
-// DMG, cc + 6 on the CGB, cc + 5 in double speed where cc counts half dots: 2.5, taken as 3; 2
-// gives the same results). Gambatte window/arg/late_wy_FFto2_ly2_* (WX 0/7/$0F, SCX 0-5) put
-// the threshold at these values on both models; the SameBoy-style check grid does not fit them.
-// FITTED: WY2_2X = 2 (Gambatte's 2.5 dots would round to 3; window/arg/late_wy_FFto2_ly2_ds_1@cgb needs 2).
+// (wyAt; a WY write reaches the PPU at cc, phase 0). Gambatte LCD::wyChange: the WY = LY test
+// of plotPixel uses wy2, a copy of WY made after update(cc + 2) on the DMG and by the oneshot
+// event memevent_oneshot_updatewy2 at cc + 6 - ds on the CGB (LCD::update runs the PPU up to an
+// event's time before the event, so a PPU dot due at that very time still sees the old wy2).
+// First dot that sees the new WY: DMG cc + 3, CGB cc + 7; double speed (cc in half dots, PPU
+// dots every 2 cc) the first dot after cc + 5 half dots, which is cc/2 + 3 dots for either
+// half-dot phase of the write. The window check of the line model (runLine) sees a CGB WY write
+// one dot earlier than Gambatte's plotPixel at xpos = WX: CGB 7 - 1 = 6, double speed 3 - 1 = 2.
+// The DMG takes cc + 2 here plus its window check lag in runLine (wyLag = 1, see runLine), i.e.
+// Gambatte's cc + 3 exactly. Gambatte window/arg/
+// late_wy_FFto2_ly2_* (WX 0/7/$0F, SCX 0-5; WY2_2X 1 or 3 breaks _scx5_ds_2 / _ds_1).
 const WY2_DMG = 2, WY2_CGB = 6, WY2_2X = 2;
-// End-of-line window check (Gambatte M2_LyNon0::f0, weMaster |= window enabled && LY = WY, at
-// its line cycle 450), dots before the next L. FITTED to Gambatte window/late_enable_afterVblank_*
-// (window enabled in line 0's HBlank, WY = 0): enabled at L - 6 it is triggered, at L - 4 not,
-// on both models (double speed: L - 5 / L - 4); the mapping of Gambatte's line cycles onto this
-// timeline is not established.
+// End-of-line window check, dots before the next L: a window enable (LCDC bit 5) that reaches
+// the PPU before this point triggers the window for the next line when LY = WY (winEnableCheck).
+// Gambatte ppu.cpp M2_LyNon0::f0 sets weMaster |= window enabled && LY = WY at line cycle 450
+// (weMasterCheckPriorToLyIncLineCycle), 2 dots before the next line's mode-2 interrupt (line
+// cycle 452 = the next L). PPU::update(cc) runs an event due at t <= cc before the write of cc
+// is applied, so the write counts if it is applied at a cc' < L - 2, where LCD::lcdcChange
+// applies it at cc' = cc on the DMG, cc + 2 on the CGB (setLcdc(data, cc + 2); double speed:
+// 2 cc = 1 dot). Here the write reaches the PPU at cc + the LCDC write phase (writePhase: DMG
+// -2 + PIPE_WP = -1, CGB 0 + PIPE_WP = 1, double speed -2 + 2 * PIPE_WP = 0 T). Before L - 2:
+// DMG cc < L - 2, i.e. here < L - 3; CGB cc + 2 < L - 2, here (cc + 1) < L - 3; double speed
+// cc + 1 dot < L - 2, here (cc) < L - 3. So 3 in all three cases (Gambatte window/
+// late_enable_afterVblank_*: 2 or 4 break 1-2 of them). wyWrite uses the same point for WY
+// written in HBlank: LCD::wyChange applies WY at cc + 1 + cgb, phase 0 here, which gives 3 on
+// the DMG and in double speed as well (window/arg/late_wy_*: 4 breaks 6 of them); CGB single
+// speed would give 4, see the CGB rule in wyWrite.
 const WIN_EOL = 3, WIN_EOL_2X = 3;
 // LY=LYC interrupt, single speed: requested this many dots after the comparison that raises the STAT line
 // (SameBoy state 7 compares at L + 1; Gambatte LycIrq schedules the request at line cycle -2 of the
@@ -153,29 +185,34 @@ const VRAM_OPEN_CGB = 2, VRAM_OPEN_CGB_2X = 1;
 const M2_IRQ_LAG_LY0 = 1;
 const M2_IRQ_LAG_144 = 1;
 const HDMA_AFTER_IRQ = 1;     // HBlank DMA request, dots after the mode-0 request (SameBoy states 22 -> 33: 2 dots after STAT mode 0)
-// Pixel-pipeline write phase: a CPU write to a register the fetcher / pixel mixer reads (all
-// but STAT, LY, LYC, WY (read by the WY checks only) and the LCD enable bit) reaches the line model PIPE_WP T-cycles (x2 in
-// double speed) after the phase of WP_* / prePhase. FITTED: with the timeline anchored on
-// SameBoy's (mode-2 interrupt at L, pixel 0 at L + 94) the line model, calibrated against the
-// old line start, sees writes one dot early; 0 fails 177 ROMs (Mealybug ppu, gambatte
-// bgtiledata/bgtilemap/scy/scx_during_m3). The real fix is one dot in the line model's dot
-// numbering (dot 0 = L + 81 here, SameBoy's fetcher starts at L + 86 with a 6-dot first fetch).
-// Exception, FITTED: in CGB double speed the two registers that only select a tile row - SCY
-// and the OBJ size bit (an LCDC write changing nothing else) - reach the line model at SameBoy's
-// phase itself (cgb_double map: SCY READ_OLD 0, LCDC_CGB_DOUBLE -2) without this correction.
-// With it, all 15 Gambatte scy/scy_during_m3*_ds_* (first and last tile column, writes 2 dots
-// apart) and the 7 sprites/late_sizechange*_ds_1 are one double-speed M-cycle late (half the
-// correction passes them as well). Everything else (SCX, LCDC map / tile data / window bits, WX,
-// palettes) needs the full correction in double speed too (bgtiledata, bgtilemap, scx_during_m3,
-// window, cgbpal_m3 fail without it).
+// Pixel-pipeline write phase: a CPU write to a register the fetcher / pixel mixer reads (LCDC
+// bits other than the LCD enable, palettes, WX; SCX/SCY see SCROLL_LEAD) reaches the line model
+// PIPE_WP dots (2 T-cycles in double speed) after the phase of WP_* / prePhase (SameBoy's
+// conflict maps). FITTED: 0 fails 253 cases (Mealybug ppu, gambatte bgtiledata/bgtilemap/
+// scx_during_m3/scy/window/dmgpalette_during_m3, AGE m3-bg-*). Measured against Gambatte instead
+// of SameBoy the same writes are uniform: SCX, SCY and the LCDC fetcher bits (maps, tile data,
+// window enable) reach the line model one dot before Gambatte's LCD applies them on the DMG,
+// the CGB and in double speed alike (DMG LCDC -2 + 1 = -1 vs lcdcChange at cc; CGB 0 + 1 vs
+// cc + 2; double speed -2 T + 2 T = 0 vs cc + 2 cc = 1 dot), i.e. the line model fetches one dot
+// ahead of Gambatte's tile reads (see SCROLL_LEAD); WX, read by the window check rather than the
+// fetcher, lands at Gambatte's own wxChange point (DMG 0 + 1 vs cc + 1, CGB 1 + 1 vs cc + 2,
+// double speed 0 + 2 T vs cc + 2 cc). A derivation needs the dot of Gambatte's tile reads
+// (Tile::f0..f5, doFullTiles) on this timeline; with that, PIPE_WP and SCROLL_LEAD would follow.
 const PIPE_WP = 1;
+// SCX and SCY: a write reaches the line model SCROLL_LEAD dots before Gambatte's LCD::scxChange /
+// scyChange apply it (update(cc + 2 * cgb): DMG cc, CGB cc + 2 cc = 2 dots single speed, 1 dot
+// double speed). FITTED (the same one dot as the LCDC fetcher bits above, see PIPE_WP). This
+// replaces SameBoy's maps for them (DMG SCY READ_NEW -1 and SCX -2, CGB READ_OLD, CGB double
+// speed SCY READ_OLD and SCX -2), which needed PIPE_WP on top and two exceptions: DMG SCY at -2
+// instead of -1 (Mealybug m3_scy_change@dmg, scy_during_m3_spx08/0A@dmg) and no PIPE_WP for SCY in
+// double speed (the 15 gambatte scy/scy_during_m3*_ds_*). Phases (T-cycles): DMG -1, CGB 1,
+// double speed 0, the values those exceptions had arrived at.
+const SCROLL_LEAD = 1;
 const SPD_SHIFT = 1;
 const C153 = 4;
 const L153 = 7;
-const Z0S = 0;
 const KVB = 4;
 const C153D = 4;
-const Z0D = 0;
 const LYDD = 1;
 const WOFF = 2;
 const WD = 2;
@@ -183,10 +220,18 @@ const M2W = 1;
 const M2WD = 5;
 const W0D = 5;
 const W0S = 3;
+// WY written just after the line-start window check (lineStart, at L, LY = WY) takes its trigger
+// back if the write reaches the PPU less than this many dots after L (double speed W1D, CGB W1S,
+// DMG W1S_DMG). Gambatte ppu.cpp M2_LyNon0::f1 makes that check (weMaster |= LY + 1 == WY) at
+// line cycle 454 (weMasterCheckAfterLyIncLineCycle) = L + 2 dots, and LCD::wyChange applies WY
+// at cc + 1 + cgb (update first, so an event due at that cc runs with the old WY): the write
+// counts if cc + 1 + cgb < L + 2. A WY write reaches the PPU here at cc (writePhase0: phase 0).
+// DMG: cc < L + 1, i.e. in the dot of L: 1. CGB single speed: cc < L, already before our check:
+// 0. Double speed (cc in half dots, L + 2 dots = L + 4 cc): cc + 2 < L + 4, i.e. cc < L + 1 dot:
+// 1. Gambatte window/arg late_wy_1toFF_2, late_wy_2toFF_2 (DMG out0, CGB out3) need the DMG take
+// back (0 breaks both; 2 and 3 pass too: writes land on a 4-dot grid).
 const W1D = 1;
 const W1S = 0;
-// DMG: WY changed in the dot of L takes back the trigger of the line-start check. FITTED (1 or 2):
-// Gambatte window/arg late_wy_1toFF_2, late_wy_2toFF_2 (DMG out0, CGB out3).
 const W1S_DMG = 1;
 const WEOLD = 1;
 const WEOLS = 1;
@@ -232,7 +277,7 @@ const PX0 = MODE3_MIN - 160 + END_LAG;
 const W3_START = 5;
 // Cost of a window start (Gambatte StartWindowDraw::f0..f5): the fetcher restarts, FETCH_DOTS dots without output.
 const WIN_START_DOTS = 6;
-// (Lines with an object fetch no longer end early: the former FITTED OBJ_END_EARLY = 3 of
+// (Lines with an object fetch no longer end early: the former measured OBJ_END_EARLY = 3 of
 // single speed was the old line start's offset; with the SameBoy line timeline it is 0.)
 // Accurate mode: mode 3 can only end once the model is within this many dots of its last pixel
 // (bounds the look-ahead in m3End).
@@ -256,17 +301,9 @@ const CGB_OBJ_LO_AT = 3; // CGB: low byte read a dot earlier (m3_lcdc_obj_size_c
 const WP_DMG = new Int8Array(0x30);       // indexed by addr - 0xFF40 (FF40-FF6F)
 const WP_CGB = new Int8Array(0x30);
 const WP_CGB_2X = new Int8Array(0x30);
-WP_DMG[0x00] = -2; WP_DMG[0x03] = -2;                               // LCDC, SCX
-// FITTED: DMG SCY. SameBoy has GB_CONFLICT_READ_NEW (-1) for it; with this model's fetcher
-// (which takes the tile row from SCY in the dot of each bitplane read) -1 fails Mealybug
-// m3_scy_change@dmg (627 pixels), -2 matches it. So this model's DMG fetcher samples SCY one
-// dot off SameBoy's relative to the rest of its pipeline (SameBoy computes the address in
-// the dot before the read); not resolved, so -2 stays a fitted number. The same holds for the
-// LCDC fetcher bits (tile data / maps / window / OBJ size): SameBoy's DMG_LCDC applies them at
-// -1, here they need -2 (see prePhase); SCX (-2) agrees with SameBoy. So this fetcher takes
-// SCY and the LCDC bits one T-cycle before SameBoy's, but not SCX: the offset is not uniform
-// and moving the fetch dots would break the SCX timing.
-WP_DMG[0x02] = -2;                                                  // SCY
+WP_DMG[0x00] = -2;                                                  // LCDC (SCX, SCY: see SCROLL_LEAD)
+// DMG LCDC fetcher bits at -2 (+ PIPE_WP), not SameBoy's DMG_LCDC -1: Gambatte lcdcChange applies
+// them at cc, so this is Gambatte's point less one dot as for SCX/SCY (see PIPE_WP, prePhase).
 WP_DMG[0x07] = WP_DMG[0x08] = WP_DMG[0x09] = -2;                    // BGP, OBP0, OBP1
 WP_CGB[0x07] = WP_CGB[0x08] = WP_CGB[0x09] = -2;                    // (CGB-C: -1, see writePhase)
 WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
@@ -276,7 +313,7 @@ WP_CGB[0x0B] = 1; WP_CGB[0x05] = 1;                                 // WX, LYC
 // LCDC_CGB_DOUBLE (BG_EN and the LCD enable 2 T-cycles after the other bits). Not modelled
 // from those maps: STAT_CGB(_DOUBLE) (see prePhase) and the TILE_SEL glitch windows of
 // LCDC_CGB(_DOUBLE) (the CGB TILE_SEL rule in lmFetch stands in).
-WP_CGB_2X[0x00] = -2; WP_CGB_2X[0x03] = -2;                         // LCDC, SCX
+WP_CGB_2X[0x00] = -2;                                               // LCDC
 // prePhase(): no first step.
 export const NO_PRE = 99;
 // Bit-reversed bytes (horizontal flip of a tile row)
@@ -615,7 +652,9 @@ export class PPU {
         if (this.sgbOut) return; // SGB boot ROM: hand-over phase not known
         const iff = this.mmu.io[0x0F], acc = this.accuracy;
         this.accuracy = 'fast';
-        this.step(this.mmu.cgbHardware ? BOOT_DOTS_CGB : BOOT_DOTS_DMG);
+        // AGB: its boot ROM hands over one M-cycle later (Gambatte initstate: videoCycles + agb * 4)
+        const io = this.mmu.ioHandler, agb = this.mmu.cgbHardware && !!(io && io.cpu && io.cpu.gbaMode);
+        this.step(this.mmu.cgbHardware ? BOOT_DOTS_CGB + (agb ? 4 : 0) : BOOT_DOTS_DMG);
         this.accuracy = acc;
         this.lm.slow = false;
         this.mmu.io[0x0F] = iff;
@@ -883,12 +922,9 @@ export class PPU {
         const i = addr - 0xFF40;
         if (i < 0 || i >= 0x30) return 0;
         if (i === 1 || i === 4 || i === 5 || i === 0x0A || (i === 0 && ((val ^ this.lcdc) & 0x80))) return this.writePhase0(addr, val);
-        const io = this.mmu.ioHandler;
-        if (io && io.doubleSpeed) {
-            const rowReg = i === 2 || (i === 0 && (val ^ this.lcdc) === 0x04); // SCY, OBJ size alone
-            return this.writePhase0(addr, val) + (rowReg && this.mmu.cgbHardware ? 0 : 2 * PIPE_WP);
-        }
-        return this.writePhase0(addr, val) + PIPE_WP;
+        const ds = this.dsNow();
+        if (i === 2 || i === 3) return (this.mmu.cgbHardware ? 2 : 0) - (ds ? 2 : 1) * SCROLL_LEAD; // SCY, SCX
+        return this.writePhase0(addr, val) + (ds ? 2 : 1) * PIPE_WP;
     }
 
     writePhase0(addr, val) {
@@ -916,11 +952,13 @@ export class PPU {
     // NO_PRE. Only STAT and LCDC have one; CPU.wr asks for FF40/FF41 only.
     //  STAT, DMG (GB_CONFLICT_STAT_DMG; Pan Docs "Spurious STAT interrupts"): STAT is $FF first,
     //    so every source feeding the line now (irqSources) or LY=LYC requests an interrupt,
-    //    then the written value. FITTED: SameBoy writes the value one T-cycle after the $FF, i.e.
-    //    after any PPU event of that T-cycle; here it is written at the same T-cycle, before such
-    //    an event. Gambatte (DMG) m0enable/lycdisable_ff41_2 (value written in the dot of the last
-    //    pixel) and m2enable/late_m1disable_ly0_2 (in the dot of line 0's state 7) both need the
-    //    value before the event; with +1 they fail, with 0 nothing else changes.
+    //    then the written value, both at the same T-cycle (phase 0): Gambatte memory.cpp FF41 ->
+    //    LCD::lcdstatChange(data, cc) runs the events due by cc, then takes the $FF effect
+    //    (statChangeTriggersStatIrqDmg(old, cc): the request of a source or LY=LYC match the old
+    //    value did not feed) and statReg_ = data at the one cc, so no PPU event ever sees STAT as
+    //    $FF. (SameBoy keeps $FF for one T-cycle and writes the value at +1; a PPU event in that
+    //    T-cycle then sees $FF: with +1, 11 Gambatte DMG cases fail, among them m0enable
+    //    lycdisable_ff41_2, m2enable late_m1disable_ly0_2, lycEnable lyc0_m1disable_2.)
     //  LCDC, CGB double speed (LCDC_CGB_DOUBLE): at -2 with the old BG_EN and LCD enable bits,
     //    at 0 with the new ones (only a two-step write if both kinds of bits change).
     //  LCDC, DMG (DMG_LCDC): at -2 with the old BG_EN and OBJ_EN (see preWrite for the cases in
@@ -930,11 +968,11 @@ export class PPU {
     //    one difference: SameBoy's first step ORs in the new BG_EN (BG switched on at -2, off at
     //    -1); here BG_EN is switched on at -1 too, as Mealybug m3_lcdc_bg_en_change@dmg
     //    requires (with the OR, the first pixel of every switched-on span differs: 232 pixels).
-    //    SameBoy has its fetcher bits at -1, as it has SCY (see WP_DMG): with -1 here
-    //    m3_lcdc_tile_sel_change, _bg_map_change, _win_map_change, _obj_size_change(_scx),
-    //    _tile_sel_win_change and _win_en_change_multiple_wx fail on DMG. So this fetcher
-    //    takes LCDC and SCY one T-cycle before SameBoy's does; with SCX -2 in both, that offset
-    //    is not uniform and remains unexplained.
+    //    SameBoy has its fetcher bits at -1: with -1 here m3_lcdc_tile_sel_change,
+    //    _bg_map_change, _win_map_change, _obj_size_change(_scx), _tile_sel_win_change and
+    //    _win_en_change_multiple_wx fail on DMG. Against Gambatte (lcdcChange: DMG setLcdc at cc)
+    //    -2 + PIPE_WP is its point less one dot, the same lead as SCX and SCY (see PIPE_WP,
+    //    SCROLL_LEAD), so the offset is uniform there.
     // Not taken from SameBoy: STAT_CGB (old LYC-enable bit for one T-cycle, the value at +1) and
     // STAT_CGB_DOUBLE (old mode-0 enable bit for one T-cycle). With the SameBoy STAT line model
     // (irqSources) they still lose Gambatte cases: single speed 6 miscmstatirq
@@ -1116,10 +1154,11 @@ export class PPU {
                     if (n !== null && n.line !== this.lyc && n.dots <= 1 - this.statLate) this.lycLine = false;
                 }
                 // CGB: HBlank enable cleared just before the mode-0 source rises: that rise still sees it
-                // (Gambatte MStatIrqEvent: statReg_ is only replaced if cc + 2 * cgb < the next event;
-                // doM0Event ORs both). Single speed: 2 cc less our 1-dot offset to Gambatte's event (see
-                // FF45) = 1 dot. Double speed: FITTED 2 T (the same rule gives 0; m0enable
-                // disable_scx5_ds_2 needs 2 or 3, 4 breaks disable_ds_1).
+                // (Gambatte MStatIrqEvent::statRegChange: statReg_ is only replaced if cc + 2 * cgb < the next
+                // event; doM0Event ORs both). A CGB STAT write reaches the PPU at cc (writePhase0). The m0 irq
+                // is our mode-0 request, m0Lag() after toM0's point (single speed 1 dot, double speed 0),
+                // so: single speed cc + 2 >= len + 1, i.e. len - now <= 1 dot; double speed cc + 2 >= len in
+                // T-cycles, i.e. 2 T (m0enable disable_scx5_ds_2 needs >= 2, disable_ds_1 <= 3).
                 // The same in the dot between STAT mode 0 and the mode-0 request (m0a, single speed): that
                 // request is Gambatte's m0 event. m0enable disable_scx3_2, disable_scx7_2 (CGB).
                 if (this.mmu.cgbHardware && (this.stat & ~val & 0x48) && (this.toM0(2 - this.statLate, 1 - this.statLate) || (this.mode === 0 && this.m0a))) {
@@ -1153,15 +1192,20 @@ export class PPU {
                 // $FF step has no OAM enable here (preWrite, SameBoy STAT_DMG). m2enable late_enable_m0disable_2.
                 const dm2 = !this.mmu.cgbHardware && this.mode === 2 && this.m2a && this.ly !== 0 && (val & ~this.stat & 0x20) !== 0;
                 this.stat = (this.stat & 0x07) | (val & 0x78);
-                // CGB single speed, between LY change and comparison (VBlank lines 145-153: vstep 1; other
-                // lines: mode 2 before L + M2_LAG): the old line's LY=LYC match no longer counts as a period
-                // that blocks a newly enabled source
-                // (Gambatte statChangeTriggersStatIrqCgb: lycperiod uses the comparison line, already the
-                // new one). The LY=LYC source itself keeps the line afterwards (SameBoy). FITTED scope:
-                // double speed and line 144 not included (miscmstatirq m1statwirq_trigger_ly94_lyc94_40_50_ds_1
-                // breaks). m1 m1irq_enable_after_lyc144_2, miscmstatirq m1statwirq_trigger_ly94_lyc94_40_50_2,
-                // m2enable late_enable_after_lycint_2, _disable_2, lyc1_late_m2enable_lycdisable_1.
-                const nc = this.mmu.cgbHardware && !this.statLate && this.lycLine && !this.dsNow() && newEn !== 0 && ((this.inV && this.vstep === 1 && this.vline > 144) || (!this.inV && this.mode === 2 && this.m2a));
+                // CGB single speed, from L to the comparison of the new line at L + 1 (lines 1-143: mode 2
+                // before L + M2_LAG; VBlank lines: vstep 1 from V + VB_EARLY = L): the old line's LY=LYC
+                // match no longer counts as a period that blocks a newly enabled source. Gambatte
+                // statChangeTriggersStatIrqCgb: lycperiod = getLycCmpLy line == LYC && its timeToNextLy > 2,
+                // where getLycCmpLy takes 2 + 2 * ds cc off the time to the next LY (line cycle 0 = L + 4):
+                // the old line's period ends at cc >= L + 4 - 2 - 2 = L, the new line's starts at L + 2
+                // (= our comparison at L + 1, which is a dot before Gambatte's), the same on every line.
+                // A CGB STAT write reaches the PPU at cc. Double speed: the old period lasts while
+                // L + 8 - 4 - cc > 2 cc, i.e. to L + 1 dot, so the old match still counts up to our
+                // comparison: no such window. The LY=LYC source itself keeps the line afterwards (SameBoy).
+                // m1 m1irq_enable_after_lyc144_2, miscmstatirq m1statwirq_trigger_ly94_lyc94_40_50_2 (and
+                // _ds_1: breaks if double speed is included), m2enable late_enable_after_lycint_2, _disable_2,
+                // lyc1_late_m2enable_lycdisable_1.
+                const nc = this.mmu.cgbHardware && !this.statLate && this.lycLine && !this.dsNow() && newEn !== 0 && ((this.inV && this.vstep === 1 && this.cycles >= VB_EARLY) || (!this.inV && this.mode === 2 && this.m2a));
                 if (nc) { this.lycLine = false; this.statLine = false; }
                 if (dm2) { this.stat &= ~0x20; this.updateStatLine(true); this.stat |= 0x20; this.updateStatLine(false); }
                 else if (this.statLate) { const was = this.statLine; this.updateStatLine(false); this.statLine = this.statLine && was; } else this.updateStatLine(true);
@@ -1185,23 +1229,32 @@ export class PPU {
                 if (this.lcdc & 0x80) {
                     const was = this.lycLine;
                     this.updateLycFlag();
-                    // CGB: LYC changed within 5 + 1 - ds cc of the mode-0 event: the old match still blocks
-                    // the mode-0 request (Gambatte MStatIrqEvent::lycRegChange; less our 1-dot offset: double
-                    // speed 3 T). Single speed: FITTED 4 dots, not 5 - m0enable lycdisable_ff45_scx1_1 breaks
-                    // with 5 (likely the SCX = 1 mode-3 end, cf. cgbpal_m3 SCX 3/5).
-                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.toM0(3, 4)) this.statHold = true;
+                    // CGB: LYC changed shortly before the mode-0 event: the old match still blocks the mode-0
+                    // request (Gambatte MStatIrqEvent::lycRegChange keeps the old lycReg_, which doM0Event
+                    // tests, unless cc + 5 + 1 - ds < the m0 irq time). That event is our mode-0 request (see
+                    // m0Lag): single speed 1 dot after STAT shows mode 0 (toM0's point len), double speed at
+                    // it. An LYC write reaches the PPU at cc + 1 (single speed, WP_CGB) or cc (double speed).
+                    // Single speed: cc + 6 >= m0 = len + 1 with cc = now - 1, i.e. len - now <= 4 dots; double
+                    // speed: cc + 5 >= m0 = len in T-cycles, i.e. 5 T. m0enable lycdisable_ff45_2 (needs >= 4),
+                    // lycdisable_ff45_scx1_1 (needs <= 4); double speed not pinned by a test (2-5 T all pass).
+                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.toM0(5, 4)) this.statHold = true;
                     // DMG: LYC changed in the dot before the mode-0 request (m0a): the old match still blocks it
                     // (Gambatte MStatIrqEvent::lycRegChange, DMG: lycReg_ kept unless cc + 1 < the m0 event).
                     // m0enable lycdisable_ff45_scx3_3 (with the DMG m0a rule in irqSources).
                     if (was && !this.lycLine && (this.stat & 0x40) && !this.mmu.cgbHardware && this.mode === 0 && this.m0a) this.statHold = true;
-                    if (was && !this.lycLine && (this.stat & 0x40) && this.mmu.cgbHardware && this.mode === 0 && !this.inV && !this.lcdOnLine && this.ly < 143) {
-                        // CGB: LYC changed within 5 + 1 - ds cc of the mode-2 event: the old match still blocks the
-                        // next line's mode-2 request (Gambatte MStatIrqEvent::lycRegChange keeps lycRegSrc_ if the
-                        // change is that close to the next mode-0 or mode-2 interrupt). Double speed 5 T as Gambatte;
-                        // single speed FITTED 3 dots before L (4-6 break lycEnable ff45_enable_weirdpoint_lcdoffset1_1).
-                        // m2enable lyc1_m2irq_late_lyc255_2/ds_2, lycEnable ff45_enable_weirdpoint_2/ds_2/ds_lcdoffset1_3.
+                    if (was && !this.lycLine && (this.stat & 0x68) === 0x60 && this.mmu.cgbHardware && this.mode === 0 && !this.inV && !this.lcdOnLine && this.ly < 143) {
+                        // CGB: LYC changed shortly before the next line's mode-2 event: the old match still blocks
+                        // that line's mode-2 request. Gambatte MStatIrqEvent::lycRegChange keeps the old lycReg_
+                        // (which doM2Event tests: blockedByLycIrq) unless cc + 5 * cgb + 1 - ds < min(next m0 irq,
+                        // next m2 irq). The next m2 irq is the mode-2 event of the next line, at its L, only with
+                        // the OAM enable set and the HBlank enable clear (mode2IrqSchedule; with the HBlank enable
+                        // set only line 0's is scheduled, and this line's m0 irq has passed): otherwise there is
+                        // nothing for the old match to block. An LYC write reaches the PPU at cc + 1 in single
+                        // speed (WP_CGB) and at cc in double speed, r dots before L: single speed cc + 6 >= L, i.e.
+                        // r <= 5; double speed cc + 5 >= L in T-cycles, i.e. 2r - halfT <= 5.
+                        // m2enable lyc1_m2irq_late_lyc255_2/ds_2 (STAT $60).
                         const r = LINE_DOTS - MODE2_DOTS - this.mode3Len + this.hbAdj - this.cycles;
-                        if (this.dsNow() ? 2 * r - (this.halfT ? 1 : 0) <= 5 : r <= 3) this.m2Hold = true;
+                        if (this.dsNow() ? 2 * r - (this.halfT ? 1 : 0) <= 5 : r <= 5) this.m2Hold = true;
                     }
                     // CGB: LYC changed from the line now matching to the next line's number shortly before the
                     // comparison: that comparison requests nothing (Gambatte LycIrq::regChange keeps the event's
@@ -1678,11 +1731,17 @@ export class PPU {
         if (s === 1) return this.mmu.cgbHardware && this.cgbRevision !== 'C' ? 4 : (cgbSs ? C153 : (this.mmu.cgbHardware ? C153D : 4));
         if (s === 2) return this.l153Late() ? 8 : (cgbSs ? L153 : 6);
         if (s === 3) return 8;
-        // FITTED: CGB double speed compares line 0 with LYC one dot later (V + 13). SameBoy (V + 12 in
-        // both speeds) and Gambatte (lyc_irq.cpp schedule: frame cycle 153*456 + 6, scaled by the speed)
-        // have no such step; Gambatte ly0/lycint152_lyc0irq_late_retrigger_ds_1 needs it together with
-        // the five-M-cycle dispatch (cpu.js), and nothing else moves.
-        if (s === 4) return 12 + (this.dsNow() ? Z0D : (cgbSs ? Z0S : 0));
+        // Line 0 compared with LYC from V + 12, both models and speeds: SameBoy display.c (line 153,
+        // LY=LYC of line 0 12 dots after state 6's counterpart V). Gambatte lyc_irq.cpp schedule()
+        // requests the LYC = 0 interrupt at frame cycle 153 * 456 + 6 = V + 13 (V = 153 * 456 - 7:
+        // L = Gambatte's mode-2 interrupt at line cycle 452, V = L - 3), the others at n * 456 - 2 =
+        // L + 2. Single speed: the request follows the comparison by LYC_IRQ_LAG = 1 dot (lines 1-143:
+        // compare L + 1, request L + 2), so V + 12. Double speed: the request comes with the
+        // comparison, 1 dot before Gambatte's on lines 1-143 (L + 1 vs L + 2); the same relation on
+        // line 0 gives V + 12 again.
+        // (V + 13 in double speed breaks ly0 lycint152_lyc0irq_ds_2, lyc0int_m0irq_ds_1, lycEnable
+        // lyc153_late_ff41/ff45_enable_ds_lcdoffset1_2, m2enable lyc0_late_m2enable_lycdisable_ds_1.)
+        if (s === 4) return 12;
         return LINE_DOTS + VB_EARLY;             // line 0's L
     }
 
@@ -1836,7 +1895,12 @@ export class PPU {
     // Dots from the dot of the last pixel to the mode-0 STAT request; also the dots between it and
     // the STAT mode change (single speed: STAT reads mode 0 in the dot of the last pixel and the
     // request follows a dot later, SameBoy states 21/22; double speed: both a dot after the last
-    // pixel).
+    // pixel). The request is Gambatte's m0 irq event: Gambatte video.cpp getStat reads mode 0 from
+    // cc + 2 >= m0TimeOfCurrentLine (NextM0Time: xpos 167), and the m0 irq is scheduled at xpos 166
+    // (predictedNextXposTime(lcd_hres + 6)), 1 dot earlier, i.e. 1 cc after STAT mode 0 in single
+    // speed and 0 cc in double speed (where a dot is 2 cc). STAT is read at the same point here
+    // as Gambatte's cc, so the m0 irq is 1 dot after STAT mode 0 in single speed, 0 in double
+    // speed: this lag. The FF41/FF45 rules that compare a write with Gambatte's m0 irq use it.
     m0Lag() {
         const io = this.mmu.ioHandler;
         return io && io.doubleSpeed ? 0 : 1;
@@ -1931,8 +1995,9 @@ export class PPU {
             : (mmu.dmaStart === 1 ? this.cycles - (ds ? 1 : 2) : 999);
         // The DMA also owns OAM through its end step, the M-cycle after the one that wrote byte 159
         // (Gambatte updateOamDma pos 160 -> endOamDma; SameBoy GB_is_dma_active: dest != 0xA1), from the
-        // same point in the M-cycle as the start rule. Not while halted: FITTED (oamdma_late_halt_stat_2).
-        const dmaTo = mmu.dmaActive && mmu.dmaIndex === 160 && !(mmu.ioHandler && mmu.ioHandler.cpu && mmu.ioHandler.cpu.halted)
+        // same point in the M-cycle as the start rule. A HALT entered with the end step pending completes it
+        // before the DMA freezes (CPU.freezeDma), so a halted CPU never holds it pending here.
+        const dmaTo = mmu.dmaActive && mmu.dmaIndex === 160
             ? this.cycles - (ds ? 1 : 2) : -999;
         const dma0 = dmaFrom < 999 || dmaTo > -999;
         const cpu = dma0 ? mmu.ioHandler && mmu.ioHandler.cpu : null;
@@ -1959,23 +2024,28 @@ export class PPU {
         this.spCount = count;
     }
 
-    // OBJ height of OAM entry i during the OAM scan (Gambatte SpriteMapper::OamReader::update: the
-    // CGB latches LCDC.2 in both dots of an entry and ORs them, the DMG takes the second dot only).
-    // szHist holds the LCDC.2 writes of this line's scan (dot, value), szHist0 the value at L; a
-    // write is seen by a sample at dot s if it reached the PPU before s (dot < s). Sample dots,
-    // FITTED to Gambatte sprites/late_sizechange* (all 38 single and double speed cases; the OR /
-    // second-dot structure is Gambatte's, the offsets are not mapped from its line cycles): CGB
-    // SCAN_CGB + 2i + 1 and + 2 in double speed (where the OBJ size bit has no PIPE_WP, see
-    // writePhase), one dot later in single speed (+ PIPE_WP); DMG SCAN_DMG + 2i.
+    // OBJ height of OAM entry i during the OAM scan. szHist holds the LCDC.2 writes of this line's
+    // scan (dot from L at which the write reached the PPU, value), szHist0 the value at L; a write
+    // is seen by a sample at dot s if it reached the PPU before s (dot < s).
+    // Gambatte SpriteMapper::OamReader::update reads OAM position p (entry p >> 1) at line cycle p
+    // (toPosCycles = lineCycles + 1 > p: processed with the size in force before that cycle); the
+    // CGB latches the size at both positions of an entry and ORs them, the DMG takes the odd one
+    // only. Line cycle 0 is L + 4 (L = line cycle 452 of the line before). LCD::lcdcChange applies
+    // the OBJ size at cc + 2 (DMG: second setLcdc; CGB: setLcdc(data, cc + 2); double speed 2 cc =
+    // 1 dot); position p sees it if lineCycles(cc + delay) + 1 <= p, i.e. cc < L + 4 + p - delay. The write reaches the PPU here at cc + w, w its phase as writePhase gives it for an
+    // OBJ-size write (DMG WP_DMG -2 + PIPE_WP = -1; CGB WP_CGB 0 + PIPE_WP = 1; double speed
+    // WP_CGB_2X -2 T + 2 PIPE_WP T = 0): s = p + 4 - delay + w. DMG p = 2i + 1: 2i + 2; CGB p = 2i,
+    // 2i + 1: single speed 2i + 3, 2i + 4, double speed 2i + 3, 2i + 4. Gambatte
+    // sprites/late_sizechange* (38 cases; DMG 2i + 3 breaks 5, CGB single speed +-1 breaks 2-3).
     objBig(i) {
         const h = this.szHist;
         if (!this.mmu.cgbHardware) {
-            const s = SCAN_DMG + 2 * i;
+            const s = (2 * i + 1) + 4 - 2 + (WP_DMG[0] + PIPE_WP);
             let v = this.szHist0;
             for (let k = 0; k < h.length && h[k] < s; k += 2) v = h[k + 1];
             return v;
         }
-        const s1 = SCAN_CGB + 1 + 2 * i + (this.dsNow() ? 0 : PIPE_WP);
+        const s1 = 2 * i + (this.dsNow() ? 4 - 1 + (WP_CGB_2X[0] + 2 * PIPE_WP) / 2 : 4 - 2 + WP_CGB[0] + PIPE_WP);
         let v1 = this.szHist0, v2 = this.szHist0;
         for (let k = 0; k < h.length; k += 2) {
             if (h[k] < s1) v1 = h[k + 1];
@@ -2276,9 +2346,16 @@ export class PPU {
         const spX = this.spX, ord = m.ord, count = this.spCount;
         const dmg = !this.mmu.cgbHardware;
         const objLoAt = dmg ? OBJ_LO_AT : CGB_OBJ_LO_AT;
-        // The window's WY = LY check is Gambatte's plotPixel at xpos = WX, one dot before the check of the window start here (DMG):
-        // a WY write counts if its delay (WY2_*) has passed by then (window/arg/late_wy_FFto2_ly2_scx3_3).
-        const wyLag = dmg ? 1 : 0; // FITTED (measured 1-dot DMG offset, see above)
+        // A WY write made in mode 3 counts for the window start check at dot d if d >= wyAt + wyLag. FITTED: wyLag = 1 on
+        // the DMG, 0 on the CGB. Gambatte (see WY2_*) has the new WY seen from cc + 3 (DMG) / cc + 7 (CGB), so relative to
+        // Gambatte's plotPixel at xpos = WX this check sees a DMG write at Gambatte's own dot and a CGB write one dot early;
+        // Gambatte's xpos timeline is the same on both models (M3Start at line cycle 83 + cgb, its spin ends with
+        // nextCall(1 - cgb); xpos 167 at line cycle 251 + SCX % 8 on both), so no Gambatte rule gives a model difference
+        // here, and the trigger below (lx = WX - 7, enable bit as of the dot before) is the same on both models too.
+        // wyLag 0 breaks window/arg/late_wy_FFto2_ly2_scx3_3@dmg, 2 breaks late_wy_10to1_ly1_2, FFto0_ly0_2,
+        // FFto2_ly2_2, FFto2_ly2_wx0f_2 (@dmg). A derivation needs the dot of Gambatte's plotPixel(xpos = WX) on this
+        // timeline per model.
+        const wyLag = dmg ? 1 : 0;
         const late = dmg ? 0 : CGB_DATA_LATE; // (lmFetch is only called when a step is due)
         // pixel output (registers and palettes cannot change during one call)
         const cgb = !!this.mmu.cgbMode, bg32 = cgb ? this.cgbBg32 : this.dmgBg32;
@@ -2439,10 +2516,15 @@ export class PPU {
             // Fine scroll (SameBoy render_pixel_if_possible): from the dummy tile on, pixels are
             // dropped until the position's low 3 bits equal SCX's, compared with SCX live at every
             // pop; no match by position -9: the count restarts (8 pixels more, mode 3 longer).
-            // FITTED: the DMG compares SCX as of the previous dot (one T-cycle later than its other
-            // SCX reads, whose -2 write phase is SameBoy's): Gambatte enable_display/
-            // ly0_late_scx7_m3stat_scx3_2 (DMG out84 vs CGB, same write cycle), scx_during_m3/
-            // scx_0761c0_2/3 and scx_m3_extend_1 (DMG only) need it; nothing fails with it.
+            // The DMG compares SCX as of the previous dot, the CGB SCX as of this dot: Gambatte
+            // ppu.cpp M3Start::f1 tests xpos % 8 == scx % 8 at line cycle m3StartLineCycle(cgb) +
+            // xpos = 83 + cgb + xpos, a dot earlier on the DMG than on the CGB, and then realigns
+            // both models' tile loops (nextCall(1 - cgb): xpos 167 at the same line cycle). The
+            // line model compares at the same dot on both models and SCX writes reach it at the
+            // same distance from Gambatte's scxChange on both (SCROLL_LEAD), so the DMG compare
+            // sees SCX one dot earlier. Gambatte enable_display/ly0_late_scx7_m3stat_scx3_2 (DMG
+            // out84 vs CGB, same write cycle), scx_during_m3/scx_0761c0_2/3, scx_m3_extend_1
+            // (DMG; live SCX on the DMG breaks these 4).
             if (m.lx < -8) {
                 if ((m.lx & 7) === ((dmg ? m.scxPrev : this.scx) & 7)) {
                     m.lx = -8;

@@ -2,6 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MMU, cameraProcess, cameraTestPattern } from '../js/mmu.js';
 import { CPU } from '../js/cpu.js';
+import { PPU } from '../js/ppu.js';
+import { APU } from '../js/apu.js';
+import { IO } from '../js/io.js';
+import { SGB } from '../js/sgb.js';
 
 // ---- helpers ----
 function makeRom({ type = 0, banks = 2, ramCode = 0, cgb = 0 } = {}) {
@@ -478,12 +482,16 @@ test('HDMA: no block for an HBlank that begins while the CPU is halted', () => {
 
 // A PPU double with the timing the MMU predicts HBlank DMA from: mode 3 ends in `next` dots (at
 // clk + next), the request follows m0Lag() + 1 dots later (ppu.js HDMA_AFTER_IRQ); in mode 0
-// `next` is the dots to the end of mode 0 (L; line 143: VB_EARLY = 3 dots before L).
+// `next` is the dots to the end of mode 0 (L; line 143: VB_EARLY = 3 dots before L). The double gives
+// them the way the PPU does: predictMode3Len() / mode3Len, hbAdj, `cycles` (ppu.js LINE_DOTS 456,
+// MODE2_DOTS 81).
 function timedPpu(o = {}) {
     return Object.assign({
         mode: 3, lcdc: 0x91, ly: 10, clk: 1000, cycles: 0, halfT: 0, hdmaDue: false, hdmaAt: 0,
-        m2a: false, inV: false, lcdOnLine: false, next: 10, lag: 2,
-        cyclesUntilNextEvent() { return this.next; }, m0Lag() { return this.lag; },
+        m2a: false, inV: false, lcdOnLine: false, next: 10, lag: 2, hbAdj: 0, accuracy: 'accurate',
+        predictMode3Len() { return this.cycles + this.next; },
+        get mode3Len() { return 456 - 81 + this.hbAdj - this.cycles - this.next - (this.ly === 143 ? 3 : 0); },
+        m0Lag() { return this.lag; },
         readByte: () => 0, writeByte() {},
     }, o);
 }
@@ -1951,6 +1959,21 @@ test('FF56: LED bit, read enable, light seen through bit 1; DMG reads FF', () =>
     assert.equal(d.readByte(0xFF56), 0xFF);
 });
 
+test('FF56 on the AGB model (cpu.gbaMode): no IR port - nothing is ever seen, the LED drives nothing', () => {
+    const m = mk({ type: 0, cgb: 0x80 });
+    m.ioHandler = { cpu: { gbaMode: true } }; // the IO wiring the MMU sees (MMU.agbHardware)
+    assert.equal(m.agbHardware(), true);
+    const log = [];
+    m.irOut((on) => log.push(on));
+    m.writeByte(0xFF56, 0xC1);
+    assert.equal(m.readByte(0xFF56), 0xFF, 'own LED not seen: bit 1 stays 1 (read/write bits kept)');
+    m.irIn(true);
+    assert.equal(m.readByte(0xFF56) & 2, 2, 'outside light not seen either');
+    assert.deepEqual(log, [], 'no LED output');
+    m.ioHandler.cpu.gbaMode = false;
+    assert.equal(m.readByte(0xFF56) & 2, 0, 'CGB: seen');
+});
+
 test('infrared hooks: two linked emulators talk through irOut / irIn', () => {
     const a = mk({ type: 0, cgb: 0x80 }), b = mk({ type: 0, cgb: 0x80 });
     const log = [];
@@ -2182,4 +2205,92 @@ test('cheatWrite: bank byte selects the external RAM bank / CGB WRAM bank withou
     const d = mk({ type: 0 });
     d.cheatWrite(0xD00A, 0x7C, 5);
     assert.equal(d.wram[4096 + 0x0A], 0x7C);
+});
+
+// ---- HBlank DMA timing predicted from the real PPU (MMU.hdmaPeriodAt / hdmaReqDueT) ----
+// A CGB machine in its post-boot state, LCD on, HBlank DMA enabled, the PPU clocked dot by dot.
+function cgbPpuMachine() {
+    const l = console.log; console.log = () => {};
+    try {
+        const mmu = new MMU(), cpu = new CPU(mmu), ppu = new PPU(mmu), apu = new APU();
+        const sgb = new SGB(ppu), io = new IO(cpu, mmu, sgb);
+        mmu.verbose = false;
+        mmu.attachPPU(ppu); mmu.attachIO(io); mmu.attachAPU(apu);
+        cpu.attachBus({ ppu, apu, io });
+        mmu.loadRom(makeRom({ cgb: 0xC0 }));
+        cpu.reset(mmu.cgbHardware, mmu.cgbMode); ppu.reset(); apu.reset(); io.reset();
+        mmu.writeByte(0xFF51, 0xC0); mmu.writeByte(0xFF52, 0x00); mmu.writeByte(0xFF53, 0x00); mmu.writeByte(0xFF54, 0x00);
+        mmu.writeByte(0xFF55, 0xFF); // HBlank DMA, 128 blocks
+        return { mmu, ppu };
+    } finally { console.log = l; }
+}
+const toLine = (ppu, ly, mode) => { while (!(ppu.ly === ly && ppu.mode === mode)) ppu.step(1); };
+
+test('HDMA prediction: a delayed STAT request pending (PPU lycIrqAt) does not cut mode 3 short', () => {
+    const { mmu, ppu } = cgbPpuMachine();
+    toLine(ppu, 10, 3);
+    ppu.step(5);
+    ppu.lycIrqAt = ppu.clk + 2; // as after an LYC write (FF45) that matches LY
+    const predicted = mmu.hdmaReqDueT();
+    let actual = -1;
+    const orig = mmu.stepHDMA.bind(mmu);
+    mmu.stepHDMA = () => { if (actual < 0) actual = mmu.ppuT(); orig(); };
+    while (actual < 0) ppu.step(1);
+    assert.equal(predicted, actual);
+});
+
+test('HDMA prediction: the period after the request lasts through L despite a pending delayed STAT request', () => {
+    const { mmu, ppu } = cgbPpuMachine();
+    toLine(ppu, 10, 0);
+    while (ppu.hdmaDue) ppu.step(1); // the request is made
+    ppu.lycIrqAt = ppu.clk + 2;
+    const now = mmu.ppuT();
+    const until = []; // the period as predicted now, for 0..399 T-cycles on
+    for (let dt = 0; dt < 400; dt++) until.push(mmu.hdmaPeriodAt(dt));
+    while (ppu.mode === 0) ppu.step(1); // L: the next line's mode 2
+    const L = mmu.ppuT() - now;
+    assert.equal(until[L], true, 'at L');
+    assert.equal(until[L + 1], false, 'after L');
+    assert.ok(until.slice(0, L + 1).every(Boolean));
+});
+
+test('HDMA prediction: the first mode-0 dot (m0a) without a request due still predicts through L', () => {
+    const { mmu, ppu } = cgbPpuMachine();
+    toLine(ppu, 10, 0);
+    assert.equal(ppu.m0a, true, 'single speed: the mode-0 STAT request is one dot after STAT mode 0');
+    ppu.hdmaDue = false; // this HBlank's request already served (as by MMU.unhaltHdma's copy)
+    const now = mmu.ppuT();
+    const until = [];
+    for (let dt = 0; dt < 400; dt++) until.push(mmu.hdmaPeriodAt(dt));
+    while (ppu.mode === 0) ppu.step(1);
+    const L = mmu.ppuT() - now;
+    assert.equal(until[L], true, 'at L');
+    assert.equal(until[L + 1], false, 'after L');
+});
+
+test('savestate: HALT\'s pending HBlank DMA latch (cpu.hdmaLatch) and its time (mmu.hdmaHaltT, PPU clock) survive', () => {
+    for (const ds of [false, true]) {
+        const a = cgbPpuMachine();
+        const acpu = a.mmu.ioHandler.cpu, aio = a.mmu.ioHandler;
+        aio.doubleSpeed = ds;
+        a.ppu.step(1000);
+        if (ds) a.ppu.halfT = 1;
+        acpu.halted = true;
+        acpu.hdmaLatch = true;
+        a.mmu.haltMark();
+        a.ppu.step(1); // one dot after HALT
+        const agoA = a.mmu.ppuT() - a.mmu.hdmaHaltT;
+        const state = JSON.parse(JSON.stringify({ cpu: acpu.save(), mmu: a.mmu.save(), ppu: a.ppu.save(), io: aio.save() }));
+        const b = cgbPpuMachine();
+        b.ppu.step(12345); // another PPU clock: the state holds HALT relative to the save
+        const bcpu = b.mmu.ioHandler.cpu;
+        bcpu.load(state.cpu); b.mmu.load(state.mmu); b.ppu.load(state.ppu); b.mmu.ioHandler.load(state.io);
+        assert.equal(bcpu.hdmaLatch, true, `latch (double speed ${ds})`);
+        assert.equal(b.mmu.ppuT() - b.mmu.hdmaHaltT, agoA, `HALT ${agoA} T-cycles ago (double speed ${ds})`);
+        // an older state (neither field) loads with no latch pending
+        delete state.cpu.hdmaLatch; delete state.mmu.hdmaHaltAgo;
+        const c = cgbPpuMachine();
+        c.mmu.ioHandler.cpu.load(state.cpu); c.mmu.load(state.mmu);
+        assert.equal(c.mmu.ioHandler.cpu.hdmaLatch, false);
+    }
 });

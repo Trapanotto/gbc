@@ -91,7 +91,7 @@ export class SGB {
         this.chr = new Uint8Array(8192);    // CHR_TRN: 256 border tiles, 4bpp SNES format
         this.pct = new Uint8Array(0x880);   // PCT_TRN: 32x28 map + palettes 4-7
         this.hasBorder = false;
-        this.mlt = 0;           // MLT_REQ: players - 1 (0, 1 or 3)
+        this.mlt = 0;           // MLT_REQ: players - 1 (0, 1, 3; 2 = the invalid mode: three joypads)
         this.player = 0;        // current joypad (0..3)
         this.palPri = false;
         this.muted = false;         // SOUND: mute on (volume A = 3)
@@ -260,8 +260,10 @@ export class SGB {
         const prev = this.prevState;
         this.prevState = state;
 
-        // MLT_REQ: the next joypad is selected when P15 goes from low to high
-        if (this.mlt && (state & 2) && !(prev & 2)) this.player = (this.player + 1) & this.mlt;
+        // MLT_REQ: the next joypad is selected when P15 goes from low to high - in a mode with an even number of
+        // joypads (2 or 4: mlt odd). Every rising edge counts, also the ones inside the packets a game sends
+        // (the reset pulse, each '1' bit and the stop bit): SameSuite sgb/command_mlt_req.
+        if ((this.mlt & 1) && (state & 2) && !(prev & 2)) this.player = (this.player + 1) & this.mlt;
 
         if (state === 0) {
             if (!this.isSgbRom()) return;
@@ -372,9 +374,12 @@ export class SGB {
                     palettes: [w(2) & 0x1FF, w(4) & 0x1FF, w(6) & 0x1FF, w(8) & 0x1FF] };
                 break;
             case 0x11: {                                          // MLT_REQ
-                const was = this.mlt;
-                this.mlt = [0, 1, 0, 3][d[1] & 3];
-                this.player = was === 0 ? 0 : this.player & this.mlt; // 1 -> 2/4 players: player 1
+                // Mode 3 = 4 players, 1 = 2 players, 0 = one. The invalid mode 2 acts as three joypads whose
+                // counter takes one extra step (a glitched player 3; SameSuite sgb/command_mlt_req). The
+                // current joypad is ANDed with the new mode (players - 1); a switch from one player starts at 0.
+                this.mlt = d[1] & 3;
+                if (this.mlt === 2) this.player++;
+                this.player &= this.mlt;
                 this.emitPlayers();
                 break;
             }
@@ -724,7 +729,7 @@ export class SGB {
         }
         this._b64 = {};
         this.hasBorder = !!data.hasBorder;
-        this.mlt = [0, 1, 3].includes(data.mlt) ? data.mlt : 0;
+        this.mlt = [0, 1, 2, 3].includes(data.mlt) ? data.mlt : 0;
         this.player = num(data.player, 0, 3, 0) & this.mlt;
         this.palPri = !!data.palPri;
         this.iconBits = num(data.iconBits, 0, 7, 0);
@@ -751,4 +756,45 @@ export class SGB {
         this.syncOutput();
         this.emitPlayers();
     }
+}
+
+// ---- Super Game Boy hardware hand-over ---------------------------------------------------------
+// The SGB boot ROM (not shipped, not run) sends the cartridge header $0104-$014F to the SNES
+// through the same JOYP packet protocol that games use: six 16-byte packets (command $F1, $F3 ...
+// $FB, checksum byte, 14 header bytes, the bytes past $014F as zero). Pan Docs "Power Up Sequence":
+// the packet routine sends a set bit one M-cycle faster than a reset bit, so the time the boot ROM
+// takes - and with it the divider at the hand-over to $0100 - depends on the header ("static for a
+// given header"). The model: DIV counter (T-cycles, 16 bit) = base - 4 * (number of set bits sent).
+// `base` is FITTED to Mooneye boot_div-S / boot_div2-S (two headers that differ in the global
+// checksum only; both fit the one-M-cycle-per-bit slope exactly, as the same value for SGB and
+// SGB2). The boot ROM's wait of 4 VBlanks per packet, which groups the durations on the real
+// machine, is not modelled.
+// FITTED: base $DD74 is not derived. Any value from $DD74 to $DD77 passes boot_div-S / boot_div2-S
+// equally, so the tests leave the counter's low 2 bits unconstrained; $DD74 is the lowest of them.
+export const SGB_BOOT = { base: 0xDD74 };
+
+// The first Super Game Boy runs its CPU at the SNES master clock / 5 (NTSC: 21.477272 MHz / 5 = 4.295454 MHz), 2.41 % faster than a
+// Game Boy (4.194304 MHz). The SGB2 has its own 4.194304 MHz crystal. Used by the host loop for pacing and audio rate (js/main.js);
+// the emulated machine itself counts cycles only.
+export const SGB_CLOCK_RATIO = 21477272.727 / 5 / 4194304;
+
+// Set bits in the packets the SGB boot ROM sends for this ROM image (command bytes, checksums, header).
+export function sgbBootBits(rom) {
+    const ones = (v) => { let n = 0; for (; v; v >>= 1) n += v & 1; return n; };
+    let total = 0;
+    for (let k = 0; k < 6; k++) {
+        let sum = 0;
+        for (let i = 0; i < 14; i++) {
+            const a = 0x104 + 14 * k + i;
+            const v = a <= 0x14F && rom && a < rom.length ? rom[a] : 0;
+            sum += v; total += ones(v);
+        }
+        total += ones(sum & 0xFF) + ones(0xF1 + 2 * k);
+    }
+    return total;
+}
+
+// Internal divider (T-cycle counter) when the SGB / SGB2 boot ROM hands over to the cartridge.
+export function sgbBootDiv(rom) {
+    return (SGB_BOOT.base - 4 * sgbBootBits(rom)) & 0xFFFF;
 }
