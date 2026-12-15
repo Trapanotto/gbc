@@ -863,6 +863,92 @@ test('T-cycles: an OAM DMA in flight redirects CPU accesses on its bus (bus conf
     assert.equal(mmu.mem[0xC000], 0x11);
 });
 
+test('T-cycles: OAM DMA pauses in HALT up to the dispatch or fetch after the wake, extra M-cycle included', () => {
+    // Gambatte Memory::halt: updateOamDma(cc + 4) (HALT's decision M-cycle runs), then nothing is
+    // copied while halted; intevent_interrupts: cc += 4 * extra, updateOamDma(cc) still halted.
+    // DMG, IME=0, three halted steps, then IF: STAT (no wake M-cycle here: no PPU timing) or
+    // timer (one wake M-cycle). Paused: the halted M-cycles after the decision and the wake M-cycle.
+    for (const [irq, wake, paused] of [[0x02, 4, 2], [0x04, 8, 3]]) {
+        const { cpu, mmu } = mk([0x76, 0x00, 0x00]); // HALT; NOP
+        let copied = 0;
+        Object.assign(mmu, { dmaState: 1, dmaStart: 0, dmaActive: true, hdmaRun: false, hdmaStall: 0 });
+        mmu.stepOamDma = (n) => { copied += n; };
+        mmu.stepDma = mmu.stepOamDma;
+        mmu.dmaConflictRead = (a) => mmu.readByte(a);
+        cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {}, ackIrq() {} } });
+        mmu.ie = irq;
+        let t = cpu.step();                  // HALT; its decision M-cycle (prepaid) still copies
+        for (let i = 0; i < 3; i++) t += cpu.step();
+        assert.equal(cpu.halted, true);
+        mmu.io[0x0F] = irq;
+        t += cpu.step();                     // wake (+ extra M-cycle), NOP
+        assert.equal(cpu.halted, false);
+        assert.equal(t, 4 + 12 + wake, `IF ${irq}`);
+        assert.equal(copied, t / 4 - paused, `IF ${irq}`);
+    }
+});
+
+test('DMG HALT: a request in the first halted M-cycle after the decision wakes with the extra M-cycle', () => {
+    // Gambatte HALT: cc += 4 + 4 * !isCgb(); SameBoy just_halted samples before the step as on CGB.
+    // STAT here has no wake M-cycle otherwise (no PPU timing). idle(4) leaves the same phase.
+    for (const [halted, viaIdle, wake] of [[1, false, 8], [1, true, 8], [2, false, 4], [3, false, 4]]) {
+        const { cpu, mmu } = mk([0x76, 0x00, 0x00]); // HALT; NOP (IME=0)
+        mmu.ie = 0x02;
+        cpu.step();
+        if (viaIdle) cpu.idle(4 * halted); else for (let i = 0; i < halted; i++) cpu.step();
+        assert.equal(cpu.halted, true);
+        mmu.io[0x0F] = 0x02;
+        assert.equal(cpu.step(), wake, `${halted} halted M-cycle(s)${viaIdle ? ' (idle)' : ''}`);
+        assert.equal(cpu.pc, 0x102);
+    }
+});
+
+test('HALT phase in savestates: justHalted is a number, older boolean states load as the decision M-cycle', () => {
+    const { cpu, mmu } = mk([0x76, 0x00]);
+    mmu.ie = 0x02;
+    cpu.step(); cpu.step();                        // HALT, decision M-cycle: now the first halted M-cycle
+    const s = JSON.parse(JSON.stringify(cpu.save()));
+    assert.equal(s.justHalted, 1);
+    const { cpu: c2 } = mk();
+    c2.load(s);
+    assert.equal(c2.justHalted, 1);
+    c2.load({ ...s, justHalted: true });
+    assert.equal(c2.justHalted, 2);
+    c2.load({ ...s, justHalted: false });
+    assert.equal(c2.justHalted, 0);
+    const { justHalted, ...old } = s;
+    c2.load(old);
+    assert.equal(c2.justHalted, 0);
+});
+
+test('HALT wake with a withdrawn HBlank DMA block: the latched opcode runs before the dispatch', () => {
+    // Gambatte intevent_dma: setMinIntTime(cc), cc -= 4 after the copy; the opcode after HALT runs
+    // with PC not advanced, then the dispatch pushes the address after HALT (CPU.wakeHdma).
+    const { cpu, mmu } = mk([0x76, 0x3C, 0x00]);     // HALT; INC A; NOP
+    let copies = 0;
+    Object.assign(mmu, { dmaState: 0, hdmaActive: true, unhaltHdma: () => { copies++; return true; } });
+    cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {}, ackIrq() {} } });
+    cpu.ime = true; mmu.ie = 0x04;
+    cpu.step(); cpu.step(); cpu.step();
+    assert.equal(cpu.halted, true);
+    mmu.io[0x0F] = 0x04;
+    cpu.step();                                      // wake: block copied, INC A runs, no dispatch
+    assert.equal(copies, 1);
+    assert.deepEqual([cpu.a, cpu.pc, cpu.ime], [1, 0x101, true]);
+    cpu.step();                                      // now the dispatch
+    assert.equal(cpu.pc, 0x50);
+    assert.equal(mmu.mem[cpu.sp] | (mmu.mem[cpu.sp + 1] << 8), 0x101);
+    // without a withdrawn block (unhaltHdma false) the wake dispatches at once
+    const b = mk([0x76, 0x3C, 0x00]);
+    Object.assign(b.mmu, { dmaState: 0, hdmaActive: true, unhaltHdma: () => false });
+    b.cpu.attachBus({ ppu: { step() {}, tick() {} }, apu: { step() {} }, io: { doubleSpeed: false, updateTimers() {}, ackIrq() {} } });
+    b.cpu.ime = true; b.mmu.ie = 0x04;
+    b.cpu.step(); b.cpu.step();
+    b.mmu.io[0x0F] = 0x04;
+    b.cpu.step();
+    assert.deepEqual([b.cpu.a, b.cpu.pc], [0, 0x50]);
+});
+
 test('reset(): DMG, CGB-mode cart and DMG cart on CGB hardware', () => {
     const log = console.log; console.log = () => {};
     const { cpu } = mk();

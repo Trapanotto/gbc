@@ -476,6 +476,116 @@ test('HDMA: no block for an HBlank that begins while the CPU is halted', () => {
     assert.equal(m.readByte(0xFF55), 0x00);
 });
 
+// A PPU double with the timing the MMU predicts HBlank DMA from: mode 3 ends in `next` dots (at
+// clk + next), the request follows m0Lag() + 1 dots later (ppu.js HDMA_AFTER_IRQ); in mode 0
+// `next` is the dots to the end of mode 0 (L; line 143: VB_EARLY = 3 dots before L).
+function timedPpu(o = {}) {
+    return Object.assign({
+        mode: 3, lcdc: 0x91, ly: 10, clk: 1000, cycles: 0, halfT: 0, hdmaDue: false, hdmaAt: 0,
+        m2a: false, inV: false, lcdOnLine: false, next: 10, lag: 2,
+        cyclesUntilNextEvent() { return this.next; }, m0Lag() { return this.lag; },
+        readByte: () => 0, writeByte() {},
+    }, o);
+}
+
+test('HDMA: the HBlank DMA period (Gambatte isHdmaPeriod) from the PPU request through L', () => {
+    const ppu = timedPpu();
+    const m = cgbWithSource();
+    m.attachPPU(ppu);
+    m.writeByte(0xFF55, 0x83);
+    assert.equal(m.readByte(0xFF55), 0x03, 'mode 3, request 13 T-cycles on: none at once');
+    // mode 3: the request comes at clk + next + m0Lag() + 1 = 1013
+    assert.equal(m.hdmaPeriodAt(12), false);
+    assert.equal(m.hdmaPeriodAt(13), true);
+    // mode 0 before the request (hdmaDue): from hdmaAt on
+    Object.assign(ppu, { mode: 0, hdmaDue: true, hdmaAt: 5, cycles: 2 });
+    assert.equal(m.hdmaPeriodAt(2), false);
+    assert.equal(m.hdmaPeriodAt(3), true);
+    // mode 0 after the request: through L (cc + 3 < next LY time = L + 4 dots)
+    Object.assign(ppu, { hdmaDue: false, next: 50 });
+    assert.equal(m.hdmaPeriodAt(50), true);
+    assert.equal(m.hdmaPeriodAt(51), false);
+    ppu.ly = 143; // mode 0 ends VB_EARLY dots before L
+    assert.equal(m.hdmaPeriodAt(53), true);
+    assert.equal(m.hdmaPeriodAt(54), false);
+    ppu.ly = 144;
+    assert.equal(m.hdmaPeriodAt(0), false);
+    // at L itself the previous line's period still holds (STAT mode 2 of the next line, m2a)
+    Object.assign(ppu, { mode: 2, m2a: true, ly: 11, cycles: 0 });
+    assert.equal(m.hdmaPeriodAt(0), true);
+    assert.equal(m.hdmaPeriodAt(1), false);
+    ppu.ly = 0;
+    assert.equal(m.hdmaPeriodAt(0), false);
+    // double speed (CPU T-cycles, 2 per dot): cc + 6 < 2 (L + 4), i.e. through 2L + 1
+    m.attachIO({ doubleSpeed: true, readByte: () => 0xFF, writeByte() {} });
+    Object.assign(ppu, { mode: 0, ly: 20, m2a: false, next: 50 });
+    assert.equal(m.hdmaPeriodAt(101), true);
+    assert.equal(m.hdmaPeriodAt(102), false);
+    // HBlank DMA off: never
+    m.writeByte(0xFF55, 0x00);
+    assert.equal(m.hdmaPeriodAt(0), false);
+});
+
+test('HDMA: enabling it copies a block at once when the period holds one M-cycle on (LCD::enableHdma)', () => {
+    for (const [next, block] of [[1, true], [2, false]]) { // request at 1000 + next + 2 + 1
+        const m = cgbWithSource();
+        m.attachPPU(timedPpu({ next }));
+        m.writeByte(0xFF55, 0x83);
+        assert.equal(m.readByte(0xFF55), block ? 0x02 : 0x03, `request ${next + 3} T-cycles after the write`);
+    }
+});
+
+test('HDMA: waking from HALT samples the line one M-cycle on; a PPU request made up to then is ignored', () => {
+    const LOW = 0, HIGH = 1, REQ = 2; // MMU HDMA_HALT_*
+    // [latched at HALT, mode-3 dots left, block copied now, withdrawn returned, request then ignored]
+    const cases = [
+        [LOW, 1, true, false, true],   // request due at the sample: the wake copies it
+        [LOW, 2, false, false, false], // due after the sample: the PPU's own request copies it
+        [HIGH, 1, false, false, true], // high at HALT: nothing for this HBlank
+        [HIGH, 2, false, false, false],
+        [REQ, 10, true, true, false],  // withdrawn at HALT: copied now, without the setup M-cycle
+    ];
+    for (const [h, next, copied, withdrawn, ignored] of cases) {
+        const ppu = timedPpu({ next: 100 });
+        const m = cgbWithSource();
+        m.attachPPU(ppu);
+        m.writeByte(0xFF55, 0x83);   // enabled well before (no block at once)
+        ppu.next = next;
+        m.hdmaHalt = h;
+        const msg = `latch ${h}, ${next} dots of mode 3`;
+        assert.equal(m.unhaltHdma(), withdrawn, msg);
+        assert.equal(m.readByte(0xFF55), copied ? 0x02 : 0x03, msg);
+        assert.equal(m.hdmaHalt, LOW);
+        assert.equal(m.hdmaDropLy, ignored ? 10 : -1, msg);
+        m.stepHDMA(); // the PPU's request for line 10
+        assert.equal(m.readByte(0xFF55), (copied ? 0x02 : 0x03) - (ignored ? 0 : 1), msg);
+        assert.equal(m.hdmaDropLy, -1);
+        ppu.ly = 11;
+        m.stepHDMA(); // the next line's request is taken
+        assert.equal(m.readByte(0xFF55), (copied ? 0x02 : 0x03) - (ignored ? 0 : 1) - 1, msg);
+    }
+    // in mode 0 before the request the PPU's pending request (hdmaDue) is withdrawn instead
+    const ppu = timedPpu({ mode: 0, hdmaDue: true, hdmaAt: 5, cycles: 2 }); // request at 1003
+    const m = cgbWithSource();
+    m.attachPPU(ppu);
+    m.writeByte(0xFF55, 0x83);   // in the period one M-cycle on: a block at once
+    assert.equal(m.readByte(0xFF55), 0x02);
+    m.hdmaHalt = HIGH;
+    m.unhaltHdma();
+    assert.equal(ppu.hdmaDue, false);
+    assert.equal(m.hdmaDropLy, -1);
+    assert.equal(m.readByte(0xFF55), 0x02);
+    // the marker is in savestates; older states have none
+    m.hdmaDropLy = 7;
+    const s = JSON.parse(JSON.stringify(m.save()));
+    const n = mk({ type: 0, cgb: 0xC0 });
+    n.load(s);
+    assert.equal(n.hdmaDropLy, 7);
+    delete s.hdmaDropLy;
+    n.load(s);
+    assert.equal(n.hdmaDropLy, -1);
+});
+
 test('HDMA with a CPU attached: the block runs at the end of the instruction and stalls the CPU', () => {
     // pend >= 0: in the middle of an instruction -> deferred to the next stepDma with pend < 0
     const io = { cpu: { halted: false, pend: 0, bus: {} }, doubleSpeed: false, readByte: () => 0xFF, writeByte() {} };

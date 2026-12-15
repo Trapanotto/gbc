@@ -55,6 +55,15 @@ export function colorLut(mode) {
 }
 // ---- end SGB / colour ------------------------------------------------------
 
+// CGB OBJ palette RAM at power-on: measured hardware dump (Gambatte libgambatte/src/initstate.cpp
+// cgbObjpDump); see reset().
+const CGB_OBJP_POWER_ON = new Uint8Array([
+    0x00, 0x00, 0xF2, 0xAB, 0x61, 0xC2, 0xD9, 0xBA, 0x88, 0x6E, 0xDD, 0x63, 0x28, 0x27, 0xFB, 0x9F,
+    0x35, 0x42, 0xD6, 0xD4, 0x50, 0x48, 0x57, 0x5E, 0x23, 0x3E, 0x3D, 0xCA, 0x71, 0x21, 0x37, 0xC0,
+    0xC6, 0xB3, 0xFB, 0xF9, 0x08, 0x00, 0x8D, 0x29, 0xA3, 0x20, 0xDB, 0x87, 0x62, 0x05, 0x5D, 0xD4,
+    0x0E, 0x08, 0xFE, 0xAF, 0x20, 0x02, 0xD7, 0xFF, 0x07, 0x6A, 0x55, 0xEC, 0x83, 0x40, 0x0B, 0x77
+]);
+
 const SGB_FREEZE_TIMEOUT_FRAMES = 300; // safety: release a never-cancelled FREEZE
 
 // ---- Line timing (dots = T-cycles at single speed) ----------------------
@@ -182,9 +191,12 @@ const W1S_DMG = 1;
 const WEOLD = 1;
 const WEOLS = 1;
 const OAMB = 1;
-const PB3 = 3;
-const PB0 = 4;
-const PB0D = 2;
+// CGB palette data lock (see palBlocked), dots after STAT shows mode 3 / mode 0. Gambatte
+// video.cpp cgbpAccessible: locked from line cycle 80 - double speed (STAT mode 3 from 77, so
+// 3 dots, double speed 2) to m0Time + 2 CPU cycles (STAT mode 0 from m0Time - 2: 4 CPU cycles,
+// i.e. 4 dots, double speed 2).
+const PB3 = 3, PB3D = 2;
+const PB0 = 4, PB0D = 2;
 // Post-boot PPU phase (no boot ROM run): the dots the PPU has run since LCD on, at PC = $0100,
 // on the timeline of this core (SameBoy event e = this core's e + 4, see above). DMG: the boot
 // ROM hands over in line 153, 396 dots in (Gambatte initstate / gbmicrotest poweron_*, "57..60
@@ -494,6 +506,13 @@ export class PPU {
             }
         }
 
+        // A CGB game on a CGB: the boot ROM only loads OBJ palette RAM for DMG-compatibility games, so
+        // it keeps the content it powers up with: a measured hardware power-on dump (Gambatte
+        // libgambatte/src/initstate.cpp cgbObjpDump, its initial CGB OBJ palette state). Visible in
+        // Gambatte scx_during_m3_spx2*, scx_attrib_during_m3_spx2_ds: the only sprite pixel on screen
+        // (OAM X = 2 -> x 0, colour 2 of OBJ palette 0 = $4261) is that stored value, not the grey ramp.
+        if (this.mmu.cgbHardware && this.mmu.cgbMode) this.cgbObjPal.set(CGB_OBJP_POWER_ON);
+
         // SGB state
         this.sgbMask = 0;
         this.sgbFreezeFrames = 0;
@@ -791,7 +810,8 @@ export class PPU {
     }
 
     // Writes are blocked slightly later than reads: OAM writes during the OAM scan except its
-    // last M-cycle and during pixel transfer; VRAM writes during pixel transfer only.
+    // last M-cycle (DMG; the CGB blocks it too) and during pixel transfer; VRAM writes during pixel
+    // transfer only.
     oamWriteBlocked() {
         if (!(this.lcdc & 0x80)) return false;
         const m = this.mode;
@@ -802,7 +822,9 @@ export class PPU {
         // 0) a write still lands (gbmicrotest oam_write_l0_e, mooneye lcdon_write_timing-GS). The CGB blocks
         // from state 35, 2 dots before L (not changed here).
         if (m === 2 && this.m2a && !this.mmu.cgbHardware) return false;
-        return m === 3 || (m === 2 && this.cycles < MODE2_DOTS - 4);
+        // The open last M-cycle of the scan is DMG only: Gambatte video.cpp oamWritable opens mode 2
+        // at line cycle 76 for !cgb alone (oam_access/midwrite_2: DMG out1, CGB out0).
+        return m === 3 || (m === 2 && (this.cycles < MODE2_DOTS - 4 || this.mmu.cgbHardware));
     }
 
     vramWriteBlocked() {
@@ -1231,7 +1253,7 @@ export class PPU {
 
             case 0xFF68: this.bgpi = val; break;
             case 0xFF69: {
-                if (this.palBlocked()) { if (this.bgpi & 0x80) this.bgpi = 0x80 | ((this.bgpi + 1) & 0x3F); break; }
+                if (this.palBlocked(true)) { if (this.bgpi & 0x80) this.bgpi = 0x80 | ((this.bgpi + 1) & 0x3F); break; }
                 if (this.inPx()) this.m3Sync();
                 const i = this.bgpi & 0x3F;
                 this.cgbBgPal[i] = val;
@@ -1241,7 +1263,7 @@ export class PPU {
             }
             case 0xFF6A: this.obpi = val; break;
             case 0xFF6B: {
-                if (this.palBlocked()) { if (this.obpi & 0x80) this.obpi = 0x80 | ((this.obpi + 1) & 0x3F); break; }
+                if (this.palBlocked(true)) { if (this.obpi & 0x80) this.obpi = 0x80 | ((this.obpi + 1) & 0x3F); break; }
                 if (this.inPx()) this.m3Sync();
                 const i = this.obpi & 0x3F;
                 this.cgbObjPal[i] = val;
@@ -1671,12 +1693,17 @@ export class PPU {
     }
 
     // CGB palette data (BCPD/OCPD) blocked: reads $FF, writes ignored (the index still advances).
-    // SameBoy display.c cgb_palettes_blocked: from 3 dots after STAT shows mode 3 (state 32) to 4 dots
-    // after the mode-0 request (states 33/36; double speed 2).
-    palBlocked() {
+    // From PB3/PB3D dots after STAT shows mode 3 to PB0/PB0D dots after it shows mode 0 (see there;
+    // Gambatte cgbpal_m3 m3start/m3end, SCX 0-5, single and double speed, lcdoffset1).
+    // Gambatte video.cpp cgbpAccessible checks reads and writes at the same CPU cycle; a write
+    // reaches the PPU PIPE_WP dots after the point of a read in the same M-cycle (writePhase:
+    // that correction is for the pixel pipeline), so a write is tested as of that point (w).
+    palBlocked(w = false) {
         if (!(this.lcdc & 0x80) || !this.mmu.cgbHardware || this.lcdOnLine) return false;
-        if (this.mode === 3) return this.cycles >= PB3;
-        if (this.mode === 0 && !this.inV) return this.cycles < this.m0Lag() + (this.dsNow() ? PB0D : PB0);
+        const c = w ? this.cycles - PIPE_WP : this.cycles;
+        const ds = this.dsNow();
+        if (this.mode === 3) return c >= (ds ? PB3D : PB3);
+        if (this.mode === 0 && !this.inV) return c < (ds ? PB0D : PB0);
         return false;
     }
 

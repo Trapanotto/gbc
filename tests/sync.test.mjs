@@ -104,9 +104,10 @@ test('CPU.syncPpu: CGB write phases (palette -2 on CGB-D, -1 on CGB-C, WX/LYC +1
     const prog = [0x3E, 0x00, 0xE0, 0x45, 0xE0, 0x47, 0xE0, 0x4B, 0xE0, 0x0F, 0x18, 0xFE];
     // dots after the LYC write at which BGP / WX / IF are seen, and the PPU's half dot at IF.
     // Single speed: LYC +1, BGP -2 (C: -1), WX +1, IF +1; BGP and WX + PIPE_WP (1, FITTED, see
-    // ppu.js). Double speed (2 T-cycles a dot): LYC, BGP, WX 0 (+ 2 PIPE_WP), IF +1 -> 18.5 dots.
+    // ppu.js). Double speed (2 T-cycles a dot): LYC, BGP, WX 0 (+ 2 PIPE_WP), IF +2 (Gambatte
+    // memory.cpp FF0F: updateIrqs(cc + 1 + isDoubleSpeed())) -> 19 dots.
     for (const [rev, ds, bgp, wx, iff, half] of [
-        ['D', false, 10, 25, 36, 0], ['C', false, 11, 25, 36, 0], ['D', true, 7, 13, 18, 1], ['C', true, 7, 13, 18, 1]]) {
+        ['D', false, 10, 25, 36, 0], ['C', false, 11, 25, 36, 0], ['D', true, 7, 13, 19, 0], ['C', true, 7, 13, 19, 0]]) {
         const m = machine(prog, { cgb: true });
         m.ppu.cgbRevision = rev;
         m.io.doubleSpeed = ds;

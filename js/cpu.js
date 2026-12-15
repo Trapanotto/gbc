@@ -422,9 +422,12 @@ export class CPU {
         if ((addr >= 0x8000 && (addr < 0xA000 || (addr >= 0xFE00 && (addr < 0xFF80 || addr === 0xFFFF)))) || mmu.dmaState !== 0) {
             // PPU registers: the PPU sees the write at its own phase (PPU.writePhase). IF: the
             // CPU's write lands one T-cycle after the M-cycle edge (SameBoy GB_CONFLICT_WRITE_CPU
-            // for IF on every model), so a PPU request raised in that T-cycle is overwritten.
+            // for IF on every model), so a PPU request raised in that T-cycle is overwritten. Double
+            // speed: two T-cycles, i.e. one dot as in single speed (Gambatte memory.cpp FF0F write:
+            // updateIrqs(cc + 1 + isDoubleSpeed()); m2int_m0irq_scx3_ifw_ds_2 vs scx4_ifw_ds and the
+            // IF reads of m2int_m0irq_ds / scx5_ds).
             const ppuReg = ((addr >= 0xFF40 && addr <= 0xFF4B) || (addr >= 0xFF68 && addr <= 0xFF6B)) && this.ppu !== null;
-            const d = ppuReg ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE : 0);
+            const d = ppuReg ? this.ppu.writePhase(addr, val) : (addr === 0xFF0F ? IF_WRITE_PHASE + (this.io !== null && this.io.doubleSpeed ? 1 : 0) : 0);
             // Two-step writes (STAT, LCDC; PPU.prePhase): a first value reaches the PPU at its own
             // T-cycle, then the written value at `d`.
             if (ppuReg && addr <= 0xFF41 && !mmu.dmaActive) {
@@ -501,7 +504,7 @@ export class CPU {
         }
         const mmu = this.mmu;
         const pending = mmu.ie & mmu.io[0x0F] & 0x1F;
-        let dup = false;
+        let hdmaFirst = false; // a withdrawn HBlank DMA block was copied at the wake: the latched opcode runs before any dispatch (see wakeHdma)
 
         if (this.special & S_HALTED) {
             if (this.justHalted === 2 && pending !== 0) {
@@ -530,14 +533,21 @@ export class CPU {
             // Any pending interrupt ends HALT (even with IME=0); the wake M-cycle is followed by
             // the dispatch (IME=1) or the opcode fetch (IME=0), one M-cycle later than outside
             // HALT in the cases haltExtra() gives.
+            // OAM DMA stays paused up to the dispatch or fetch that follows the wake (Gambatte
+            // Memory::event intevent_interrupts: updateOamDma(cc) while still halted, cc after the
+            // extra M-cycle). The halted step before this one advanced this step's first M-cycle
+            // paused (LOOKAHEAD): with the extra M-cycle that is the extra M-cycle itself; without it
+            // that M-cycle is the dispatch's or the fetch's, so its DMA byte is copied now. Gambatte
+            // oamdma/oamdmasrc80_halt_lycirq_read8000 on DMG.
             this.special &= ~S_HALTED;
             if (this.haltExtra(pending)) this.pend += 4;
+            else if (this.dmaFrozen && this.bus !== null && (mmu.dmaStart > 0 || mmu.dmaActive)) mmu.stepOamDma(1);
             this.justHalted = 0;
             if (this.dmaFrozen) { this.sync(); this.dmaFrozen = false; }
-            if (mmu.hdmaActive || mmu.hdmaHalt !== 0) dup = this.wakeHdma();
+            if (mmu.hdmaActive || mmu.hdmaHalt !== 0) hdmaFirst = this.wakeHdma();
         }
 
-        if (this.ime && pending !== 0 && !dup) {
+        if (this.ime && pending !== 0 && !hdmaFirst) {
             this.special &= ~S_PREFETCH; // the fetched opcode is discarded
             // EI; HALT with an interrupt pending: the HALT bug meets the dispatch, which
             // pushes the address of the HALT itself (it runs again after RETI).
@@ -581,7 +591,7 @@ export class CPU {
     idle(cycles) {
         if (this.hdmaLatch) this.latchHdma();
         this.dmaFrozen = true;
-        this.justHalted = 0;
+        this.justHalted = this.justHalted === 2 && cycles === 4 ? 1 : 0; // as the halted steps would leave it
         this.ticks += cycles;
         if (this.bus !== null) this.advance(cycles);
         return cycles;

@@ -69,7 +69,7 @@ node tools/fetch-test-roms.mjs
 Das Skript lädt außerdem dmg-acid2, cgb-acid2, Mealybug Tearoom, SameSuite, rtc3test sowie Gambatte, wilbertpol, GBMicrotest, AGE und weitere Suiten (teils Bildvergleiche
 gegen Referenz-Screenshots). `tests/main.test.mjs` prüft die Oberfläche (`js/main.js`) mit einem nachgebauten DOM.
 
-`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 6213 von 6226 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
+`tests/rom-baseline.json` hält fest, welche Test-ROMs bestehen (aktuell 6223 von 6223 Fällen, 55 weitere sind als nicht anwendbar ausgeschlossen; die Lücken liegen vor allem beim PPU-/STAT-Timing, beim Geschwindigkeitswechsel und bei HALT mit Bild-Interrupts); ein Rückschritt lässt
 `npm test` fehlschlagen. Nach Verbesserungen: `UPDATE_ROM_BASELINE=1 node --test tests/roms.test.mjs`.
 
 `node tools/rom-report.mjs` führt die ROM-Suite einmal aus (etwa 20 Sekunden) und zeigt die offenen Fälle nach
@@ -150,7 +150,7 @@ markiert. Stand dieser Beschreibung:
 
 ### Stand der Tests
 
-Stand 6213 von 6226 Fällen bestanden, 55 sind nicht anwendbar und nicht gezählt. Der Testrunner gibt Zwischensummen
+Stand 6223 von 6223 Fällen bestanden, 55 sind nicht anwendbar und nicht gezählt. Der Testrunner gibt Zwischensummen
 nur für die SameSuite-Teilmengen aus; die Gesamtzahl umfasst alle Suiten.
 
 | Suite | bestanden / gesamt |

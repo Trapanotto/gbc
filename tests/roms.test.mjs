@@ -420,6 +420,11 @@ if (!SUITES.some((s) => existsSync(path.join(romsDir, s)))) {
             'gambatte/dmgpalette_during_m3/lycint_dmgpalette_during_m3_3.gb#png@dmg',
             'gambatte/dmgpalette_during_m3/lycint_dmgpalette_during_m3_4.gb#png@dmg',
             'gambatte/dmgpalette_during_m3/scx3/dmgpalette_during_m3_5.gb#png@dmg',
+            // The same effect on line 0 only (1 px): there the write lands 4 dots later (line-0 mode-2 IRQ at L+2),
+            // on a visible pixel instead of before pixel 0; the reference row 0 confirms that later position.
+            'gambatte/dmgpalette_during_m3/dmgpalette_during_m3_3.gb#png@dmg',
+            'gambatte/dmgpalette_during_m3/dmgpalette_during_m3_scx1_4.gb#png@dmg',
+            'gambatte/dmgpalette_during_m3/scx3/dmgpalette_during_m3_4.gb#png@dmg',
         ]);
         const mk = (f, model, extra) => ({
             key: `${rel(f)}${extra.png ? '#png' : ''}@${model}`, file: f, ...extra.rule,
