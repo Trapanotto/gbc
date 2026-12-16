@@ -182,6 +182,14 @@ export class CPU {
     // see IO.bootLocked for the latch when FF50 is written).
     reset(isCGB = false, cgbFeatures = isCGB) {
         const mmu = this.mmu;
+        // HALT state of the machine before the reset (another game, or the same one): a DMA left frozen would never
+        // run again in a game that does not use HALT (Tetris: no sprites).
+        this.justHalted = 0;
+        this.hdmaLatch = false;
+        this.prefetchOp = 0;
+        this.dmaFrozen = false;
+        // Single speed before the PPU and APU resets run (IO.reset comes last): they read it.
+        if (this.io !== null) this.io.doubleSpeed = false;
         // First reset after the memory was powered on (MMU.powerOnState): CGB work RAM comes up with
         // noise, DMG work RAM with its bit-8 pattern (MMU.dmgWram).
         if (mmu.wramPristine) { mmu.wramPristine = false; if (isCGB || mmu.cgbHardware) mmu.randomizeWram(); else mmu.dmgWram(); }

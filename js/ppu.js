@@ -508,6 +508,7 @@ export class PPU {
     // reset; without it, unit tests start at line 0's mode 2). cold: see coldReset (the machine
     // passes it; the boot ROM path ignores handOver).
     reset(cold = false, handOver = false) {
+        this.setSgbOutput(null); // an SGB game before this one; SGB.reset attaches it again if needed
         if (this.mmu.bootRomActive) { this.coldReset(); return; }
         this.lcdc = 0x91;
         this.scy = 0;

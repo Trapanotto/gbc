@@ -1194,6 +1194,7 @@ class PPU {
     // reset; without it, unit tests start at line 0's mode 2). cold: see coldReset (the machine
     // passes it; the boot ROM path ignores handOver).
     reset(cold = false, handOver = false) {
+        this.setSgbOutput(null); // an SGB game before this one; SGB.reset attaches it again if needed
         if (this.mmu.bootRomActive) { this.coldReset(); return; }
         this.lcdc = 0x91;
         this.scy = 0;
@@ -4118,6 +4119,14 @@ class CPU {
     // see IO.bootLocked for the latch when FF50 is written).
     reset(isCGB = false, cgbFeatures = isCGB) {
         const mmu = this.mmu;
+        // HALT state of the machine before the reset (another game, or the same one): a DMA left frozen would never
+        // run again in a game that does not use HALT (Tetris: no sprites).
+        this.justHalted = 0;
+        this.hdmaLatch = false;
+        this.prefetchOp = 0;
+        this.dmaFrozen = false;
+        // Single speed before the PPU and APU resets run (IO.reset comes last): they read it.
+        if (this.io !== null) this.io.doubleSpeed = false;
         // First reset after the memory was powered on (MMU.powerOnState): CGB work RAM comes up with
         // noise, DMG work RAM with its bit-8 pattern (MMU.dmgWram).
         if (mmu.wramPristine) { mmu.wramPristine = false; if (isCGB || mmu.cgbHardware) mmu.randomizeWram(); else mmu.dmgWram(); }
@@ -8810,6 +8819,8 @@ class APU {
         this.fsSkip = false;
         this.fsPending = false;
         this.gridOdd = true;
+        this.mLen = 4; // single speed: no speed change at the first step
+        this.ch3.waveRam.fill(0); // not the previous game's wave
         // Gambatte initstate: lastUpdate_ one CPU cycle before the counter's start, no duty step pending
         this.gcc = 0; this.gLast = -1; this.gCount = 0;
         for (const ch of [this.ch1, this.ch2]) { ch.gNext = -1; ch.gPos = 0; ch.gPeriod = 4096; }

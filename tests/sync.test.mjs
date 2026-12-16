@@ -463,3 +463,38 @@ test('speed switch: the PPU runs on, unlocked, while the CPU waits (Gambatte Mem
     assert.equal(calls.length, 0, 'no VRAM/OAM lock: only the CPU halts');
     assert.equal(m.ppu.stallLock, 0);
 });
+
+// Loading another game resets the machine it runs on: nothing of the game before may stay.
+test('reset after another game: HALT, double speed and SGB output of the old game are gone', () => {
+    // ld a,C0; ldh (46),a; jr -2: an OAM DMA in a game that never uses HALT (as Tetris); run from HRAM
+    const dma = [0x3E, 0xC0, 0xE0, 0x46, 0x18, 0xFE];
+    const swap = (m, rom) => quiet(() => {
+        m.mmu.loadRom(rom);
+        m.cpu.reset(m.mmu.cgbHardware, m.mmu.cgbMode); m.ppu.reset(false, true); m.apu.reset(); m.io.reset();
+    });
+    const state = (m) => ({
+        dmaFrozen: m.cpu.dmaFrozen, justHalted: m.cpu.justHalted, hdmaLatch: m.cpu.hdmaLatch, ds: m.io.doubleSpeed,
+        mode: m.ppu.mode, ly: m.ppu.ly, cycles: m.ppu.cycles, mode3Len: m.ppu.mode3Len, mLen: m.apu.mLen, gLast: m.apu.gLast,
+        gridOdd: m.apu.gridOdd, sgbOut: m.ppu.sgbOut,
+    });
+    const fresh = machine(dma);
+    swap(fresh, romWith(dma));
+    const want = state(fresh);
+
+    // old game: double speed, then HALT with nothing to wake it
+    const m = machine([0x3E, 0x01, 0xE0, 0x4D, 0x10, 0x00, 0xF3, 0xAF, 0xE0, 0xFF, 0x76, 0x00, 0x18, 0xFD], { cgb: true });
+    for (let t = 0; t < 400000; ) t += m.cpu.step();
+    assert.equal(m.cpu.halted, true);
+    assert.equal(m.cpu.dmaFrozen, true);
+    assert.equal(m.io.doubleSpeed, true);
+    m.ppu.setSgbOutput({ shades: new Uint32Array(160 * 144), frameDone() {} });
+    swap(m, romWith(dma));
+    assert.deepEqual(state(m), want);
+
+    for (let i = 0; i < 160; i++) m.mmu.wram[i] = i + 1;
+    dma.forEach((b, i) => m.mmu.writeByte(0xFF80 + i, b));
+    m.cpu.pc = 0xFF80;
+    for (let t = 0; t < 2000; ) t += m.cpu.step();
+    assert.equal(m.mmu.oam[0], 1);
+    assert.equal(m.mmu.oam[159], 160, 'the OAM DMA of the new game runs');
+});

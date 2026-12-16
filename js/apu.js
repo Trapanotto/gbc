@@ -472,6 +472,8 @@ export class APU {
         this.fsSkip = false;
         this.fsPending = false;
         this.gridOdd = true;
+        this.mLen = 4; // single speed: no speed change at the first step
+        this.ch3.waveRam.fill(0); // not the previous game's wave
         // Gambatte initstate: lastUpdate_ one CPU cycle before the counter's start, no duty step pending
         this.gcc = 0; this.gLast = -1; this.gCount = 0;
         for (const ch of [this.ch1, this.ch2]) { ch.gNext = -1; ch.gPos = 0; ch.gPeriod = 4096; }

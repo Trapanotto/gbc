@@ -901,6 +901,12 @@ button {
     flex: 0 0 auto;
 }
 
+.opt-row .file-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto;
+}
+
 .opt-check {
     display: flex;
     align-items: center;
